@@ -10,6 +10,7 @@ import os
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
+from symbol_universe import is_external_bot_symbol
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -46,12 +47,17 @@ DAILY_14D_CHART_FILE = DATA_DIR / "daily_14d_bt_vs_live.png"
 CHARTS_DIR = DATA_DIR / "charts"
 
 
-def load_real_trades():
+def load_real_trades(include_external_bots: bool = False):
     if not TRADES_FILE.exists():
         return []
     try:
         with open(TRADES_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            rows = json.load(f)
+        if not isinstance(rows, list):
+            return []
+        if include_external_bots:
+            return rows
+        return [r for r in rows if not is_external_bot_symbol(str((r or {}).get("symbol", "")))]
     except Exception:
         return []
 
@@ -168,6 +174,9 @@ def sync_trades_to_csv():
 
 
 def record_real_trade(symbol: str, side: str, action: str, price: float, qty: float, pnl: float = 0.0, note: str = ""):
+    if is_external_bot_symbol(symbol):
+        print(f"[Real Trade Tracker] 別ボット専有銘柄のため記録をスキップ: {symbol}")
+        return None
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     trades = load_real_trades()
 
@@ -803,12 +812,20 @@ async def sync_real_trades_from_bingx_api(mode: str = 'demo') -> int:
         if not raw_data:
             return 0
 
-        enriched_pnls = attach_bingx_income_fees(raw_data)
-        if not enriched_pnls:
-            return 0
+        enriched_pnls = [
+            item for item in attach_bingx_income_fees(raw_data)
+            if not is_external_bot_symbol(str(item.get("symbol", "")))
+        ]
 
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        trades = load_real_trades()
+        raw_trades = load_real_trades(include_external_bots=True)
+        trades = [
+            t for t in raw_trades
+            if not is_external_bot_symbol(str((t or {}).get("symbol", "")))
+        ]
+        ext_removed_count = len(raw_trades) - len(trades)
+        if not enriched_pnls and ext_removed_count == 0:
+            return 0
         trades, dedup_count = deduplicate_api_synced_closes(
             trades, max_time_diff_sec=900.0, max_pnl_diff_usd=0.50
         )
@@ -922,7 +939,7 @@ async def sync_real_trades_from_bingx_api(mode: str = 'demo') -> int:
                 new_count += 1
                 close_records.append((new_idx, sym, new_side, t_sec, net_inc))
 
-        if new_count > 0 or updated_count > 0 or dedup_count > 0:
+        if new_count > 0 or updated_count > 0 or dedup_count > 0 or ext_removed_count > 0:
             with open(TRADES_FILE, "w", encoding="utf-8") as f:
                 json.dump(trades, f, indent=2, ensure_ascii=False)
             sync_trades_to_csv()
@@ -932,9 +949,9 @@ async def sync_real_trades_from_bingx_api(mode: str = 'demo') -> int:
                 print(f"[PnL Sync] チャート更新エラー: {pe}")
             print(
                 f"[PnL Sync] 取引所API直接同期完了 (Net PnL/手数料控除後): "
-                f"新規追加={new_count}件, 更新={updated_count}件, 重複統合={dedup_count}件 (総履歴: {len(trades)}件)"
+                f"新規追加={new_count}件, 更新={updated_count}件, 重複統合={dedup_count}件, 別ボット除外={ext_removed_count}件 (総履歴: {len(trades)}件)"
             )
-            return new_count + updated_count + dedup_count
+            return new_count + updated_count + dedup_count + ext_removed_count
         else:
             print(f"[PnL Sync] 取引所API同期: 全{len(enriched_pnls)}件の実現損益レコード(Net PnL)は既に完全同期済みです。")
             return 0

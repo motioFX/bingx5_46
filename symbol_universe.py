@@ -18,6 +18,11 @@ BENCHMARK_SYMBOL: str = "BTC-USDT"
 EXCLUDED_MEGA_CAPS: List[str] = ["BTC-USDT", "ETH-USDT"]
 EXCLUDED_TRADE_MEGA_CAPS: List[str] = ["SOL-USDT", "DOGE-USDT", "XRP-USDT"]
 
+# 独立稼働する別ボット（2号機: gold_1h 等）の専有銘柄。
+# 同一口座（VSTデモ/本番）共有時の誤介入・決済・損益混入を防ぐため、
+# 1号機の口座監査・ポジション一括取得・全決済・API損益同期から完全に除外する。
+EXTERNAL_BOT_SYMBOLS: List[str] = ["NCCOGOLD2USD-USDT"]
+
 FIXED_TRADABLE_SYMBOLS: List[str] = [
     "HYPE-USDT",
     "SOL-USDT",
@@ -82,10 +87,22 @@ def to_base_ticker(symbol: str) -> str:
     return norm[:-5] if norm.endswith("-USDT") else norm
 
 
+def is_external_bot_symbol(symbol: str) -> bool:
+    """2号機など独立ボットの専有銘柄（1号機非干渉対象）か判定する。"""
+    norm = normalize_symbol(symbol)
+    if not norm:
+        return False
+    return norm in EXTERNAL_BOT_SYMBOLS
+
+
 def is_tradable_symbol(symbol: str) -> bool:
     """売買エントリー対象アルト21銘柄に含まれるか判定する。"""
     norm = normalize_symbol(symbol)
-    return norm in FIXED_TRADABLE_SYMBOLS and norm not in EXCLUDED_MEGA_CAPS
+    return (
+        norm in FIXED_TRADABLE_SYMBOLS
+        and norm not in EXCLUDED_MEGA_CAPS
+        and not is_external_bot_symbol(norm)
+    )
 
 
 def get_universe_records() -> List[Dict[str, object]]:

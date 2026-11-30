@@ -1,5 +1,6 @@
 from __future__ import annotations
 from bingx5_46_3logic import send_discord, backtester, PositionSizer, calc_add_pct, VPTrailingManager
+from symbol_universe import is_external_bot_symbol
 from decimal import Decimal, ROUND_HALF_UP
 import time
 import pandas as pd
@@ -1019,7 +1020,11 @@ async def flatten_current_position_bingx(
         discord.print_log(f"BingX flatten error: {e}", level="debug")
         return False
 
-async def fetch_all_position_symbols_bingx(coin: str = 'USDT', mode: str = 'demo') -> list[str]:
+async def fetch_all_position_symbols_bingx(
+    coin: str = 'USDT',
+    mode: str = 'demo',
+    exclude_external_bots: bool = True,
+) -> list[str]:
     cred_key = 'bingx_demo' if mode in ("paper", "demo", "testnet") else 'bingx'
     creds = apis_bingx.get(cred_key) or apis_bingx.get('bingx') or {}
     api_key = creds.get("api_key", "")
@@ -1035,15 +1040,22 @@ async def fetch_all_position_symbols_bingx(coin: str = 'USDT', mode: str = 'demo
             for p in positions:
                 amt = float(p.get("positionAmt", 0.0))
                 if abs(amt) > 0:
-                    symbols.append(normalize_symbol(p.get("symbol", "")))
+                    sym = normalize_symbol(p.get("symbol", ""))
+                    if exclude_external_bots and is_external_bot_symbol(sym):
+                        continue
+                    symbols.append(sym)
             return list(set(symbols))
     except Exception as exc:
         discord.print_log(f"BingX fetch_all_position_symbols error: {exc}")
     return []
 
-async def fetch_all_positions_dict_bingx(mode: str = 'demo') -> Optional[Dict[str, dict]]:
+async def fetch_all_positions_dict_bingx(
+    mode: str = 'demo',
+    exclude_external_bots: bool = True,
+) -> Optional[Dict[str, dict]]:
     """BingX API から全保有ポジションを一括取得し、{symbol: position_dict} を返す。
-    通信エラーやタイムアウト時は None を返し、誤判定によるポジション消失扱いを防止する。"""
+    通信エラーやタイムアウト時は None を返し、誤判定によるポジション消失扱いを防止する。
+    exclude_external_bots=True の場合、2号機等の専有銘柄は非干渉のため除外する。"""
     cred_key = 'bingx_demo' if mode in ("paper", "demo", "testnet") else 'bingx'
     creds = apis_bingx.get(cred_key) or apis_bingx.get('bingx') or {}
     api_key = creds.get("api_key", "")
@@ -1058,6 +1070,8 @@ async def fetch_all_positions_dict_bingx(mode: str = 'demo') -> Optional[Dict[st
             pos_map: Dict[str, dict] = {}
             for p in positions_data:
                 sym = normalize_symbol(p.get("symbol", ""))
+                if exclude_external_bots and is_external_bot_symbol(sym):
+                    continue
                 amt = float(p.get("positionAmt", 0.0))
                 entry_px = float(p.get("avgPrice") or p.get("entryPrice") or p.get("avgEntryPrice") or 0.0)
                 unrealized_pnl = float(p.get("unrealizedProfit", 0.0))
@@ -1098,11 +1112,13 @@ async def flatten_all_positions_bingx(
     force_market: bool = True,
     product_type: str = 'SWAP'
 ) -> bool:
-    symbols = await fetch_all_position_symbols_bingx(coin, mode)
+    symbols = await fetch_all_position_symbols_bingx(coin, mode, exclude_external_bots=True)
     if not symbols:
         return True
     all_ok = True
     for sym in symbols:
+        if is_external_bot_symbol(sym):
+            continue
         ok = await flatten_current_position_bingx(sym, coin, mode, reason, take_profit_pct, force_market)
         all_ok = all_ok and ok
     return all_ok

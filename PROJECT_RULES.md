@@ -97,6 +97,9 @@ flowchart TD
 - **地合い先行指標 (`BENCHMARK_SYMBOL`)**: `BTC-USDT`（3窓地合い投票 2票専用。売買エントリー対象からは完全除外）。
 - **データレイク・ノーマライズチャート対象 (`LAKE_UNIVERSE_SYMBOLS`)**: 上記固定21アルト ＋ `BTC-USDT` ＝ **計22銘柄**。
 - **常時取引除外大型 (`EXCLUDED_MEGA_CAPS`)**: `["BTC-USDT", "ETH-USDT"]`（いかなる状況でも売買しない）。
+- **独立稼働ボット専有・非干渉銘柄 (`EXTERNAL_BOT_SYMBOLS`)**:
+  - `["NCCOGOLD2USD-USDT"]`（BingX GOLD 2号機 `gold_1h/` 専有銘柄）。
+  - 同一口座（VSTデモ / 本番）共有時の誤介入・重複 SL 発注・誤決済・損益集計混入を構造的に防止するため、1号機の口座監査（`audit_and_retain_positions` / Graceful Exit）、全ポジション照会（`fetch_all_position_symbols_bingx` / `fetch_all_positions_dict_bingx`）、緊急一括決済（`flatten_all_positions_bingx`）、および取引所 API 実現損益同期・レポート集計（`real_trade_tracker.py`）の対象から完全に除外する（`is_external_bot_symbol`）。
 - **実運用時の中堅アルト特化フィルタ (`EXCLUDED_TRADE_MEGA_CAPS` / `TRADABLE_MID_CAP_SYMBOLS`)**:
   - `SOL-USDT`, `DOGE-USDT`, `XRP-USDT` の超大型3銘柄は板厚・HFT 競争・タイムアウト傾向回避のためライブ選抜およびポートフォリオ評価から除外し、**中堅18アルト (`TRADABLE_MID_CAP_SYMBOLS`)** に集中する（データレイク基盤およびノーマライズ比較では22銘柄すべてを蓄積・評価する）。
 - **外部データ銘柄表記の自動正規化 (`normalize_symbol`)**:
@@ -247,7 +250,7 @@ flowchart TD
 - **24時間 SL クールダウン完全撤廃 (`SL_COOLDOWN_HOURS = 0.0`)**:
   - 損切り・タイムアウト後の 24時間クールダウンおよび 20分間任意再発注停止は廃止済み。同一シグナル確定足での重複エントリー抑止のみ行う。
 - **状態永続化 ＆ Graceful Exit 原則**:
-  - 約定直後に `Data/scale_in_state.json`（および互換メタ `Data/active_positions_meta.json`）へ `strategy`、`timeframe`、`entry_atr`、`init_sl`、`target_tp`、`trough_price`、`be_locked`、`protective_sl_price` / `protective_sl_order_id`、`lake_trade_id`・`lake_selection_id`・`lake_run_id` を永続化し、再起動やスクリーニング対象外化後であっても保有中ポジションはエントリー時の戦略・パラメータで最後まで決済監視（Graceful Exit）する。決済完了時は `record_live_exit_to_lake` でレイクへ書き戻す。
+  - 約定直後に `Data/scale_in_state.json`（および互換メタ `Data/active_positions_meta.json`）へ `strategy`、`timeframe`、`entry_atr`、`init_sl`、`target_tp`、`trough_price`、`be_locked`、`protective_sl_price` / `protective_sl_order_id`、`lake_trade_id`・`lake_selection_id`・`lake_run_id` を永続化し、再起動やスクリーニング対象外化後であっても保有中ポジションはエントリー時の戦略・パラメータで最後まで決済監視（Graceful Exit）する。決済完了時は `record_live_exit_to_lake` でレイクへ書き戻す。ただし `EXTERNAL_BOT_SYMBOLS`（2号機専有銘柄）は Graceful Exit 引き継ぎ対象から完全除外し、一切干渉しない。
 
 ---
 
@@ -264,7 +267,7 @@ flowchart TD
   - **エントリー約定時**: 画像出力は廃止し、約定価格・数量・戦略・TP/SL 条件等のテキスト通知のみ即時送信する。
   - **決済確定時**: `plot_exit_chart`（採用戦略の本来の `mp_period` 完全同期・約定足/決済足時間軸同期・トレード軌跡点線・損益/理由注記）のみを生成・送信し、続けて直近10日間実トレード損益レポート（Clean版・Detail版 2枚）を更新送信する。
 - **取引所 API 実損益同期 (`/openApi/swap/v2/user/income` SSoT / `real_trade_tracker.py`)**:
-  - 起動時・決済直後・定期実行時に `/openApi/swap/v2/user/income` を `incomeType` フィルタなしで一括取得し、`REALIZED_PNL`・`TRADING_FEE`・`FUNDING_FEE` を合算して真の純損益（`Net PnL = gross_pnl + fee`）を `Data/real_trades_history.json` / `Data/trades_history.csv` へ同期する。
+  - 起動時・決済直後・定期実行時に `/openApi/swap/v2/user/income` を `incomeType` フィルタなしで一括取得し、`REALIZED_PNL`・`TRADING_FEE`・`FUNDING_FEE` を合算して真の純損益（`Net PnL = gross_pnl + fee`）を `Data/real_trades_history.json` / `Data/trades_history.csv` へ同期する（`EXTERNAL_BOT_SYMBOLS` に該当する別ボット専有銘柄の損益レコードは同期・集計から完全除外する）。
   - `tranId` 未紐付けのボット決済レコード（`CLOSE`）は、同一銘柄・方向において時刻差 **`900秒`（15分）以内** かつ損益差 **`±$0.50 USDT` 以内** のうち時刻差最小の取引所 `REALIZED_PNL` と照合して統合・重複排除し、手動成行決済（Manual Flatten）や外部決済も漏れなく自動取り込みする。
 - **日次 14日間 理論BT vs 実運用比較レポート ＆ 月次レポート**:
   - 起動時（日次送信枠 `Data/last_daily_14d_report_sent.json` は非消費）および毎日 `09:00 JST`（同日重複防止管理付き）に、直近14日間の理論BT（F7 C4 SSoT: `F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d`・時点1h地合い・2日振れ幅ゲート・2枠・CB `-$1.50`・往復 `0.08%` 手数料）と取引所 API 同期済み実運用 PnL の比較表＆白背景 (`#ffffff`) 2段比較チャート (`Data/daily_14d_bt_vs_live.png`) を送信する。

@@ -170,7 +170,7 @@ MAX_SELECTED_SYMBOLS: int = 20  # 最大選定・監視銘柄数 (Hyperliquid完
 MAX_TRADES_COUNT: int = 1
 
 # [ 5 ] 固定選定銘柄 (主要アルトコイン20銘柄 / Hyperliquid hype5_45 完全統一)
-from symbol_universe import FIXED_TRADABLE_SYMBOLS, EXCLUDED_TRADE_MEGA_CAPS
+from symbol_universe import FIXED_TRADABLE_SYMBOLS, EXCLUDED_TRADE_MEGA_CAPS, is_external_bot_symbol
 
 FIXED_SYMBOLS: List[str] = list(FIXED_TRADABLE_SYMBOLS)
 
@@ -1973,6 +1973,16 @@ async def audit_and_retain_positions(
 
     if not all_pos_symbols:
         discord.print_log("[Account Audit] 口座内に残存ポジションはありません。（全FLAT確認済み）")
+        return symbol_apis, symbol_params_map
+
+    external_skipped = [sym for sym in all_pos_symbols if is_external_bot_symbol(sym)]
+    all_pos_symbols = [sym for sym in all_pos_symbols if not is_external_bot_symbol(sym)]
+    if external_skipped:
+        discord.print_log(
+            f"[Account Audit] 別ボット専有銘柄（非干渉対象）を除外しました: {', '.join(external_skipped)}"
+        )
+    if not all_pos_symbols:
+        discord.print_log("[Account Audit] 1号機管理対象の残存ポジションはありません。（全FLAT確認済み）")
         return symbol_apis, symbol_params_map
 
     discord.print_log(f"[Account Audit] 口座内検出ポジション銘柄: {', '.join(all_pos_symbols)}")
