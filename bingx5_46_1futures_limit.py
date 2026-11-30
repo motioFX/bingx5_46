@@ -3849,7 +3849,13 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                             discord.print_log(f"⚠️ [{sym_p}] F7追随例外: {pe_err}", level="warning")
 
                     # --- Pass 2: 新規候補を全選定し (vol_ratio DESC, symbol ASC) で空き枠に配分 ---
-                    free_slots_f7 = MAX_ACTIVE_POSITIONS - (len(active_positions) + len(pending_entry_orders))
+                    # 口座合算最大2枠共有: 2号機(gold_1h)の保有枠数も差し引いて証拠金圧迫を防止する
+                    from bingx5_46_2api import count_external_bot_positions_bingx
+                    external_bot_slots_f7 = count_external_bot_positions_bingx()
+                    free_slots_f7 = max(
+                        0,
+                        MAX_ACTIVE_POSITIONS - (len(active_positions) + len(pending_entry_orders) + external_bot_slots_f7),
+                    )
                     if free_slots_f7 > 0:
                         f7_candidates: List[Dict[str, Any]] = []
                         for sym_c in selected_symbols:
@@ -4186,8 +4192,10 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                                                 )
                             continue
 
-                        # ケース 2: 新規指値発注 (保有+待機 <= MAX_ACTIVE_POSITIONS かつ 同一確定足重複除外)
-                        if (len(active_positions) + len(pending_entry_orders)) >= MAX_ACTIVE_POSITIONS:
+                        # ケース 2: 新規指値発注 (保有+待機+別ボット保有 <= MAX_ACTIVE_POSITIONS かつ 同一確定足重複除外)
+                        from bingx5_46_2api import count_external_bot_positions_bingx
+                        external_bot_slots_legacy = count_external_bot_positions_bingx()
+                        if (len(active_positions) + len(pending_entry_orders) + external_bot_slots_legacy) >= MAX_ACTIVE_POSITIONS:
                             continue
                         if entry_action != expected_action:
                             continue

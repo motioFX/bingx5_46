@@ -168,6 +168,81 @@ class TestBingXGold1h(unittest.TestCase):
             self.assertTrue(bot.state["pending_optimization"])
             self.assertEqual(bot.state["last_opt_date_jst"], "2026-11-28")
 
+    def test_shared_account_slot_cap_blocks_entry_when_parent_uses_two_slots(self):
+        import asyncio
+        import json
+        import time
+        from datetime import datetime
+        from bingx_gold_bot import BingXGoldBot, JST
+        from discord_notifier import GoldDiscordNotifier
+
+        df = _make_trend_df(150)
+        # Ensure strong clean upward breakout on the last closed bar without triggering spike filter
+        df.loc[df.index[-1], "close"] = float(df["high"].iloc[-21:-1].max()) + 3.0
+        df.loc[df.index[-1], "high"] = float(df.loc[df.index[-1], "close"]) + 0.5
+        df.loc[df.index[-1], "low"] = float(df.loc[df.index[-1], "close"]) - 4.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            parent_hb = tdir / "parent_hb.json"
+            parent_hb.write_text(
+                json.dumps(
+                    {
+                        "timestamp": time.time(),
+                        "active_positions_count": 1,
+                        "pending_entry_count": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            class _FakeAPI:
+                is_air = True
+
+                def fetch_contract_spec(self):
+                    return {"qty_precision": 4.0, "price_precision": 2.0, "min_qty": 0.0006, "taker_fee": 0.0005}
+
+                def fetch_book_ticker(self):
+                    c = float(df["close"].iloc[-1])
+                    return c, c + 0.05, 0.05
+
+                def fetch_closed_1h_klines(self, limit=1000):
+                    return df
+
+            bot = BingXGoldBot(
+                api=_FakeAPI(),
+                notifier=GoldDiscordNotifier(enabled=False),
+                state_file=tdir / "state.json",
+                opt_file=tdir / "opt.json",
+                history_file=tdir / "hist.json",
+                heartbeat_file=tdir / "hb.json",
+                parent_heartbeat_file=parent_hb,
+            )
+            now_05 = datetime(2026, 11, 30, 14, 5, tzinfo=JST)
+            bot.opt_params = {"donchian_period": 20, "ma_period": 30, "ma_type": "SMA", "standby": False}
+            bot.state["last_opt_date_jst"] = now_05.strftime("%Y-%m-%d")
+
+            # 1号機が 保有1 + 待機1 = 2枠 使用中 -> 2号機新規エントリー見送り
+            res_blocked = asyncio.run(bot.process_hourly_cycle(now_jst=now_05, force=True))
+            self.assertEqual(res_blocked["status"], "shared_slot_full")
+            self.assertEqual(res_blocked["other_slots"], 2)
+            self.assertIsNone(bot.state["position"])
+
+            # 1号機が 1枠のみ使用中 -> 2号機新規エントリー許可
+            parent_hb.write_text(
+                json.dumps(
+                    {
+                        "timestamp": time.time(),
+                        "active_positions_count": 1,
+                        "pending_entry_count": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_entered = asyncio.run(bot.process_hourly_cycle(now_jst=now_05, force=True))
+            self.assertEqual(res_entered["status"], "entered")
+            self.assertIsNotNone(bot.state["position"])
+
 
 if __name__ == "__main__":
     unittest.main()

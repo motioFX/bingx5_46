@@ -241,6 +241,35 @@ class BingXGoldAPI:
             }
         return None
 
+    async def count_other_account_positions(self) -> Optional[int]:
+        """口座合算枠共有のため、自銘柄以外の保有中ポジション銘柄数を読み取り専用で返す。
+
+        AIR モードまたは未認証時は 0、API エラー時は None を返す。
+        """
+        if self.is_air or not self.api_key:
+            return 0
+        try:
+            res = await self._request(
+                "GET",
+                "/openApi/swap/v2/user/positions",
+                signed=True,
+            )
+            if res.get("code") != 0:
+                print(f"[BingX API] count_other_account_positions failed: {res}")
+                return None
+            other_syms = set()
+            for p in res.get("data") or []:
+                sym = str(p.get("symbol", "")).upper()
+                if not sym or sym == self.symbol.upper():
+                    continue
+                amt = float(p.get("positionAmt", 0.0) or 0.0)
+                if abs(amt) > 0.0:
+                    other_syms.add(sym)
+            return len(other_syms)
+        except Exception as exc:
+            print(f"[BingX API] count_other_account_positions error: {exc}")
+            return None
+
     async def set_leverage(self, leverage: int = cfg.LEVERAGE) -> bool:
         """Set isolated/cross leverage on BOTH LONG and SHORT position sides."""
         if self.is_air or not self.api_key:

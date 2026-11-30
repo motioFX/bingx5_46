@@ -95,6 +95,7 @@ class BingXGoldBot:
         opt_file: Path = cfg.OPTIMIZED_PARAMS_FILE,
         history_file: Path = cfg.TRADES_HISTORY_FILE,
         heartbeat_file: Path = cfg.HEARTBEAT_FILE,
+        parent_heartbeat_file: Path = cfg.PARENT_BOT_HEARTBEAT_FILE,
     ) -> None:
         self.api = api or BingXGoldAPI()
         self.notifier = notifier or GoldDiscordNotifier(enabled=("--no-discord" not in sys.argv))
@@ -102,6 +103,7 @@ class BingXGoldBot:
         self.opt_file = opt_file
         self.history_file = history_file
         self.heartbeat_file = heartbeat_file
+        self.parent_heartbeat_file = parent_heartbeat_file
 
         self.state: Dict[str, Any] = _load_json(
             self.state_file,
@@ -313,6 +315,20 @@ class BingXGoldBot:
         if not sig.get("should_enter"):
             return {"status": "flat_skip", "reason": sig.get("reason", "")}
 
+        # 口座合算最大2枠共有ガード (1号機 + 2号機 合算で MAX_SHARED_ACCOUNT_POSITIONS を超えない)
+        other_slots = await self.get_other_bot_used_slots()
+        if other_slots >= cfg.MAX_SHARED_ACCOUNT_POSITIONS:
+            self.notifier.send(
+                f"⏸️ **口座合算枠上限によりエントリー見送り** `{cfg.SYMBOL}` ({str(sig['side']).upper()})\n"
+                f"- 他ボット(1号機)使用枠: `{other_slots}` / 口座合算上限: `{cfg.MAX_SHARED_ACCOUNT_POSITIONS}`",
+                force_send=True,
+            )
+            return {
+                "status": "shared_slot_full",
+                "other_slots": other_slots,
+                "side": str(sig["side"]),
+            }
+
         side = str(sig["side"])
         qty = compute_fixed_notional_qty(last_close, cfg.FIXED_NOTIONAL_USDT, spec)
         if qty <= 0:
@@ -350,6 +366,30 @@ class BingXGoldBot:
             force_send=True,
         )
         return {"status": "entered", "side": side, "price": fill_px, "qty": actual_qty}
+
+    async def get_other_bot_used_slots(self, now_ts: Optional[float] = None) -> int:
+        """口座合算枠共有のため、他ボット(1号機)の使用枠数（保有＋待機指値）を読み取り専用で返す。"""
+        now_val = time.time() if now_ts is None else float(now_ts)
+        hb_active = 0
+        hb_pending = 0
+        hb = _load_json(self.parent_heartbeat_file, None)
+        if isinstance(hb, dict):
+            hb_ts = float(hb.get("timestamp", 0.0) or 0.0)
+            if hb_ts > 0 and (now_val - hb_ts) <= cfg.PARENT_HEARTBEAT_STALE_SEC:
+                hb_active = max(0, int(hb.get("active_positions_count", 0) or 0))
+                hb_pending = max(0, int(hb.get("pending_entry_count", 0) or 0))
+
+        api_other: Optional[int] = None
+        if not self.api.is_air:
+            counter_fn = getattr(self.api, "count_other_account_positions", None)
+            if callable(counter_fn):
+                try:
+                    api_other = await counter_fn()
+                except Exception:
+                    api_other = None
+
+        other_active = max(api_other, hb_active) if api_other is not None else hb_active
+        return other_active + hb_pending
 
     def write_heartbeat(self, now_jst: datetime, ws_connected: bool) -> None:
         _save_json(

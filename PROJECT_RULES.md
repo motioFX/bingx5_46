@@ -244,7 +244,9 @@ flowchart TD
 - **レバレッジ・目標サイズ・必要証拠金**: `LEVERAGE_FACTOR = 10.0`（API 経由で設定）、1枠基準想定元本 `BINGX_TARGET_POSITION_VALUE_USDT = 15.0` USDT。発注直前に必要証拠金 `(current_price * lot) / LEVERAGE_FACTOR` が口座利用可能残高を下回る場合は新規発注をスキップする。
 
 ### 5.3 同時保有枠・日次損失サーキットブレーカー・状態永続化
-- **同時保有上限 & 単発1本固定**: `MAX_ACTIVE_POSITIONS = 2`（保有中ポジション ＋ 未約定待機指値の合計）および `MAX_TRADES_COUNT = 1`（初期1枠のみ・ナンピン `ADD_ENTRY` 完全ゼロ）を厳守する。
+- **同時保有上限 & 単発1本固定（2号機との口座合算最大2枠共有）**:
+  - `MAX_ACTIVE_POSITIONS = 2`（1号機保有ポジション ＋ 1号機未約定待機指値 ＋ 2号機 `EXTERNAL_BOT_SYMBOLS` 保有枠の**口座合算合計**）および `MAX_TRADES_COUNT = 1`（初期1枠のみ・ナンピン `ADD_ENTRY` 完全ゼロ）を厳守する。
+  - 2号機（`gold_1h`）がポジション保有中の場合、1号機の空き枠は自動的に最大 1 枠へ制限される（2号機のポジション自体への監視・SL・決済・損益同期は完全非干渉を維持）。
 - **日次回数制限解除 (`DAILY_MAX_TRADES = 0`) ＆ 日次損失 CB (`-$1.50 USDT`)**:
   - 1日あたりのトレード回数上限は撤廃済み。JST 09:00（UTC 00:00）を営業日境界として `Data/daily_trade_state.json` に当日確定損益（推定往復手数料 `0.02% + 0.05%` 控除後ベース）を累積し、未決済含み損を加算した実効損失 `effective_loss = daily_pnl_usdt + min(0, total_unrealized_pnl)` が **`-$1.50 USDT`**（`DAILY_MAX_LOSS_USDT = 1.50`）以下に達した時点で当日の新規エントリーを全面停止し、翌朝 09:00 JST まで待機する（既存ポジションの決済監視は継続）。
 - **24時間 SL クールダウン完全撤廃 (`SL_COOLDOWN_HOURS = 0.0`)**:

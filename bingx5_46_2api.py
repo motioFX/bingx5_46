@@ -1049,13 +1049,47 @@ async def fetch_all_position_symbols_bingx(
         discord.print_log(f"BingX fetch_all_position_symbols error: {exc}")
     return []
 
+_LAST_EXTERNAL_BOT_POSITION_SYMBOLS: Set[str] = set()
+_LAST_EXTERNAL_BOT_SNAPSHOT_OK: bool = False
+
+
+def get_last_external_bot_positions_count() -> int:
+    """直近の fetch_all_positions_dict_bingx 呼び出し時に検出した別ボット専有銘柄の保有件数を返す。"""
+    return len(_LAST_EXTERNAL_BOT_POSITION_SYMBOLS)
+
+
+def count_external_bot_positions_bingx(
+    gold_state_file: Optional[Path] = None,
+    use_api_cache: bool = True,
+) -> int:
+    """口座合算最大枠共有のため、別ボット（2号機 gold_1h）の現在保有枠数を読み取り専用で返す。
+
+    実API（デモ/本番）で直近スナップショットが取得済みの場合は取引所API結果を SSoT として採用し、
+    AIR モードまたはスナップショット未取得時は gold_1h/Data/state_gold.json をフォールバック参照する。
+    """
+    if use_api_cache and (not is_air) and _LAST_EXTERNAL_BOT_SNAPSHOT_OK:
+        return len(_LAST_EXTERNAL_BOT_POSITION_SYMBOLS)
+
+    state_path = gold_state_file or (Path(__file__).resolve().parent / "gold_1h" / "Data" / "state_gold.json")
+    try:
+        if state_path.exists():
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("position"), dict) and data.get("position"):
+                return 1
+    except Exception:
+        pass
+    return 0
+
+
 async def fetch_all_positions_dict_bingx(
     mode: str = 'demo',
     exclude_external_bots: bool = True,
 ) -> Optional[Dict[str, dict]]:
     """BingX API から全保有ポジションを一括取得し、{symbol: position_dict} を返す。
     通信エラーやタイムアウト時は None を返し、誤判定によるポジション消失扱いを防止する。
-    exclude_external_bots=True の場合、2号機等の専有銘柄は非干渉のため除外する。"""
+    exclude_external_bots=True の場合、2号機等の専有銘柄は非干渉のため除外しつつ、
+    枠共有カウント用に別ボット保有銘柄集合のみ内部スナップショットへ記録する。"""
+    global _LAST_EXTERNAL_BOT_POSITION_SYMBOLS, _LAST_EXTERNAL_BOT_SNAPSHOT_OK
     cred_key = 'bingx_demo' if mode in ("paper", "demo", "testnet") else 'bingx'
     creds = apis_bingx.get(cred_key) or apis_bingx.get('bingx') or {}
     api_key = creds.get("api_key", "")
@@ -1068,11 +1102,15 @@ async def fetch_all_positions_dict_bingx(
         if res.get("code") == 0:
             positions_data = res.get("data", [])
             pos_map: Dict[str, dict] = {}
+            ext_syms: Set[str] = set()
             for p in positions_data:
                 sym = normalize_symbol(p.get("symbol", ""))
-                if exclude_external_bots and is_external_bot_symbol(sym):
-                    continue
                 amt = float(p.get("positionAmt", 0.0))
+                if is_external_bot_symbol(sym):
+                    if abs(amt) > 0:
+                        ext_syms.add(sym)
+                    if exclude_external_bots:
+                        continue
                 entry_px = float(p.get("avgPrice") or p.get("entryPrice") or p.get("avgEntryPrice") or 0.0)
                 unrealized_pnl = float(p.get("unrealizedProfit", 0.0))
                 side = str(p.get("positionSide", "")).upper()
@@ -1098,6 +1136,8 @@ async def fetch_all_positions_dict_bingx(
                         pos_entry['sell'] = abs(amt)
                         pos_entry['sell_pos'] = entry_px
                 pos_map[sym] = pos_entry
+            _LAST_EXTERNAL_BOT_POSITION_SYMBOLS = ext_syms
+            _LAST_EXTERNAL_BOT_SNAPSHOT_OK = True
             return pos_map
     except Exception as exc:
         discord.print_log(f"BingX fetch_all_positions_dict error: {exc}", level="warning")

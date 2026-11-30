@@ -68,12 +68,34 @@ class TestExternalBotIsolation(unittest.TestCase):
             self.assertIsNotNone(pos_map)
             assert pos_map is not None
             self.assertEqual(list(pos_map.keys()), ["HYPE-USDT"])
+            # 1号機監視から除外しつつ、枠共有用カウントでは1枠として認識される
+            self.assertEqual(bingx_api.get_last_external_bot_positions_count(), 1)
+            self.assertEqual(bingx_api.count_external_bot_positions_bingx(), 1)
 
             # Optional opt-out still allows raw inspection if explicitly requested
             raw_syms = asyncio.run(
                 bingx_api.fetch_all_position_symbols_bingx(mode="demo", exclude_external_bots=False)
             )
             self.assertCountEqual(raw_syms, ["HYPE-USDT", "NCCOGOLD2USD-USDT"])
+
+    def test_count_external_bot_positions_fallback_to_gold_state_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state_gold.json"
+            state_path.write_text(
+                json.dumps({"position": {"side": "long", "qty": 0.0041}}),
+                encoding="utf-8",
+            )
+            with patch.object(bingx_api, "is_air", True):
+                self.assertEqual(
+                    bingx_api.count_external_bot_positions_bingx(gold_state_file=state_path),
+                    1,
+                )
+            state_path.write_text(json.dumps({"position": None}), encoding="utf-8")
+            with patch.object(bingx_api, "is_air", True):
+                self.assertEqual(
+                    bingx_api.count_external_bot_positions_bingx(gold_state_file=state_path),
+                    0,
+                )
 
     def test_flatten_all_positions_never_flattens_external_bot_symbol(self):
         with (

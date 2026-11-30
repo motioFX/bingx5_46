@@ -22,6 +22,11 @@ DISPLAY_SYMBOL: str = "GOLD(XAU)-USDT"
 FIXED_NOTIONAL_USDT: float = 15.0
 LEVERAGE: int = 10
 
+# 口座合算最大同時保有枠共有 (1号機 + 2号機 合算で最大 2 枠厳守)
+MAX_SHARED_ACCOUNT_POSITIONS: int = 2
+PARENT_BOT_HEARTBEAT_FILE = BASE_DIR.parent / "Data" / "bot_heartbeat.json"
+PARENT_HEARTBEAT_STALE_SEC: int = 180
+
 # コスト・スリッページ前提 (実手数料: Maker 0.02% / Taker 0.05%)
 MAKER_FEE_RATE: float = 0.0002
 TAKER_FEE_RATE: float = 0.0005
