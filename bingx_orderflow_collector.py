@@ -321,15 +321,11 @@ class BingXOrderflowCollector:
                                 flush=True,
                             )
                             break
-                        if hasattr(self._ws_app, "wait"):
-                            try:
-                                await asyncio.wait_for(self._ws_app.wait(), timeout=1.0)
-                                print(f"[{_now_jst_str()}] [OrderflowCollector] WS切断検知 -> 再接続", flush=True)
-                                break
-                            except asyncio.TimeoutError:
-                                pass
-                        else:
-                            await asyncio.sleep(1.0)
+                        ws_task = getattr(self._ws_app, "_task", None)
+                        if ws_task is not None and ws_task.done():
+                            print(f"[{_now_jst_str()}] [OrderflowCollector] WSタスク終了検知 -> 再接続", flush=True)
+                            break
+                        await asyncio.sleep(1.0)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
