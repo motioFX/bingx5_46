@@ -142,8 +142,10 @@ from strategy_f7_two_pillar import (
     F7_MODE_NAME,
     F7_SHORT_STRATEGY,
     calc_atr_series as _f7_calc_atr_series,
+    check_f7_long_orderflow,
     check_f7_no_exhaustion,
     check_f7_short_dispersion,
+    check_f7_short_orderflow,
     compute_h3b_squeeze_1h_entry_levels,
     compute_insurance_stop_price,
     compute_val_poc_30m_entry_levels,
@@ -157,6 +159,22 @@ from strategy_f7_two_pillar import (
     is_f7_strategy,
     should_update_insurance_stop,
 )
+
+_F7_ORDERFLOW_STORE_CACHE: Optional[Any] = None
+
+
+def _get_f7_orderflow_store() -> Optional[Any]:
+    """独立 SQLite WAL オーダーフローストア (`Data/lake/orderflow_lake.db`) をフェイルセーフ取得する."""
+    global _F7_ORDERFLOW_STORE_CACHE
+    if _F7_ORDERFLOW_STORE_CACHE is not None:
+        return _F7_ORDERFLOW_STORE_CACHE
+    try:
+        from orderflow_store import OrderflowStore
+
+        _F7_ORDERFLOW_STORE_CACHE = OrderflowStore()
+        return _F7_ORDERFLOW_STORE_CACHE
+    except Exception:
+        return None
 
 # [ 3 ] ポジション・ロット設定 (PROJECT_RULES.md 準拠)
 BINGX_TARGET_POSITION_VALUE_USDT = 15.0  # 目標投資額 $15.0 USDT (1枠基準)
@@ -2889,6 +2907,7 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
     trade_counts: Dict[str, int] = {}
     last_candle_sync_minute: int = -1
     last_signal_tf_close_map: Dict[Tuple[str, str, int], int] = {}
+    last_of_block_log_map: Dict[Tuple[str, str], int] = {}
     last_trade_time: Dict[str, float] = {}
     last_nanpin_time: Dict[str, float] = {}
     cached_5m_dfs: Dict[str, pd.DataFrame] = {}
@@ -3749,6 +3768,7 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                             return None
                         ns_ev = normalize_symbol(sym_ev)
                         is_nex = ns_ev in norm_excl_set_f7
+                        of_store_ev = _get_f7_orderflow_store()
                         if is_short_f7:
                             sr_ev = float(sym_ret14d_map_f7.get(ns_ev, 0.0) or 0.0)
                             ev_r = evaluate_h3b_squeeze_1h_entry(
@@ -3759,6 +3779,8 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                                 sym_ret14d=sr_ev,
                                 wf90d_paused=wf90d_paused_f7,
                                 norm_disp_2d=norm_disp_2d_f7,
+                                orderflow_store=of_store_ev,
+                                symbol=ns_ev,
                             )
                         else:
                             ev_r = evaluate_val_poc_30m_entry(
@@ -3768,6 +3790,8 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                                 now_utc=now_utc_f7,
                                 overall_regime=overall_u_f7,
                                 norm_amp_2d=norm_amp_2d_f7,
+                                orderflow_store=of_store_ev,
+                                symbol=ns_ev,
                             )
                         ev_r["symbol"] = sym_ev
                         return ev_r
@@ -3867,6 +3891,12 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                             try:
                                 ev_c = await _eval_f7_symbol_signal(sym_c)
                                 if not ev_c or not ev_c.get("should_enter"):
+                                    if ev_c:
+                                        blk_c = str(ev_c.get("block_reason", "") or "")
+                                        sig_c_ts = int(ev_c.get("sig_bar_close_ts", 0) or 0)
+                                        if blk_c.startswith("OF_") and sig_c_ts > 0 and last_of_block_log_map.get((sym_c, active_strat_f7)) != sig_c_ts:
+                                            last_of_block_log_map[(sym_c, active_strat_f7)] = sig_c_ts
+                                            discord.print_log(f"🛡️ [{sym_c}] F7約定フローガード回避 ({active_strat_f7}): {blk_c}")
                                     continue
                                 sig_close_c = int(ev_c.get("sig_bar_close_ts", 0) or 0)
                                 if sig_close_c > 0 and last_signal_tf_close_map.get((sym_c, active_strat_f7, active_iv_f7)) == sig_close_c:
@@ -3909,7 +3939,9 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                                 api.entry_val = val_w
                                 api.entry_vah = vah_w
 
-                                entry_reason_w = f"F7 {active_strat_f7} ({active_iv_f7}m / vr={ev_win.get('vol_ratio', 0.0):.2f} / ATR14={ev_win.get('atr14', 0.0):.4g})"
+                                of_note_w = str(ev_win.get("orderflow_note", "") or "")
+                                of_seg_w = f" / {of_note_w}" if of_note_w else ""
+                                entry_reason_w = f"F7 {active_strat_f7} ({active_iv_f7}m / vr={ev_win.get('vol_ratio', 0.0):.2f} / ATR14={ev_win.get('atr14', 0.0):.4g}{of_seg_w})"
                                 discord.print_log(f"⚡ [{sym_w}] [{active_strat_f7.upper()} 初期{active_side_up_f7}エントリー>>] {entry_reason_w}")
                                 df_send = df_w.copy()
                                 df_send[sig_col_f7] = True

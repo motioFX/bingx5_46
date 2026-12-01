@@ -29,7 +29,7 @@ from symbol_universe import (
 # ---------------------------------------------------------------------------
 # F7 検証済み固定パラメータ (Single Source of Truth)
 # ---------------------------------------------------------------------------
-F7_MODE_NAME: str = "F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d"
+F7_MODE_NAME: str = "F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d_OF"
 F7_LONG_STRATEGY: str = "val_poc_30m"
 F7_SHORT_STRATEGY: str = "h3b_squeeze_1h"
 F7_STRATEGIES: Tuple[str, str] = (F7_LONG_STRATEGY, F7_SHORT_STRATEGY)
@@ -37,6 +37,12 @@ F7_STRATEGIES: Tuple[str, str] = (F7_LONG_STRATEGY, F7_SHORT_STRATEGY)
 F7_NORM_VOL_WINDOW_HOURS: int = 48
 F7_LONG_AMP2D_UNLOCK_PCT: float = 11.0
 F7_SHORT_DISP2D_MIN_PCT: float = 5.0
+
+# 市場約定フローガード (C7 検証済み固定パラメータ / 2021-2026全6年黒字・広域プラトー実証)
+F7_OF_LONG_CVD2H_MIN: float = -0.13
+F7_OF_LONG_ABSORB_MIN: float = -0.05
+F7_OF_SHORT_TRADES_RATIO_MIN: float = 1.8
+F7_OF_SHORT_BTC_BAR_DR_MIN: float = -0.13
 
 F7_MAX_ACTIVE_POSITIONS: int = 2
 F7_POSITION_COST_USDT: float = 15.0
@@ -294,6 +300,84 @@ def check_f7_short_dispersion(
     return True, ""
 
 
+def check_f7_long_orderflow(
+    orderflow_metrics: Optional[Dict[str, Any]],
+) -> Tuple[bool, str]:
+    """`val_poc_30m` (LONG) 用 C7 約定フローガード (`cvd_2h >= -0.13` ＆ `absorption_long >= -0.05`).
+
+    DB 未充足・鮮度切れ・未供給時はフェイルセーフで安全透過する。
+    """
+    if not orderflow_metrics or not bool(orderflow_metrics.get("available", False)):
+        return True, "OF_UNAVAILABLE_PASS"
+
+    cvd_2h = orderflow_metrics.get("cvd_2h")
+    if cvd_2h is not None:
+        try:
+            v_cvd = float(cvd_2h)
+            if np.isfinite(v_cvd) and v_cvd < F7_OF_LONG_CVD2H_MIN:
+                return False, f"OF_LONG_KNIFE(cvd2h={v_cvd:+.3f}<{F7_OF_LONG_CVD2H_MIN:+.2f})"
+        except (TypeError, ValueError):
+            pass
+
+    absorb = orderflow_metrics.get("absorption_long")
+    if absorb is not None:
+        try:
+            v_abs = float(absorb)
+            if np.isfinite(v_abs) and v_abs < F7_OF_LONG_ABSORB_MIN:
+                return False, f"OF_LONG_NO_ABSORB(abs={v_abs:+.3f}<{F7_OF_LONG_ABSORB_MIN:+.2f})"
+        except (TypeError, ValueError):
+            pass
+
+    parts = []
+    if cvd_2h is not None:
+        parts.append(f"cvd2h={float(cvd_2h):+.2f}")
+    if absorb is not None:
+        parts.append(f"abs={float(absorb):+.2f}")
+    src = str(orderflow_metrics.get("source", ""))
+    if src:
+        parts.append(src)
+    return True, f"OF_OK({','.join(parts)})" if parts else "OF_OK"
+
+
+def check_f7_short_orderflow(
+    orderflow_metrics: Optional[Dict[str, Any]],
+) -> Tuple[bool, str]:
+    """`h3b_squeeze_1h` (SHORT) 用 C7 約定フローガード (`trades_ratio >= 1.8` ＆ `btc_bar_dr >= -0.13`).
+
+    DB 未充足・ソース混在遷移（`trades_ratio is None`）・鮮度切れ時は該当項目を安全透過する。
+    """
+    if not orderflow_metrics or not bool(orderflow_metrics.get("available", False)):
+        return True, "OF_UNAVAILABLE_PASS"
+
+    tr_ratio = orderflow_metrics.get("trades_ratio")
+    if tr_ratio is not None:
+        try:
+            v_tr = float(tr_ratio)
+            if np.isfinite(v_tr) and v_tr < F7_OF_SHORT_TRADES_RATIO_MIN:
+                return False, f"OF_SHORT_LOW_TAPESPEED(tr={v_tr:.2f}<{F7_OF_SHORT_TRADES_RATIO_MIN:.1f})"
+        except (TypeError, ValueError):
+            pass
+
+    btc_dr = orderflow_metrics.get("btc_bar_dr")
+    if btc_dr is not None:
+        try:
+            v_btc = float(btc_dr)
+            if np.isfinite(v_btc) and v_btc < F7_OF_SHORT_BTC_BAR_DR_MIN:
+                return False, f"OF_SHORT_BTC_PANIC(btc_dr={v_btc:+.3f}<{F7_OF_SHORT_BTC_BAR_DR_MIN:+.2f})"
+        except (TypeError, ValueError):
+            pass
+
+    parts = []
+    if tr_ratio is not None:
+        parts.append(f"tr={float(tr_ratio):.2f}")
+    if btc_dr is not None:
+        parts.append(f"btc_dr={float(btc_dr):+.2f}")
+    src = str(orderflow_metrics.get("source", ""))
+    if src:
+        parts.append(src)
+    return True, f"OF_OK({','.join(parts)})" if parts else "OF_OK"
+
+
 def _calc_profit_factor(pnls: np.ndarray) -> float:
     if len(pnls) == 0:
         return 0.0
@@ -361,6 +445,9 @@ def evaluate_val_poc_30m_entry(
     now_utc: Optional[int] = None,
     overall_regime: str = "",
     norm_amp_2d: Optional[float] = None,
+    orderflow_metrics: Optional[Dict[str, Any]] = None,
+    orderflow_store: Optional[Any] = None,
+    symbol: Optional[str] = None,
 ) -> Dict[str, Any]:
     """`val_poc_30m` の最新確定 30m 足でのエントリー可否およびシグナル補助 DataFrame を返す."""
     df = _normalize_candle_df(df_30m)
@@ -452,6 +539,23 @@ def evaluate_val_poc_30m_entry(
         return res
     if not (val * F7_LONG_VAL_LOW_MULT <= last_close <= val * F7_LONG_VAL_HIGH_MULT):
         res["block_reason"] = f"OUT_OF_VAL_BAND({last_close:.6g} not in [{val * F7_LONG_VAL_LOW_MULT:.6g}, {val * F7_LONG_VAL_HIGH_MULT:.6g}])"
+        return res
+
+    eff_of = orderflow_metrics
+    if eff_of is None and orderflow_store is not None and symbol:
+        try:
+            eff_of = orderflow_store.compute_f7_orderflow_metrics(
+                symbol=symbol,
+                sig_bar_close_ts=sig_close_ts,
+                timeframe=F7_LONG_TIMEFRAME,
+            )
+        except Exception:
+            eff_of = None
+    of_ok, of_reason = check_f7_long_orderflow(eff_of)
+    res["orderflow"] = eff_of
+    res["orderflow_note"] = of_reason
+    if not of_ok:
+        res["block_reason"] = of_reason
         return res
 
     df_sig.iat[end_idx, df_sig.columns.get_loc("long")] = True
@@ -559,6 +663,9 @@ def evaluate_h3b_squeeze_1h_entry(
     sym_ret14d: Optional[float] = 0.0,
     wf90d_paused: bool = False,
     norm_disp_2d: Optional[float] = None,
+    orderflow_metrics: Optional[Dict[str, Any]] = None,
+    orderflow_store: Optional[Any] = None,
+    symbol: Optional[str] = None,
 ) -> Dict[str, Any]:
     """`h3b_squeeze_1h` の最新確定 1h 足でのエントリー可否およびシグナル補助 DataFrame を返す."""
     df = _normalize_candle_df(df_1h)
@@ -659,6 +766,23 @@ def evaluate_h3b_squeeze_1h_entry(
         return res
     if not (last_don48 > 0.0 and last_close < last_don48):
         res["block_reason"] = f"NO_48H_BREAKDOWN({last_close:.6g}>={last_don48:.6g})"
+        return res
+
+    eff_of = orderflow_metrics
+    if eff_of is None and orderflow_store is not None and symbol:
+        try:
+            eff_of = orderflow_store.compute_f7_orderflow_metrics(
+                symbol=symbol,
+                sig_bar_close_ts=sig_close_ts,
+                timeframe=F7_SHORT_TIMEFRAME,
+            )
+        except Exception:
+            eff_of = None
+    of_ok, of_reason = check_f7_short_orderflow(eff_of)
+    res["orderflow"] = eff_of
+    res["orderflow_note"] = of_reason
+    if not of_ok:
+        res["block_reason"] = of_reason
         return res
 
     df_sig.iat[end_idx, df_sig.columns.get_loc("short")] = True

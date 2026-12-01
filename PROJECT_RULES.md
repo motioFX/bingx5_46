@@ -2,7 +2,7 @@
 
 **Single Source of Truth (`PROJECT_RULES.md`)**
 本ドキュメントは、`d:\python_bitcoin\motiobtc\bingx\bingx5_46`（BingX USDT無期限先物 自動売買ボット / 決済通貨: `USDT`）における取引ロジック、SQLite データレイク、2段階ウォークフォワード OOS、3窓全体地合い＆2日振れ幅ゲート、発注執行・リスク管理、およびサーバー運用に関する唯一の仕様原本です。すべてのコード変更・テスト・デプロイは本仕様に完全準拠して実施します。
-コアアルゴリズム（**F7 Two-Pillar 戦略体系 C4 仕様**: `F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d`）は `hype5_45`（2026-11-28 最新検証仕様）と完全同一の SSoT（`strategy_f7_two_pillar.py`）に統一しつつ、取引基盤として **BingX USDT無期限先物** および **BingX 公式 VST デモ口座（実 API 発注検証）** に特化しています。
+コアアルゴリズム（**F7 Two-Pillar 戦略体系 C7 オーダーフロー拡張仕様**: `F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d_OF`）は、C4 仕様（`hype5_45` 共通 SSoT）に 2021〜2026年全6年因果実証済みの市場約定フローガード（4条件）を統合した単一 SSoT（`strategy_f7_two_pillar.py`）とし、取引基盤として **BingX USDT無期限先物** および **BingX 公式 VST デモ口座（実 API 発注検証）** に特化しています。
 
 ---
 
@@ -73,8 +73,10 @@ flowchart TD
 | `lake_store.py` | SQLite WAL データレイク (`Data/lake/bingx_lake.db`) 9テーブル管理（`backtest_simulated_trades` 時点地合い5カラム含む）・因果結合・軽量監査 CSV 出力 |
 | `candle_5m_store.py` | 固定22銘柄 `5m` 足永続ストア・OKX 等からの過去分自動補完・確定足決定論的リサンプリング (`drop_unclosed=True`) |
 | `bingx_oi_collector.py` | BingX 全対象銘柄の毎時 OI/FR スナップショット蓄積 (`Data/oi_store/{symbol}_oi.csv`) および過去補完 |
+| `orderflow_store.py` | 独立 SQLite WAL オーダーフローDB (`Data/lake/orderflow_lake.db`) 管理・因果5mバケット集計 (`cvd_2h` / `absorption_long` / `trades_ratio` / `btc_bar_dr`)・Binance 公開 REST 初期ウォームアップ補完（標準ライブラリのみ・pandas 不使用） |
+| `bingx_orderflow_collector.py` | 超軽量独立常駐プロセス（pandas 不使用・RAM ~35MB）。BingX WS `{symbol}@trade`（全22銘柄）を受信し、5分バケットへリアルタイム集約して `orderflow_lake.db` へ 10秒バッチ書き込み |
 | `lake_backtest_engine.py` | リークゼロ 2段階ウォークフォワード OOS (`Opt 90d -> Eval 90d`)・時点1h地合い＋2日振れ幅再計算・旧6戦略ポートフォリオリプレイ |
-| `strategy_f7_two_pillar.py` | **F7 Two-Pillar 戦略体系 SSoT**（`val_poc_30m` + `h3b_squeeze_1h`、2日振れ幅指標 `norm_amp_2d` / `norm_disp_2d`、C4 ゲート・BT/ライブ共通判定・保険 SL 算出） |
+| `strategy_f7_two_pillar.py` | **F7 Two-Pillar 戦略体系 SSoT**（`val_poc_30m` + `h3b_squeeze_1h`、2日振れ幅指標 `norm_amp_2d` / `norm_disp_2d`、C7 オーダーフローガード4条件・BT/ライブ共通判定・保険 SL 算出） |
 | `lake_live_bridge.py` | `bingx5_46_1futures_limit.py` 用 F7/レイク接続・`run_f7_screening_for_bot`・`refresh_hourly_regime_for_bot`・`h3b_wf90d` 状態保存・実約定/決済書き戻し |
 | `lake_reproduce.py` / `compare_screening_vs_lake.py` | 保存済み `run_id` からの再現検収 CLI および比較監査 |
 | `record_regime_history.py` | 1h 確定足基準の 3窓地合い履歴 (`regime_snapshots` ＆ `Data/regime_history.csv`) 更新・再構築 |
@@ -134,6 +136,17 @@ flowchart TD
 - 毎時00分（Phase B1）およびスクリーニング時に BingX 全対象銘柄の OI/FR スナップショットを `Data/oi_store/{symbol}_oi.csv` および `market_oi_fr` へ自動蓄積する。
 - `enrich_candles_with_oi_fr` 等で特徴量結合を行う際は、各足確定時刻 `bar_close_utc = ts_utc + tf_sec` 以前の最新確定 OI/FR のみを `merge_asof(..., direction="backward", tolerance=7200)` で結合し、欠損値は `np.nan` 維持で未来参照を構造的に遮断する。
 
+### 2.3.2 市場約定フロー (Orderflow) リアルタイム蓄積 ＆ 因果特徴量 (`orderflow_store.py` / `bingx_orderflow_collector.py`)
+- **独立軽量プロセス ＆ 分離 WAL DB 規約**:
+  - Oracle Cloud VPS #2（RAM 952 MiB）でのメモリ圧迫およびメイン売買ボットのイベントループ遅延を構造的に防ぐため、市場の約定ストリーム（`{symbol}@trade`、全22銘柄）の購読はメインボットと分離した超軽量プロセス `bingx_orderflow_collector.py`（pandas / numpy 不使用・RAM 目安 30〜40 MiB）が担い、専用 DB `Data/lake/orderflow_lake.db`（WAL モード・`busy_timeout=5000`・保持 120日）へ 10秒ごとにバッチ UPSERT する。
+- **5分バケット集約スキーマ (`orderflow_5m`)**:
+  - 生ティックを保存せず、5分境界（`ts_utc = (T // 300000) * 300`）ごとに `open`, `close`, `quote_volume`, `tb_quote`（成行買い USDT：`m == False`）, `delta_quote`（`tb_quote - ts_quote`）, `trades`（約定回数）, `large_buy_usd` / `large_sell_usd`（1約定 `$10,000` 超の大口成行 USDT・将来検証用）, `source`（`bingx_ws` / `binance_rest`）を集約する。
+- **起動時ウォームアップ補完 ＆ ソース一貫性規約**:
+  - コレクター起動時に過去 36h 分の未収録バケットを Binance 先物公開 REST（`fapi/v1/klines`：`source='binance_rest'`）で自動補完し、`bingx_ws` の実測データが存在するバケットは上書きしない。
+  - 無次元比率指標（`bar_dr`, `cvd_2h`, `absorption_long`, `btc_bar_dr`）は取引所間の出来高スケール差を受けないため起動直後から即時有効化する。一方、`trades_ratio`（約定回数比）は取引所ごとの絶対件数差による歪みを防ぐため、過去 20h＋直近 1h の全 21h が同一ソース（`bingx_ws` 充足率 `>= 90%`、または全 `binance_rest`）である場合のみ評価し、混在遷移中は `None`（安全透過）とする。
+- **フェイルセーフ透過原則**:
+  - オーダーフロー DB 未生成・コレクター停止・鮮度切れ（直近確定足に欠損あり）時はエントリー処理を停止・例外終了させず、警告ログを出した上でオーダーフローガードを安全透過（現行 C4 相当として動作継続）する。
+
 ### 2.4 未来リーク遮断 ＆ 2段階ウォークフォワード OOS (`WalkForwardConfig`)
 - **時系列窓分割**:
   1. `Optimization Window` (`opt_days = 90日`): 検証窓と分離して最良パラメータを探索
@@ -183,13 +196,13 @@ flowchart TD
 
 ## §4. F7 Two-Pillar 戦略体系 (`strategy_f7_two_pillar.py` SSoT / `USE_F7_TWO_PILLAR_MODE = True`)
 
-2021年〜2026年11月（50,786時間 / 全6暦年・中堅18アルト固定 `$15.0` 枠・往復 `0.08%` コスト控除後）の因果検証で全6年黒字を達成した **C4 拡張仕様（`F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d`）** を、ライブ（VSTデモ / 本番）およびバックテスト共通の単一仕様（SSoT）として運用する。
+2021年〜2026年11月（51,495時間 / 全6暦年・中堅18アルト固定 `$15.0` 枠・往復 `0.08%` コスト控除後）の因果検証において、IS（2021〜2023）・OOS（2024〜2026）ともに優位性と広域パラメータ頑健性（全6年黒字・最大DD 47%削減）を実証した **C7 オーダーフロー拡張仕様（`F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d_OF`）** を、ライブ（VSTデモ / 本番）およびバックテスト共通の単一仕様（SSoT）として運用する。
 
 ### 4.1 Pillar 仕様一覧（単発 `$15.0 USDT` 固定・ナンピン完全ゼロ）
 | 項目 | Pillar 1: `val_poc_30m` (LONG) | Pillar 2: `h3b_squeeze_1h` (SHORT) |
 |---|---|---|
 | **時間足 / 地合い解放条件** | **`30m` 足** / **`ULTRA_BUY` または (`overall_regime == "BUY"` かつ `norm_amp_2d >= 11.0%`)** | **`1h` 足** / **`overall_regime == "SELL"`** |
-| **除外・前提フィルタ** | `not is_norm_excluded`（BUY除外なし）<br>**欧州時間 (`16:00〜22:00 JST`) 新規禁止 (`NoEU`)**<br>中堅18アルト対象 (`SOL`/`DOGE`/`XRP`/`BTC`/`ETH` 除外) | `not is_norm_excluded`（SELL除外なし）<br>**2日団子相場除外 (`norm_disp_2d >= 5.0%`)**（※`WF90d` ペーパー台帳にも同一適用）<br>**疲れ切り除外 (`NoExh`: `btc_ret14d >= -10%` かつ `sym_ret14d >= -20%`)**<br>**因果90日 WF ヒステリシスゲート (`WF90d`: 直近90日確定台帳 `n >= 10` で `net < -3.00 & pf < 0.85` 休止 / `pf >= 1.00 or net >= 0` 解除)** |
+| **除外・前提フィルタ** | `not is_norm_excluded`（BUY除外なし）<br>**欧州時間 (`16:00〜22:00 JST`) 新規禁止 (`NoEU`)**<br>中堅18アルト対象 (`SOL`/`DOGE`/`XRP`/`BTC`/`ETH` 除外)<br>**約定フローガード (C7)**:<br>① 2h累積デルタ `cvd_2h >= -0.13`（落ちるナイフ回避）<br>② 足内吸収スコア `absorption_long >= -0.05`（貫通陰線回避）<br>※`orderflow_lake.db` 未充足・鮮度切れ時は安全透過 | `not is_norm_excluded`（SELL除外なし）<br>**2日団子相場除外 (`norm_disp_2d >= 5.0%`)**（※`WF90d` ペーパー台帳にも同一適用）<br>**疲れ切り除外 (`NoExh`: `btc_ret14d >= -10%` かつ `sym_ret14d >= -20%`)**<br>**因果90日 WF ヒステリシスゲート (`WF90d`: 直近90日確定台帳 `n >= 10` で `net < -3.00 & pf < 0.85` 休止 / `pf >= 1.00 or net >= 0` 解除)**<br>**約定フローガード (C7)**:<br>③ テープスピード `trades_ratio >= 1.8`（ストップ連鎖発火確認）<br>④ BTC 1h デルタ比率 `btc_bar_dr >= -0.13`（BTCパニック売り底追い回避）<br>※DB未充足・ソース混在遷移時は安全透過 |
 | **エントリー条件** | `warmup >= 155`<br>指数減衰 MP(`period=120`, `half_life=60`, `bins=50`, `va=0.70`)<br>`VAL * 0.965 <= close <= VAL * 1.002`<br>`vol_ratio >= 1.2` | `warmup >= 170`<br>`BB(20, ddof=0)` 幅 `<= q25(168h, min_periods=50)` on `shift(1)`<br>`vol_ratio >= 1.5`<br>`close < low.rolling(48).min().shift(1)` |
 | **利確 (TP) / 損切り (SL)** | TP = `max(VAL + (VAH - VAL) * 0.70, epx * 1.006)`（`VAL >= VAH` 等は `poc` 基準フォールバック）<br>SL = `epx - min(2.0 * ATR14, epx * 0.040)` | **S8b 段階的防衛トレール**:<br>初期 SL = `epx + 2.0 * ATR14`<br>翌足以降 `min(init_sl, trough + 2.0 * prev_atr)`<br>利益 `(epx - min_trough) >= 1.5 * entry_atr` 到達で **`BE_LOCK_SL = epx * 0.9980`** ロック |
 | **地合い反転撤退 (`FlipBE`)** | **`overall_regime == "SELL"` 時のみ** `>= epx * 1.0020` (+0.20%) で決済（`NEUTRAL` では決済しない） | **`overall_regime == "BUY"` 時のみ** `<= epx * 0.9980` (-0.20%) で決済（`NEUTRAL` では決済しない） |
@@ -213,7 +226,22 @@ flowchart TD
 | C0 (旧F7) | `ULTRA_BUY` 限定 | `SELL` + `NoExh` + `WF90d` | 1015 | 49.2% | +\$63.87 | 1.39 | \$8.17 | 6/6 |
 | C2 (Long拡張) | `ULTRA_BUY` or (`BUY` & `amp_2d >= 11%`) | 現行と同等 | 1102 | 49.7% | +\$74.30 | 1.41 | \$7.32 | 6/6 |
 | C3 (Long厳選) | `ALL_BUY` & `amp_2d >= 11%` | 現行と同等 | 722 | 51.5% | +\$69.57 | 1.60 | \$7.18 | 6/6 |
-| **C4 (採用仕様)** | `ULTRA_BUY` or (`BUY` & `amp_2d >= 11%`) | 現行 + **`disp_2d >= 5.0%`** | **966** | **50.7%** | **+\$76.80** | **1.47** | **\$6.92** | **6/6** |
+| **C4 (旧採用仕様)** | `ULTRA_BUY` or (`BUY` & `amp_2d >= 11%`) | 現行 + **`disp_2d >= 5.0%`** | **966** | **50.7%** | **+\$76.80** | **1.47** | **\$6.92** | **6/6** |
+
+#### 4.1.3 市場約定フローガード（C7 仕様）の因果検証根拠（2021〜2026年11月 / Binance 5m オーダーフロー全22銘柄）
+Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11月 / 往復 `0.08%` 手数料・同時最大2枠・日次CB `-$1.50` 適用）を用いた IS（2021〜2023）および OOS（2024〜2026）分割検証において、以下の 4 条件（C7）は全近傍20パターンのプラトー上で全6年黒字と最大DD半減を実証している：
+
+- **特徴量定義（確定時刻 `sig_bar_close_ts` 以前の厳密因果計算）**:
+  - `bar_dr = sum(delta_quote) / sum(quote_volume)`（LONG: 30m=5m×6本 / SHORT: 1h=5m×12本）
+  - `cvd_2h = sum_24bars(delta_quote) / sum_24bars(quote_volume)`（直近2時間）
+  - `absorption_long = bar_dr - 0.15 * clip(((close - open) / open) / 0.01, -3.0, 3.0)`（30m足内での下落に対する買い吸収度）
+  - `trades_ratio = sum_1h(trades) / mean_prev_20h(trades_1h)`（1h足のテープスピード急増比）
+  - `btc_bar_dr` = 同時刻 `BTC-USDT` 1h 確定足の `bar_dr`
+
+| 構成案 | 取引数 | 勝率 | PF | 純損益 (Net) | 最大DD | Ret/DD | IS PF (21-23) | OOS PF (24-26) | 黒字年 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C4 ベースライン（Binance 5m 6年パネル） | 1,018 | 49.9% | 1.31 | +\$55.00 | \$10.67 | 5.16 | 1.21 (+\$18.18) | 1.40 (+\$36.82) | 5/6 |
+| **C7 (採用仕様: 4約定フローガード)** | **747** | **51.3%** | **1.52** | **+\$65.33** | **\$5.65** | **11.55** | **1.38** (+\$23.25) | **1.64** (+\$42.08) | **6/6** |
 
 ### 4.2 旧セッション連動 Pure 6大戦略体系（後方互換・テスト参照用）
 *(旧 `5m/15m` 6戦略・126通りグリッド・`select_session_entry_spec` は `tests/` 後方互換および `USE_F7_TWO_PILLAR_MODE = False` 用に保守維持。通常運用 `USE_F7_TWO_PILLAR_MODE = True` では §4.1 F7 C4 ロジックのみが稼働する)*
@@ -283,7 +311,9 @@ flowchart TD
   - **ホスト**: Oracle Cloud VPS #2 (`158.101.157.117`) / ユーザー: `ubuntu`
   - **SSH秘密鍵**: `C:\Users\user\OneDrive\Desktop\OracleVPS\id_rsa.oracle2`
   - **ディレクトリ / 仮想環境**: `/home/ubuntu/bingx5_46` / `/home/ubuntu/pybot-env`
-  - **自動死活監視 (`check_and_restart.sh`)**: 5分間隔 cron (`*/5 * * * *`) にて `pgrep -f "python.*bingx5_46_1futures_limit.py"` を監視。停止時は既存 `bot_output.log` を最大5世代（`bot_output_prev_*.log`）退避の上、`nohup nice -n 10 /home/ubuntu/pybot-env/bin/python3 -u bingx5_46_1futures_limit.py --demo --loop --skip-history` でアンバッファ起動し、5秒後クラッシュ検知を行う。
+  - **自動死活監視 (`check_and_restart.sh`)**: 5分間隔 cron (`*/5 * * * *`) にて以下 2 プロセスを監視し、停止時は既存ログを最大5世代退避の上でアンバッファ自動復旧・5秒後クラッシュ検知を行う：
+    1. メイン売買ボット: `bingx5_46_1futures_limit.py`（`nohup nice -n 10 /home/ubuntu/pybot-env/bin/python3 -u bingx5_46_1futures_limit.py --demo --loop --skip-history > bot_output.log 2>&1 &`）
+    2. 市場約定フローコレクター: `bingx_orderflow_collector.py`（`nohup nice -n 12 /home/ubuntu/pybot-env/bin/python3 -u bingx_orderflow_collector.py > orderflow_collector.log 2>&1 &` / pandas 不使用・RAM 目安 30〜40 MiB）
 - **標準 Git デプロイ規約（`.py` / `.sh` の SCP 上書き厳禁）**:
   1. ローカル検証（`python -m py_compile`・`python -m unittest discover -s tests -p "test_*.py" -v`）
   2. ローカル Git コミット ＆ プッシュ（`git add` ➔ `git commit` ➔ `git push origin main`）
