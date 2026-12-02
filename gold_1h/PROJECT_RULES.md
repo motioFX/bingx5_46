@@ -54,11 +54,14 @@
 ## §4. データ取得・判定タイミング ＆ 売買ロジック
 
 - **データ取得と判定タイミング**:
-  - WebSocket (`NCCOGOLD2USD-USDT@kline_1h`) でリアルタイム購読＋自動再接続し、判定直前に REST（`/openApi/swap/v3/quote/klines`）で未確定足を除外した確定 `1h` 足を同期する。
+  - WebSocket（`NCCOGOLD2USD-USDT@kline_1h` および **`NCCOGOLD2USD-USDT@trade`**）でリアルタイム購読＋自動再接続し、市場約定を 1h バケットへ集約して専用 SQLite WAL DB（`Data/gold_orderflow.db`、`source='bingx_ws'`）へ 10秒ごとにバッチ蓄積する。
+  - 起動時および日次最適化前に過去 1000h の未収録 1h 約定フローを Binance 公開 REST（`fapi/v1/klines` `XAUUSDT` 優先 / 米国 IP 制限時は `data-api.binance.vision` `PAXGUSDT` 自動フォールバック、`INSERT OR IGNORE` で既存 `bingx_ws` 実測は一切上書きしない）で補完する。
+  - 判定直前に WS 進行中バケットをフラッシュの上、REST（`/openApi/swap/v3/quote/klines`）で未確定足を除外した確定 `1h` 足を同期し、`gold_orderflow.db` の確定足 `bar_dr` を因果結合する。
   - 確定足判定は **毎時 `00分05秒 JST` ごと（同一確定足 `bar_open_ms` につき1回のみ）** 実行する。
 - **エントリー条件（ノーポジ時 かつ 非待機モード時のみ）**:
-  - **ロング**: 直近確定足終値 `> donchian_high`（直前 `donchian_period` 本の最高値）
-  - **ショート**: 直近確定足終値 `< donchian_low`（直前 `donchian_period` 本の最安値）
+  - **ロング**: 直近確定足終値 `> donchian_high`（直前 `donchian_period` 本の最高値）かつ **約定フロー順方向デルタ `dir_dr = +bar_dr >= 0.05`**
+  - **ショート**: 直近確定足終値 `< donchian_low`（直前 `donchian_period` 本の最安値）かつ **約定フロー順方向デルタ `dir_dr = -bar_dr >= 0.05`**
+  - ※ 約定フローガード（`dir_dr >= 0.05`）は全3市場（`fapi XAUUSDT` / `fapi PAXGUSDT` / `spot PAXGUSDT`）の日次ローリング WF 検証で全市場黒字転換・最大 DD 約半減を実証した SSoT 条件として **日次30日最適化 (`run_daily_optimization`) とライブ執行の両方に統一適用 (`Opt+Live`)** する。DB 未収録・欠損（`NaN`）時は安全透過する。
 - **フィルター（スパイク・スプレッド・コスト対ボラティリティ）**:
   - 直近確定足の値幅 `(high - low) >= ATR(14) * 2.5` の異常スパイク足は見送り。
   - 発注時スプレッド `> ATR(14) * 0.15` または `vol_cost_ratio_1h < 0.80` は見送り。

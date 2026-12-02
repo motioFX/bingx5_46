@@ -8,6 +8,38 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+DEFAULT_MIN_DIR_DELTA_RATIO: float = 0.05  # 実証最適値 (Opt+Live統一: Long bar_dr>=+0.05 / Short bar_dr<=-0.05)
+
+
+def check_directional_orderflow(
+    side: str,
+    bar_dr: Any,
+    min_dir_dr: Optional[float] = DEFAULT_MIN_DIR_DELTA_RATIO,
+) -> Tuple[bool, Optional[float], str]:
+    """確定 1h 足の順方向成行デルタ比率 (`dir_dr`) ガード判定.
+
+    - `min_dir_dr is None`: ガード無効（常に通過）
+    - `bar_dr` が欠損 / NaN / 非有限値: フェイルセーフ安全透過
+    - Long: `dir_dr = +bar_dr >= min_dir_dr`
+    - Short: `dir_dr = -bar_dr >= min_dir_dr`
+    """
+    if min_dir_dr is None:
+        return True, None, "OF_DISABLED"
+    if bar_dr is None:
+        return True, None, "OF_UNAVAILABLE_PASS"
+    try:
+        v = float(bar_dr)
+    except (TypeError, ValueError):
+        return True, None, "OF_UNAVAILABLE_PASS"
+    if not math.isfinite(v):
+        return True, None, "OF_UNAVAILABLE_PASS"
+
+    dir_dr = v if str(side).lower() == "long" else -v
+    thr = float(min_dir_dr)
+    if dir_dr < thr:
+        return False, dir_dr, f"OF_BLOCK(dir_dr={dir_dr:+.3f}<{thr:+.2f})"
+    return True, dir_dr, f"OF_OK(dir_dr={dir_dr:+.3f}>={thr:+.2f})"
+
 
 def calc_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     """Compute Wilder ATR(period) series on closed OHLC bars."""
@@ -119,6 +151,7 @@ def backtest_donchian_ma(
     atr_period: int = 14,
     spike_atr_mult: float = 2.5,
     init_sl_atr_mult: float = 2.0,
+    min_dir_delta_ratio: Optional[float] = DEFAULT_MIN_DIR_DELTA_RATIO,
 ) -> Dict[str, Any]:
     """Causal 1h Donchian Breakout + advantageous-only MA trailing backtest."""
     if df_1h is None or len(df_1h) < max(donchian_period, ma_period, atr_period) + 10:
@@ -144,6 +177,10 @@ def backtest_donchian_ma(
     highs = work["high"].astype(float).to_numpy(dtype=np.float64)
     lows = work["low"].astype(float).to_numpy(dtype=np.float64)
     closes = work["close"].astype(float).to_numpy(dtype=np.float64)
+    if "bar_dr" in work.columns:
+        bar_drs = pd.to_numeric(work["bar_dr"], errors="coerce").to_numpy(dtype=np.float64)
+    else:
+        bar_drs = np.full(len(work), np.nan, dtype=np.float64)
 
     warmup = max(int(donchian_period) + 1, int(ma_period), int(atr_period) + 2)
     start_idx = max(warmup, len(work) - int(lookback_bars))
@@ -196,15 +233,21 @@ def backtest_donchian_ma(
                     sl_px = float(mv)
                 continue
 
-        # 2) ノーポジ時のエントリー判定（異常スパイク足除外）
+        # 2) ノーポジ時のエントリー判定（異常スパイク足除外 ＋ 順方向約定フローガード）
         if pos_side is None:
             if (h - l) >= (a * float(spike_atr_mult)):
                 continue
             if c > dch:
+                of_ok, _, _ = check_directional_orderflow("long", bar_drs[i], min_dir_delta_ratio)
+                if not of_ok:
+                    continue
                 pos_side = "long"
                 entry_px = c
                 sl_px = _compute_initial_sl("long", entry_px, a, dch, dcl, init_sl_atr_mult)
             elif c < dcl:
+                of_ok, _, _ = check_directional_orderflow("short", bar_drs[i], min_dir_delta_ratio)
+                if not of_ok:
+                    continue
                 pos_side = "short"
                 entry_px = c
                 sl_px = _compute_initial_sl("short", entry_px, a, dch, dcl, init_sl_atr_mult)
@@ -263,6 +306,7 @@ def run_daily_optimization(
     min_pf: float = 1.15,
     min_trades: int = 3,
     min_vol_cost_ratio_1h: float = 0.80,
+    min_dir_delta_ratio: Optional[float] = DEFAULT_MIN_DIR_DELTA_RATIO,
 ) -> Dict[str, Any]:
     """Run grid search over 60 parameter combinations and apply safety standby gate."""
     vol_metrics = compute_cost_volatility_metrics(
@@ -272,6 +316,11 @@ def run_daily_optimization(
         exit_fee_rate=exit_fee_rate,
         slippage_rate=slippage_rate,
     )
+
+    of_covered_bars = 0
+    if df_1h is not None and (not df_1h.empty) and ("bar_dr" in df_1h.columns):
+        tail_dr = pd.to_numeric(df_1h["bar_dr"].tail(int(lookback_bars)), errors="coerce")
+        of_covered_bars = int(np.isfinite(tail_dr.to_numpy(dtype=np.float64)).sum())
 
     candidates: List[Dict[str, Any]] = []
     for dp in donchian_periods:
@@ -288,6 +337,7 @@ def run_daily_optimization(
                     slippage_rate=slippage_rate,
                     notional_usdt=notional_usdt,
                     lookback_bars=lookback_bars,
+                    min_dir_delta_ratio=min_dir_delta_ratio,
                 )
                 candidates.append(res)
 
@@ -327,6 +377,8 @@ def run_daily_optimization(
         "standby_reason": " / ".join(standby_reasons) if standby_reasons else "ACTIVE",
         "vol_metrics": vol_metrics,
         "lookback_bars": int(min(lookback_bars, len(df_1h))),
+        "min_dir_delta_ratio": min_dir_delta_ratio,
+        "of_covered_bars": of_covered_bars,
     }
 
 
@@ -342,6 +394,7 @@ def evaluate_live_entry(
     spread_atr_max_ratio: float = 0.15,
     init_sl_atr_mult: float = 2.0,
     min_vol_cost_ratio_1h: float = 0.80,
+    min_dir_delta_ratio: Optional[float] = DEFAULT_MIN_DIR_DELTA_RATIO,
 ) -> Dict[str, Any]:
     """Evaluate closed 1h breakout entry signal with spike/spread/volatility filters."""
     if bool(opt_params.get("standby", False)):
@@ -383,7 +436,23 @@ def evaluate_live_entry(
     if vol_m["vol_cost_ratio_1h"] < float(min_vol_cost_ratio_1h):
         return {"should_enter": False, "reason": f"コスト対ボラ不足 (ratio={vol_m['vol_cost_ratio_1h']:.2f} < {min_vol_cost_ratio_1h:.2f})"}
 
+    last_bar_dr = last_bar["bar_dr"] if "bar_dr" in work.columns else None
+    last_of_src = str(last_bar["of_source"]) if "of_source" in work.columns else "none"
+
     if c > dc_high:
+        of_ok, dir_dr, of_note = check_directional_orderflow("long", last_bar_dr, min_dir_delta_ratio)
+        if not of_ok:
+            return {
+                "should_enter": False,
+                "orderflow_blocked": True,
+                "side": "long",
+                "close": c,
+                "bar_dr": float(last_bar_dr) if last_bar_dr is not None else None,
+                "dir_dr": dir_dr,
+                "of_source": last_of_src,
+                "orderflow_note": of_note,
+                "reason": f"約定フローガード見送り (LONG Donchian({dp})上抜け / {of_note} / src={last_of_src})",
+            }
         init_sl = _compute_initial_sl("long", c, atr, dc_high, dc_low, init_sl_atr_mult)
         return {
             "should_enter": True,
@@ -394,10 +463,27 @@ def evaluate_live_entry(
             "donchian_low": dc_low,
             "init_sl": init_sl,
             "vol_cost_ratio_1h": vol_m["vol_cost_ratio_1h"],
-            "reason": f"Donchian({dp})上抜けロング (C={c:.2f} > H={dc_high:.2f})",
+            "bar_dr": float(last_bar_dr) if (last_bar_dr is not None and math.isfinite(float(last_bar_dr))) else None,
+            "dir_dr": dir_dr,
+            "of_source": last_of_src,
+            "orderflow_note": of_note,
+            "reason": f"Donchian({dp})上抜けロング (C={c:.2f} > H={dc_high:.2f} / {of_note})",
         }
 
     if c < dc_low:
+        of_ok, dir_dr, of_note = check_directional_orderflow("short", last_bar_dr, min_dir_delta_ratio)
+        if not of_ok:
+            return {
+                "should_enter": False,
+                "orderflow_blocked": True,
+                "side": "short",
+                "close": c,
+                "bar_dr": float(last_bar_dr) if last_bar_dr is not None else None,
+                "dir_dr": dir_dr,
+                "of_source": last_of_src,
+                "orderflow_note": of_note,
+                "reason": f"約定フローガード見送り (SHORT Donchian({dp})下抜け / {of_note} / src={last_of_src})",
+            }
         init_sl = _compute_initial_sl("short", c, atr, dc_high, dc_low, init_sl_atr_mult)
         return {
             "should_enter": True,
@@ -408,7 +494,11 @@ def evaluate_live_entry(
             "donchian_low": dc_low,
             "init_sl": init_sl,
             "vol_cost_ratio_1h": vol_m["vol_cost_ratio_1h"],
-            "reason": f"Donchian({dp})下抜けショート (C={c:.2f} < L={dc_low:.2f})",
+            "bar_dr": float(last_bar_dr) if (last_bar_dr is not None and math.isfinite(float(last_bar_dr))) else None,
+            "dir_dr": dir_dr,
+            "of_source": last_of_src,
+            "orderflow_note": of_note,
+            "reason": f"Donchian({dp})下抜けショート (C={c:.2f} < L={dc_low:.2f} / {of_note})",
         }
 
     return {

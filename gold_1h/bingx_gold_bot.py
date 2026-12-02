@@ -8,7 +8,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -24,6 +24,7 @@ import gold_config as cfg
 from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty
 from bingx_gold_ws import BingXGoldWS
 from discord_notifier import GoldDiscordNotifier
+from gold_orderflow_store import GoldOrderflowStore
 from gold_strategy import (
     compute_cost_volatility_metrics,
     evaluate_live_entry,
@@ -96,6 +97,7 @@ class BingXGoldBot:
         history_file: Path = cfg.TRADES_HISTORY_FILE,
         heartbeat_file: Path = cfg.HEARTBEAT_FILE,
         parent_heartbeat_file: Path = cfg.PARENT_BOT_HEARTBEAT_FILE,
+        orderflow_store: Optional[GoldOrderflowStore] = None,
     ) -> None:
         self.api = api or BingXGoldAPI()
         self.notifier = notifier or GoldDiscordNotifier(enabled=("--no-discord" not in sys.argv))
@@ -104,6 +106,8 @@ class BingXGoldBot:
         self.history_file = history_file
         self.heartbeat_file = heartbeat_file
         self.parent_heartbeat_file = parent_heartbeat_file
+        self.orderflow_store: GoldOrderflowStore = orderflow_store or GoldOrderflowStore(cfg.ORDERFLOW_DB_PATH)
+        self.ws_client: Optional[BingXGoldWS] = None
 
         self.state: Dict[str, Any] = _load_json(
             self.state_file,
@@ -117,6 +121,23 @@ class BingXGoldBot:
         self.opt_params: Dict[str, Any] = _load_json(self.opt_file, {})
         self.trades_history: List[Dict[str, Any]] = _load_json(self.history_file, [])
 
+    def set_ws_client(self, ws: Optional[BingXGoldWS]) -> None:
+        self.ws_client = ws
+
+    def sync_orderflow_backfill(self) -> Tuple[int, str]:
+        """未収録の過去 1h 約定フローを安全補完する（既存 WS 実測は上書きしない）."""
+        try:
+            cnt, src = self.orderflow_store.backfill_1h_history(
+                symbol=cfg.SYMBOL,
+                hours=cfg.ORDERFLOW_BACKFILL_HOURS,
+            )
+            if cnt > 0:
+                print(f"[GoldOrderflow] ウォームアップ補完完了: +{cnt}行 (source={src})")
+            return cnt, src
+        except Exception as exc:
+            print(f"[GoldOrderflow] backfill warning: {exc}")
+            return 0, "error"
+
     def save_state(self) -> None:
         _save_json(self.state_file, self.state)
 
@@ -126,8 +147,10 @@ class BingXGoldBot:
 
     def run_optimization_now(self, df_1h, spread_abs: float, spec: Dict[str, float], now_jst: datetime) -> Dict[str, Any]:
         """Execute 30-day 60-combo grid optimization and persist result."""
+        self.sync_orderflow_backfill()
+        df_opt = self.orderflow_store.attach_orderflow_to_df(df_1h, cfg.SYMBOL)
         res = run_daily_optimization(
-            df_1h=df_1h,
+            df_1h=df_opt,
             spread_abs=spread_abs,
             entry_fee_rate=float(spec.get("taker_fee", cfg.TAKER_FEE_RATE)),
             exit_fee_rate=float(spec.get("taker_fee", cfg.TAKER_FEE_RATE)),
@@ -140,6 +163,7 @@ class BingXGoldBot:
             min_pf=cfg.MIN_PF,
             min_trades=cfg.MIN_TRADES_OPT,
             min_vol_cost_ratio_1h=cfg.MIN_VOL_COST_RATIO_1H,
+            min_dir_delta_ratio=cfg.MIN_DIR_DELTA_RATIO,
         )
         res["optimized_at_jst"] = now_jst.strftime("%Y-%m-%d %H:%M:%S")
         res["symbol"] = cfg.SYMBOL
@@ -155,7 +179,7 @@ class BingXGoldBot:
         self.notifier.send(
             f"📊 **日次最適化完了 ({now_jst.strftime('%Y-%m-%d %H:%M')} JST)**\n"
             f"- 銘柄: `{cfg.SYMBOL}` (`{cfg.DISPLAY_SYMBOL}`) | 枠: `${cfg.FIXED_NOTIONAL_USDT:.1f} USDT` ({cfg.LEVERAGE}x)\n"
-            f"- 採用パラメータ: Donchian=`{res['donchian_period']}` / MA=`{res['ma_type']}({res['ma_period']})`\n"
+            f"- 採用パラメータ: Donchian=`{res['donchian_period']}` / MA=`{res['ma_type']}({res['ma_period']})` / OF:`dir_dr>={cfg.MIN_DIR_DELTA_RATIO:+.2f}` (`{res.get('of_covered_bars', 0)}/{res.get('lookback_bars', 720)}h`)\n"
             f"- 30日OOS指標: `PF={res['pf']:.2f}` / `Net=${res['net_pnl_usdt']:+.2f}` / 勝率=`{res['win_rate']:.1f}%` (`{res['trade_count']}回`)\n"
             f"- コスト対ボラ比: `1h={vm['vol_cost_ratio_1h']:.2f}` / `1d={vm['vol_cost_ratio_1d']:.2f}` (往復コスト=`${vm['round_trip_cost']:.2f}`)\n"
             f"- 判定: {status_tag}",
@@ -166,11 +190,17 @@ class BingXGoldBot:
     async def process_hourly_cycle(self, now_jst: Optional[datetime] = None, force: bool = False) -> Dict[str, Any]:
         """Run one deterministic hourly closed-bar evaluation cycle."""
         now_jst = now_jst or datetime.now(JST)
+        if self.ws_client is not None:
+            try:
+                self.ws_client.flush_orderflow()
+            except Exception:
+                pass
         spec = self.api.fetch_contract_spec()
         _, _, spread_abs = self.api.fetch_book_ticker()
         df_1h = self.api.fetch_closed_1h_klines(limit=cfg.CANDLE_FETCH_LIMIT)
         if df_1h.empty or len(df_1h) < 120:
             return {"status": "no_data"}
+        df_1h = self.orderflow_store.attach_orderflow_to_df(df_1h, cfg.SYMBOL)
 
         latest_bar_ms = int(df_1h["time_ms"].iloc[-1])
         last_close = float(df_1h["close"].iloc[-1])
@@ -231,6 +261,7 @@ class BingXGoldBot:
         today_jst = now_jst.strftime("%Y-%m-%d")
         need_daily_opt = (
             not self.opt_params
+            or self.opt_params.get("min_dir_delta_ratio") != cfg.MIN_DIR_DELTA_RATIO
             or self.state.get("pending_optimization", False)
             or (now_jst.hour == cfg.DAILY_OPTIMIZE_HOUR_JST and self.state.get("last_opt_date_jst") != today_jst)
         )
@@ -295,7 +326,7 @@ class BingXGoldBot:
                 self.save_state()
                 return {"status": "hold", "reason": tr["reason"]}
 
-        # 4) ノーポジ時のエントリー判定（固定 $15.0 USDT 枠）
+        # 4) ノーポジ時のエントリー判定（固定 $15.0 USDT 枠 ＋ 順方向約定フローガード）
         sig = evaluate_live_entry(
             df_closed_1h=df_1h,
             opt_params=self.opt_params,
@@ -308,12 +339,15 @@ class BingXGoldBot:
             spread_atr_max_ratio=cfg.SPREAD_ATR_MAX_RATIO,
             init_sl_atr_mult=cfg.INIT_SL_ATR_MULT,
             min_vol_cost_ratio_1h=cfg.MIN_VOL_COST_RATIO_1H,
+            min_dir_delta_ratio=cfg.MIN_DIR_DELTA_RATIO,
         )
         self.state["last_evaluated_bar_ms"] = latest_bar_ms
         self.save_state()
 
         if not sig.get("should_enter"):
-            return {"status": "flat_skip", "reason": sig.get("reason", "")}
+            if sig.get("orderflow_blocked"):
+                self.notifier.send(f"🛡️ {sig.get('reason', '')}", force_send=True)
+            return {"status": "flat_skip", "reason": sig.get("reason", ""), "orderflow_blocked": bool(sig.get("orderflow_blocked", False))}
 
         # 口座合算最大2枠共有ガード (1号機 + 2号機 合算で MAX_SHARED_ACCOUNT_POSITIONS を超えない)
         other_slots = await self.get_other_bot_used_slots()
@@ -402,6 +436,7 @@ class BingXGoldBot:
                 "ws_connected": bool(ws_connected),
                 "has_position": self.state.get("position") is not None,
                 "standby": bool(self.opt_params.get("standby", False)),
+                "orderflow_rows": self.orderflow_store.count_rows(),
             },
         )
 
@@ -412,11 +447,13 @@ async def main() -> None:
     sys.stderr = sys.stdout
 
     bot = BingXGoldBot()
+    bot.sync_orderflow_backfill()
     mode_lbl = "AIR Simulation" if bot.api.is_air else ("LIVE" if bot.api.mode == "live" else "VST Demo Real API")
     bot.notifier.send(
         f"=====================================\n"
         f"  bingx_gold_1h START ({mode_lbl})\n"
         f"  Symbol: {cfg.SYMBOL} | Frame: ${cfg.FIXED_NOTIONAL_USDT:.1f} USDT ({cfg.LEVERAGE}x)\n"
+        f"  Orderflow Guard: dir_dr >= {cfg.MIN_DIR_DELTA_RATIO:+.2f} (Opt+Live SSoT)\n"
         f"=====================================",
         force_send="--optimize-only" not in sys.argv,
     )
@@ -436,7 +473,8 @@ async def main() -> None:
         print(f"[Once Complete] {res}")
         return
 
-    ws = BingXGoldWS()
+    ws = BingXGoldWS(orderflow_store=bot.orderflow_store)
+    bot.set_ws_client(ws)
     await ws.start()
     try:
         # 起動直後に初回サイクルを1回評価

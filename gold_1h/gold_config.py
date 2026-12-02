@@ -51,6 +51,13 @@ INIT_SL_ATR_MULT: float = 2.0
 MIN_PF: float = 1.15
 MIN_TRADES_OPT: int = 3
 MIN_VOL_COST_RATIO_1H: float = 0.80
+MIN_DIR_DELTA_RATIO: float = 0.05  # 実証最適値 (Opt+Live統一: Long bar_dr>=+0.05 / Short bar_dr<=-0.05)
+
+# 約定フロー蓄積設定 (2号機専用 WAL DB)
+ORDERFLOW_DB_PATH = DATA_DIR / "gold_orderflow.db"
+ORDERFLOW_BACKFILL_HOURS: int = 1000
+ORDERFLOW_FLUSH_INTERVAL_SEC: float = 10.0
+ORDERFLOW_RETENTION_DAYS: int = 120
 
 # 市場データ長 & 実行スケジュール
 OPT_LOOKBACK_HOURS: int = 720  # 30日
