@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Configuration and safety interlocks for bingx_gold_1h (Bot #2)."""
+"""Configuration and safety interlocks for bingx_gold_1h (Bot #2: 15m Tokyo ORB Retest TP 2.0R)."""
 from __future__ import annotations
 
 import sys
@@ -38,12 +38,35 @@ BINGX_DEMO_REST_URL: str = "https://open-api-vst.bingx.com"
 BINGX_LIVE_REST_URL: str = "https://open-api.bingx.com"
 BINGX_WS_URL: str = "wss://open-api-swap.bingx.com/swap-market"
 
-# 日次最適化探索グリッド (6 * 5 * 2 = 60通り)
+# 新戦略 SSoT 定数 (案3: 15m 東京レンジ ORB リテスト Maker × 固定 TP 2.0R)
+STRATEGY_NAME: str = "GOLD_ORB15M_RETEST_TP2R"
+TIMEFRAME_MIN: int = 15
+TRADING_DAY_ANCHOR_HOUR_JST: int = 7     # 営業日境界 (07:00 JST)
+TOKYO_START_HOUR_JST: int = 9            # 東京レンジ開始 (09:00 JST)
+TOKYO_END_HOUR_JST: int = 15             # 東京レンジ終了 / ブレイク検知開始 (15:00 JST)
+ENTRY_END_HOUR_JST: int = 24             # ブレイク検知終了 (24:00 JST)
+EMA_FAST_DAYS: int = 5                   # 5日 EMA (15m × 480本)
+EMA_SLOW_DAYS: int = 20                  # 20日 EMA (15m × 1920本)
+DAILY_ATR_PERIOD: int = 14               # 確定日足 Wilder ATR(14)
+SL_ATR_1D_MULT: float = 1.0              # 初期 SL = max(1.0 * atr_1d, px * MIN_RISK_PCT)
+MIN_RISK_PCT: float = 0.008              # 最低リスク幅 0.8% (手数料負け防止)
+TP_R_MULT: float = 2.0                   # 固定 TP = +2.0R
+RETEST_TTL_BARS: int = 12                # リテスト指値待機上限 (15m × 12本 = 3時間)
+RETEST_STRICT_PENETRATION: float = 0.0002  # AIR厳格約定貫通マージン (0.02%)
+MIN_TOKYO_RANGE_BARS: int = 3            # 東京レンジ最小有効本数
+SKIP_WEEKEND: bool = True                # 土日 (JST) 新規エントリー除外
+MAX_TRADES_PER_DAY: int = 1              # 1営業日最大1約定
+
+# 市場データ長 & 実行スケジュール (40日分 = 3840本で EMA1920 完全収束保証)
+CANDLE_FETCH_BARS_15M: int = 3840
+EVAL_DELAY_SEC: int = 5
+LOOP_SLEEP_SEC: int = 15
+HEARTBEAT_INTERVAL_SEC: int = 30
+
+# 旧仕様後方互換定数 (既存テスト参照用)
 DONCHIAN_PERIODS = (15, 20, 25, 30, 35, 40)
 MA_PERIODS = (20, 30, 40, 50, 60)
 MA_TYPES = ("SMA", "EMA")
-
-# 戦略・フィルター・リスク管理定数
 ATR_PERIOD: int = 14
 SPIKE_ATR_MULT: float = 2.5
 SPREAD_ATR_MAX_RATIO: float = 0.15
@@ -51,22 +74,15 @@ INIT_SL_ATR_MULT: float = 2.0
 MIN_PF: float = 1.15
 MIN_TRADES_OPT: int = 3
 MIN_VOL_COST_RATIO_1H: float = 0.80
-MIN_DIR_DELTA_RATIO: float = 0.05  # 実証最適値 (Opt+Live統一: Long bar_dr>=+0.05 / Short bar_dr<=-0.05)
-
-# 約定フロー蓄積設定 (2号機専用 WAL DB)
+MIN_DIR_DELTA_RATIO: float = 0.05
 ORDERFLOW_DB_PATH = DATA_DIR / "gold_orderflow.db"
 ORDERFLOW_BACKFILL_HOURS: int = 1000
 ORDERFLOW_FLUSH_INTERVAL_SEC: float = 10.0
 ORDERFLOW_RETENTION_DAYS: int = 120
-
-# 市場データ長 & 実行スケジュール
-OPT_LOOKBACK_HOURS: int = 720  # 30日
+OPT_LOOKBACK_HOURS: int = 720
 OPT_WARMUP_HOURS: int = 100
 CANDLE_FETCH_LIMIT: int = 1000
 DAILY_OPTIMIZE_HOUR_JST: int = 0
-EVAL_DELAY_SEC: int = 5
-LOOP_SLEEP_SEC: int = 15
-HEARTBEAT_INTERVAL_SEC: int = 30
 
 # 永続化ファイルパス
 STATE_FILE = DATA_DIR / "state_gold.json"

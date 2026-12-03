@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for bingx_gold_1h strategy, safety locks, and bot lifecycle."""
+"""Unit tests for bingx_gold_1h (GOLD_ORB15M_RETEST_TP2R strategy, safety locks, and bot lifecycle)."""
 from __future__ import annotations
 
 import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,29 +23,57 @@ from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty
 from bingx_gold_bot import BingXGoldBot
 from discord_notifier import GoldDiscordNotifier
 from gold_strategy import (
-    backtest_donchian_ma,
-    compute_cost_volatility_metrics,
-    evaluate_live_entry,
-    evaluate_live_trailing,
-    run_daily_optimization,
+    BAR_15M_MS,
+    check_retest_limit_fill,
+    compute_orb15m_context,
+    ensure_position_tp_price,
+    evaluate_orb15m_entry,
+    evaluate_orb15m_position_exit,
 )
 
 JST = timezone(timedelta(hours=9))
 
 
-def _make_trend_df(n: int = 850, start_px: float = 3500.0) -> pd.DataFrame:
-    ts0 = pd.Timestamp("2026-10-01T00:00:00Z")
-    times = [ts0 + pd.Timedelta(hours=i) for i in range(n)]
-    rng = np.random.default_rng(42)
-    closes = [start_px]
-    for i in range(1, n):
-        drift = 1.2 if (i % 140) < 80 else -1.1
-        closes.append(max(2000.0, closes[-1] + drift + float(rng.normal(0.0, 3.0))))
-    c = np.array(closes)
-    o = np.roll(c, 1)
-    o[0] = start_px
-    h = np.maximum(o, c) + 4.0
-    l = np.minimum(o, c) - 4.0
+def _make_15m_series(
+    end_jst: datetime,
+    bars: int = 2400,
+    trend: str = "up",
+    tokyo_hi: float = 3700.0,
+    tokyo_lo: float = 3680.0,
+    last_close: float = 3708.0,
+) -> pd.DataFrame:
+    """Create deterministic 15m closed candles ending at end_jst (bar open time)."""
+    end_utc = end_jst.astimezone(timezone.utc)
+    start_utc = end_utc - timedelta(minutes=15 * (bars - 1))
+    times = [start_utc + timedelta(minutes=15 * i) for i in range(bars)]
+    if trend == "up":
+        base = np.linspace(3400.0, 3690.0, bars)
+    else:
+        base = np.linspace(3950.0, 3690.0, bars)
+
+    o = base.copy()
+    c = base.copy()
+    h = base + 12.0
+    l = base - 12.0
+
+    # Set Tokyo range on the final trading day (09:00-15:00 JST)
+    end_day_anchor = (end_jst - timedelta(hours=7)).date()
+    for i, t_utc in enumerate(times):
+        t_jst = t_utc.astimezone(JST)
+        d_anchor = (t_jst - timedelta(hours=7)).date()
+        if d_anchor == end_day_anchor and 9 <= t_jst.hour < 15:
+            mid = 0.5 * (tokyo_hi + tokyo_lo)
+            o[i] = mid
+            c[i] = mid
+            h[i] = tokyo_hi
+            l[i] = tokyo_lo
+
+    # Final bar breakout close
+    o[-1] = 0.5 * (tokyo_hi + tokyo_lo)
+    c[-1] = last_close
+    h[-1] = max(o[-1], c[-1]) + 2.0
+    l[-1] = min(o[-1], c[-1]) - 2.0
+
     return pd.DataFrame({
         "time_ms": [int(t.timestamp() * 1000) for t in times],
         "timestamp": times,
@@ -52,11 +81,11 @@ def _make_trend_df(n: int = 850, start_px: float = 3500.0) -> pd.DataFrame:
         "high": h,
         "low": l,
         "close": c,
-        "volume": np.full(n, 100.0),
+        "volume": np.full(bars, 100.0),
     })
 
 
-class TestBingXGold1h(unittest.TestCase):
+class TestBingXGoldOrb15m(unittest.TestCase):
     def test_safety_lock_and_fixed_notional_qty(self):
         self.assertFalse(cfg.ALLOW_LIVE_TRADING)
         self.assertFalse(cfg.BINGX_IS_LIVE)
@@ -66,182 +95,197 @@ class TestBingXGold1h(unittest.TestCase):
         self.assertFalse(api._is_live_trade_blocked("https://open-api-vst.bingx.com", "/openApi/swap/v2/trade/order"))
 
         spec = {"qty_precision": 4.0, "min_qty": 0.0006}
-        qty = compute_fixed_notional_qty(3665.0, 15.0, spec)
+        qty = compute_fixed_notional_qty(3700.0, 15.0, spec)
         self.assertEqual(qty, 0.0041)
 
-    def test_entry_filters_spike_and_spread(self):
-        df = _make_trend_df(200)
-        # Normal upward breakout on last bar
-        df.loc[df.index[-25:-1], "high"] = 3600.0
-        df.loc[df.index[-25:-1], "low"] = 3580.0
-        df.loc[df.index[-1], ["open", "high", "low", "close"]] = [3595.0, 3610.0, 3592.0, 3608.0]
-        opt = {"donchian_period": 20, "ma_period": 30, "ma_type": "SMA", "standby": False}
+    def test_orb15m_long_and_short_entry_and_filters(self):
+        # 2026-12-03 (Thu) 16:00 JST -> inside 15:00-24:00 entry window
+        t_thu_16 = datetime(2026, 12, 3, 16, 0, tzinfo=JST)
+        df_up = _make_15m_series(t_thu_16, trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3708.0)
+        sig = evaluate_orb15m_entry(df_up)
+        self.assertTrue(sig["should_place_limit"])
+        self.assertEqual(sig["side"], "long")
+        self.assertAlmostEqual(sig["limit_price"], 3700.0, places=4)
+        self.assertGreater(sig["risk"], 3700.0 * 0.008 - 1e-6)
+        self.assertAlmostEqual(sig["tp_price"], sig["limit_price"] + 2.0 * sig["risk"], places=4)
+        self.assertAlmostEqual(sig["sl_price"], sig["limit_price"] - 1.0 * sig["risk"], places=4)
 
-        ok_sig = evaluate_live_entry(df, opt, spread_abs=0.05, entry_fee_rate=0.0005, exit_fee_rate=0.0005, slippage_rate=0.0001)
-        self.assertTrue(ok_sig["should_enter"])
-        self.assertEqual(ok_sig["side"], "long")
+        # Downtrend -> downward breakout triggers short
+        df_dn = _make_15m_series(t_thu_16, trend="down", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3672.0)
+        sig_s = evaluate_orb15m_entry(df_dn)
+        self.assertTrue(sig_s["should_place_limit"])
+        self.assertEqual(sig_s["side"], "short")
+        self.assertAlmostEqual(sig_s["limit_price"], 3680.0, places=4)
 
-        # Wide spread filter
-        bad_spr = evaluate_live_entry(df, opt, spread_abs=5.0, entry_fee_rate=0.0005, exit_fee_rate=0.0005, slippage_rate=0.0001)
-        self.assertFalse(bad_spr["should_enter"])
-        self.assertIn("スプレッド", bad_spr["reason"])
+        # Same trading day already traded -> blocked
+        sig_dup = evaluate_orb15m_entry(df_up, last_traded_day_id=sig["trading_day_id"])
+        self.assertFalse(sig_dup["should_place_limit"])
+        self.assertIn("既に1回約定済み", sig_dup["reason"])
 
-        # Spike candle filter (>= 2.5 * ATR)
-        df_spike = df.copy()
-        df_spike.loc[df_spike.index[-1], "high"] = 3900.0
-        df_spike.loc[df_spike.index[-1], "low"] = 3400.0
-        bad_spk = evaluate_live_entry(df_spike, opt, spread_abs=0.05, entry_fee_rate=0.0005, exit_fee_rate=0.0005, slippage_rate=0.0001)
-        self.assertFalse(bad_spk["should_enter"])
-        self.assertIn("スパイク", bad_spk["reason"])
+        # Outside entry window (14:30 JST) -> blocked
+        t_thu_1430 = datetime(2026, 12, 3, 14, 30, tzinfo=JST)
+        df_early = _make_15m_series(t_thu_1430, trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3710.0)
+        self.assertFalse(evaluate_orb15m_entry(df_early)["should_place_limit"])
 
-    def test_trailing_ratchet_advantageous_only_and_exit(self):
-        df = _make_trend_df(60)
-        df["close"] = np.linspace(3500.0, 3600.0, 60)
-        opt = {"ma_period": 20, "ma_type": "SMA"}
-        # Current SL is well below SMA (~3585), so should ratchet UP
-        up = evaluate_live_trailing(df, "long", 3520.0, opt)
-        self.assertFalse(up["should_exit"])
-        self.assertTrue(up["sl_updated"])
-        self.assertGreater(up["new_sl"], 3520.0)
+        # Weekend (Saturday 16:00 JST) -> blocked
+        t_sat_16 = datetime(2026, 12, 5, 16, 0, tzinfo=JST)
+        df_sat = _make_15m_series(t_sat_16, trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3710.0)
+        sig_sat = evaluate_orb15m_entry(df_sat)
+        self.assertFalse(sig_sat["should_place_limit"])
+        self.assertIn("土日", sig_sat["reason"])
 
-        # If current SL is already higher than SMA, must NOT lower SL
-        hold = evaluate_live_trailing(df, "long", 3598.0, opt)
-        self.assertFalse(hold["should_exit"])
-        self.assertFalse(hold["sl_updated"])
-        self.assertEqual(hold["new_sl"], 3598.0)
+    def test_retest_strict_fill_and_ttl_expiry(self):
+        t0 = datetime(2026, 12, 3, 16, 0, tzinfo=JST)
+        t0_ms = int(t0.timestamp() * 1000)
+        pending = {
+            "side": "long",
+            "limit_price": 3700.0,
+            "sl_price": 3660.0,
+            "tp_price": 3780.0,
+            "trading_day_id": 20261203,
+            "placed_bar_ms": t0_ms,
+            "expire_bar_ms": t0_ms + 12 * BAR_15M_MS,
+        }
+        # Exact touch (3700.0) without 0.02% penetration -> still waiting
+        df_touch = pd.DataFrame([
+            {"time_ms": t0_ms + BAR_15M_MS, "high": 3715.0, "low": 3700.0, "close": 3710.0},
+        ])
+        self.assertEqual(check_retest_limit_fill(pending, df_touch, strict_penetration=0.0002)["status"], "waiting")
 
-        # Close crosses below SMA -> exit signal
-        df_exit = df.copy()
-        df_exit.loc[df_exit.index[-1], "close"] = 3540.0
-        ex = evaluate_live_trailing(df_exit, "long", 3530.0, opt)
-        self.assertTrue(ex["should_exit"])
+        # Penetration below 3700 * 0.9998 = 3699.26 -> filled
+        df_fill = pd.DataFrame([
+            {"time_ms": t0_ms + BAR_15M_MS, "high": 3710.0, "low": 3699.0, "close": 3705.0},
+        ])
+        ev = check_retest_limit_fill(pending, df_fill, strict_penetration=0.0002)
+        self.assertEqual(ev["status"], "filled")
+        self.assertEqual(ev["fill_price"], 3700.0)
+        self.assertFalse(ev["same_bar_sl_hit"])
 
-    def test_optimization_and_standby_on_low_vol_cost_ratio(self):
-        df = _make_trend_df(850)
-        opt = run_daily_optimization(df, spread_abs=0.02, entry_fee_rate=0.0005, exit_fee_rate=0.0005, slippage_rate=0.0001)
-        self.assertEqual(opt["total_combos"], 60)
-        self.assertIn("vol_cost_ratio_1h", opt["vol_metrics"])
-        self.assertIn("vol_cost_ratio_1d", opt["vol_metrics"])
+        # After 12 bars with no touch -> expired
+        df_exp = pd.DataFrame([
+            {"time_ms": t0_ms + i * BAR_15M_MS, "high": 3720.0, "low": 3705.0, "close": 3715.0}
+            for i in range(1, 13)
+        ])
+        self.assertEqual(check_retest_limit_fill(pending, df_exp, strict_penetration=0.0002)["status"], "expired")
 
-        # Huge spread forces standby even if parameters exist
-        opt_standby = run_daily_optimization(df, spread_abs=100.0, entry_fee_rate=0.0005, exit_fee_rate=0.0005, slippage_rate=0.0001)
-        self.assertTrue(opt_standby["standby"])
+    def test_conservative_sl_priority_and_legacy_tp_upgrade(self):
+        pos = {"side": "long", "entry_price": 3700.0, "sl_price": 3660.0, "entry_bar_ms": 1000}
+        upgraded = ensure_position_tp_price(pos, tp_r_mult=2.0)
+        self.assertAlmostEqual(upgraded["tp_price"], 3780.0, places=4)
 
-    def test_holding_position_defers_daily_optimization(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tdir = Path(tmp)
-            df = _make_trend_df(850)
+        # Same bar hits both SL (3655 <= 3660) and TP (3790 >= 3780) -> SL MUST win
+        df_both = pd.DataFrame([{"time_ms": 2000, "high": 3790.0, "low": 3655.0, "close": 3750.0}])
+        ev = evaluate_orb15m_position_exit(upgraded, df_both)
+        self.assertTrue(ev["should_exit"])
+        self.assertEqual(ev["exit_type"], "SL")
 
-            class _FakeAPI(BingXGoldAPI):
-                def __init__(self):
-                    super().__init__(mode="demo", is_air=True)
+        # Clean TP hit
+        df_tp = pd.DataFrame([{"time_ms": 2000, "high": 3785.0, "low": 3695.0, "close": 3780.0}])
+        ev_tp = evaluate_orb15m_position_exit(upgraded, df_tp)
+        self.assertTrue(ev_tp["should_exit"])
+        self.assertEqual(ev_tp["exit_type"], "TP")
 
-                def fetch_contract_spec(self, force=False):
-                    return {"qty_precision": 4.0, "price_precision": 2.0, "min_qty": 0.0006, "taker_fee": 0.0005}
-
-                def fetch_book_ticker(self):
-                    return 3600.0, 3600.05, 0.05
-
-                def fetch_closed_1h_klines(self, limit=1000):
-                    return df
-
-            bot = BingXGoldBot(
-                api=_FakeAPI(),
-                notifier=GoldDiscordNotifier(enabled=False),
-                state_file=tdir / "state.json",
-                opt_file=tdir / "opt.json",
-                history_file=tdir / "hist.json",
-                heartbeat_file=tdir / "hb.json",
-            )
-            # Pre-seed an open long position & yesterday's optimization date
-            bot.opt_params = {"donchian_period": 20, "ma_period": 30, "ma_type": "SMA", "standby": False}
-            bot.state["last_opt_date_jst"] = "2026-11-28"
-            bot.state["position"] = {
-                "side": "long",
-                "qty": 0.0041,
-                "entry_price": 3500.0,
-                "sl_price": 3480.0,
-                "stop_order_id": "AIR_STOP",
-            }
-            now_00 = datetime(2026, 11, 29, 0, 5, tzinfo=JST)
-            asyncio.run(bot.process_hourly_cycle(now_jst=now_00, force=True))
-            self.assertTrue(bot.state["pending_optimization"])
-            self.assertEqual(bot.state["last_opt_date_jst"], "2026-11-28")
-
-    def test_shared_account_slot_cap_blocks_entry_when_parent_uses_two_slots(self):
-        import asyncio
-        import json
-        import time
-        from datetime import datetime
-        from bingx_gold_bot import BingXGoldBot, JST
-        from discord_notifier import GoldDiscordNotifier
-
-        df = _make_trend_df(150)
-        # Ensure strong clean upward breakout on the last closed bar without triggering spike filter
-        df.loc[df.index[-1], "close"] = float(df["high"].iloc[-21:-1].max()) + 3.0
-        df.loc[df.index[-1], "high"] = float(df.loc[df.index[-1], "close"]) + 0.5
-        df.loc[df.index[-1], "low"] = float(df.loc[df.index[-1], "close"]) - 4.0
+    def test_shared_slot_cap_and_live_fill_protection_lifecycle(self):
+        t_thu_16 = datetime(2026, 12, 3, 16, 0, tzinfo=JST)
+        df = _make_15m_series(t_thu_16, trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3708.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             parent_hb = tdir / "parent_hb.json"
             parent_hb.write_text(
-                json.dumps(
-                    {
-                        "timestamp": time.time(),
-                        "active_positions_count": 1,
-                        "pending_entry_count": 1,
-                    }
-                ),
+                json.dumps({"timestamp": time.time(), "active_positions_count": 1, "pending_entry_count": 1}),
                 encoding="utf-8",
             )
 
             class _FakeAPI:
-                is_air = True
+                is_air = False
+                mode = "demo"
+
+                def __init__(self):
+                    self.live_pos = None
+                    self.placed_limits = []
+                    self.placed_stops = []
+                    self.placed_tps = []
+                    self.cancel_all_calls = 0
 
                 def fetch_contract_spec(self):
-                    return {"qty_precision": 4.0, "price_precision": 2.0, "min_qty": 0.0006, "taker_fee": 0.0005}
+                    return {"qty_precision": 4.0, "price_precision": 2.0, "min_qty": 0.0006, "maker_fee": 0.0002, "taker_fee": 0.0005}
 
                 def fetch_book_ticker(self):
-                    c = float(df["close"].iloc[-1])
-                    return c, c + 0.05, 0.05
+                    return 3707.5, 3708.0, 0.5
 
-                def fetch_closed_1h_klines(self, limit=1000):
+                def fetch_closed_15m_klines(self, bars=3840):
                     return df
 
+                async def get_position(self):
+                    return self.live_pos
+
+                async def count_other_account_positions(self):
+                    return 1
+
+                async def set_leverage(self, leverage=10):
+                    return True
+
+                async def cancel_all_orders(self):
+                    self.cancel_all_calls += 1
+                    return True
+
+                async def place_maker_limit_entry(self, side, qty, limit_price):
+                    self.placed_limits.append((side, qty, limit_price))
+                    return True, "ORD_LIM_1", limit_price
+
+                async def place_stop_market(self, side, qty, stop_price, prev_order_id=None):
+                    self.placed_stops.append((side, qty, stop_price))
+                    return "ORD_SL_1"
+
+                async def place_take_profit_market(self, side, qty, tp_price, prev_order_id=None):
+                    self.placed_tps.append((side, qty, tp_price))
+                    return "ORD_TP_1"
+
+            api = _FakeAPI()
             bot = BingXGoldBot(
-                api=_FakeAPI(),
+                api=api,
                 notifier=GoldDiscordNotifier(enabled=False),
                 state_file=tdir / "state.json",
-                opt_file=tdir / "opt.json",
                 history_file=tdir / "hist.json",
                 heartbeat_file=tdir / "hb.json",
                 parent_heartbeat_file=parent_hb,
             )
-            now_05 = datetime(2026, 11, 30, 14, 5, tzinfo=JST)
-            bot.opt_params = {"donchian_period": 20, "ma_period": 30, "ma_type": "SMA", "standby": False}
-            bot.state["last_opt_date_jst"] = now_05.strftime("%Y-%m-%d")
 
-            # 1号機が 保有1 + 待機1 = 2枠 使用中 -> 2号機新規エントリー見送り
-            res_blocked = asyncio.run(bot.process_hourly_cycle(now_jst=now_05, force=True))
-            self.assertEqual(res_blocked["status"], "shared_slot_full")
-            self.assertEqual(res_blocked["other_slots"], 2)
-            self.assertIsNone(bot.state["position"])
+            # 1) Parent uses 2 slots -> blocked
+            res_blk = asyncio.run(bot.process_15m_cycle(now_jst=t_thu_16, force=True))
+            self.assertEqual(res_blk["status"], "shared_slot_full")
+            self.assertIsNone(bot.state["pending_order"])
 
-            # 1号機が 1枠のみ使用中 -> 2号機新規エントリー許可
+            # 2) Parent drops to 1 slot -> limit placed
             parent_hb.write_text(
-                json.dumps(
-                    {
-                        "timestamp": time.time(),
-                        "active_positions_count": 1,
-                        "pending_entry_count": 0,
-                    }
-                ),
+                json.dumps({"timestamp": time.time(), "active_positions_count": 1, "pending_entry_count": 0}),
                 encoding="utf-8",
             )
-            res_entered = asyncio.run(bot.process_hourly_cycle(now_jst=now_05, force=True))
-            self.assertEqual(res_entered["status"], "entered")
+            res_lim = asyncio.run(bot.process_15m_cycle(now_jst=t_thu_16, force=True))
+            self.assertEqual(res_lim["status"], "limit_placed")
+            self.assertIsNotNone(bot.state["pending_order"])
+            self.assertEqual(len(api.placed_limits), 1)
+
+            # 3) Exchange fills limit -> poll_live_status attaches both STOP_MARKET and TAKE_PROFIT_MARKET
+            api.live_pos = {"symbol": cfg.SYMBOL, "side": "long", "qty": 0.0041, "avg_price": 3700.0}
+            res_fill = asyncio.run(bot.poll_live_status(now_jst=t_thu_16 + timedelta(minutes=5)))
+            self.assertEqual(res_fill["status"], "entered")
+            self.assertIsNone(bot.state["pending_order"])
             self.assertIsNotNone(bot.state["position"])
+            self.assertEqual(len(api.placed_stops), 1)
+            self.assertEqual(len(api.placed_tps), 1)
+
+            # 4) Exchange triggers TP -> poll_live_status cancels opposite SL order & records trade
+            api.live_pos = None
+            api.fetch_book_ticker = lambda: (bot.state["position"]["tp_price"], bot.state["position"]["tp_price"] + 0.5, 0.5)
+            prev_cancels = api.cancel_all_calls
+            res_cl = asyncio.run(bot.poll_live_status(now_jst=t_thu_16 + timedelta(hours=10)))
+            self.assertEqual(res_cl["status"], "exchange_closed")
+            self.assertEqual(res_cl["exit_type"], "TP")
+            self.assertGreater(api.cancel_all_calls, prev_cancels)
+            self.assertIsNone(bot.state["position"])
+            self.assertEqual(len(bot.trades_history), 1)
 
 
 if __name__ == "__main__":

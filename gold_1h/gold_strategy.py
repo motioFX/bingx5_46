@@ -584,3 +584,444 @@ def evaluate_live_trailing(
         "ma_val": ma_val,
         "reason": f"保有維持 (C={c:.2f}, SL={sl:.2f}, {mt}{mp}={ma_val:.2f})",
     }
+
+
+# =====================================================================
+# 新戦略 SSoT: GOLD_ORB15M_RETEST_TP2R (案3)
+# 15m 東京レンジ ORB (09:00-15:00 -> 15:00-24:00 JST) × リテスト Maker × 固定 TP 2.0R
+# =====================================================================
+
+BAR_15M_MS: int = 15 * 60 * 1000
+BAR_1D_MS: int = 24 * 60 * 60 * 1000
+JST_OFFSET_MS: int = 9 * 60 * 60 * 1000
+
+
+def calc_wilder_atr_np(
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    period: int = 14,
+) -> np.ndarray:
+    """Wilder ATR(period) を numpy 配列で厳密算出する."""
+    n = len(close)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    tr = np.empty(n, dtype=np.float64)
+    tr[0] = high[0] - low[0]
+    if n > 1:
+        pc = close[:-1]
+        tr[1:] = np.maximum(
+            high[1:] - low[1:],
+            np.maximum(np.abs(high[1:] - pc), np.abs(low[1:] - pc)),
+        )
+    atr = np.full(n, np.nan, dtype=np.float64)
+    if n >= period:
+        alpha = 1.0 / float(period)
+        val = float(np.mean(tr[:period]))
+        atr[period - 1] = val
+        for i in range(period, n):
+            val = val * (1.0 - alpha) + float(tr[i]) * alpha
+            atr[i] = val
+    return atr
+
+
+def calc_ema_np(arr: np.ndarray, span: int) -> np.ndarray:
+    """15m 終値に対する因果 EMA(span) を算出する."""
+    n = len(arr)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    alpha = 2.0 / (float(span) + 1.0)
+    out = np.empty(n, dtype=np.float64)
+    out[0] = float(arr[0])
+    for i in range(1, n):
+        out[i] = alpha * float(arr[i]) + (1.0 - alpha) * out[i - 1]
+    if span > 1:
+        out[: min(span - 1, n)] = np.nan
+    return out
+
+
+def compute_jst_calendar_arrays(
+    time_ms: np.ndarray,
+    anchor_hour_jst: int = 7,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """15m 足開始時刻(UTC ms)から (trading_day_id, hrs_from_anchor, dow_jst) を返す."""
+    dt_utc = pd.to_datetime(time_ms, unit="ms", utc=True)
+    dt_jst = dt_utc.tz_convert("Asia/Tokyo")
+    hour = dt_jst.hour.to_numpy(dtype=np.int32)
+    minute = dt_jst.minute.to_numpy(dtype=np.int32)
+    dow = dt_jst.dayofweek.to_numpy(dtype=np.int32)  # 0=Mon..6=Sun
+    shifted = dt_jst - pd.Timedelta(hours=int(anchor_hour_jst))
+    day_id = (
+        shifted.year.to_numpy(dtype=np.int64) * 10000
+        + shifted.month.to_numpy(dtype=np.int64) * 100
+        + shifted.day.to_numpy(dtype=np.int64)
+    )
+    hrs_from_anchor = (((hour - int(anchor_hour_jst)) % 24) + minute / 60.0).astype(np.float64)
+    return day_id, hrs_from_anchor, dow
+
+
+def compute_daily_atr_causal(
+    df_closed_15m: pd.DataFrame,
+    daily_atr_period: int = 14,
+) -> np.ndarray:
+    """確定済み 15m 足から確定日足(1D)をリサンプリングし、因果的な日足 Wilder ATR(14) を各 15m 足へ結合する."""
+    n = len(df_closed_15m)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    ts = df_closed_15m["time_ms"].to_numpy(dtype=np.int64)
+    h = df_closed_15m["high"].to_numpy(dtype=np.float64)
+    l = df_closed_15m["low"].to_numpy(dtype=np.float64)
+    c = df_closed_15m["close"].to_numpy(dtype=np.float64)
+
+    day_ts = (ts // BAR_1D_MS) * BAR_1D_MS
+    tmp = pd.DataFrame({"day_ts": day_ts, "high": h, "low": l, "close": c})
+    grouped = tmp.groupby("day_ts", as_index=False).agg(
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        cnt=("close", "count"),
+    )
+    # 96本揃った完全確定日足のみ採用（欠損日があっても >=80本なら実用許容）
+    complete = grouped[grouped["cnt"] >= 80].sort_values("day_ts").reset_index(drop=True)
+    if len(complete) >= daily_atr_period + 1:
+        a1d = calc_wilder_atr_np(
+            complete["high"].to_numpy(dtype=np.float64),
+            complete["low"].to_numpy(dtype=np.float64),
+            complete["close"].to_numpy(dtype=np.float64),
+            period=int(daily_atr_period),
+        )
+        # 日足確定時刻 = day_ts + 86400s / 15m足確定時刻 = ts + 900s で厳密因果マージ
+        df_1d = pd.DataFrame({"close_ts": complete["day_ts"].to_numpy(dtype=np.int64) + BAR_1D_MS, "atr_1d": a1d})
+        df_cur = pd.DataFrame({"close_ts": ts + BAR_15M_MS})
+        merged = pd.merge_asof(df_cur, df_1d, on="close_ts", direction="backward")
+        out = merged["atr_1d"].to_numpy(dtype=np.float64)
+        if not np.isnan(out[-1]) and out[-1] > 0:
+            return out
+
+    # フォールバック（短期テストデータ等で日足本数不足時）
+    atr_15 = calc_wilder_atr_np(h, l, c, period=14)
+    return atr_15 * math.sqrt(96.0)
+
+
+def compute_orb15m_risk_and_levels(
+    side: str,
+    entry_px: float,
+    atr_1d: float,
+    sl_atr_1d_mult: float = 1.0,
+    min_risk_pct: float = 0.008,
+    tp_r_mult: float = 2.0,
+) -> Dict[str, float]:
+    """案3 固定 SL (max(1.0*atr_1d, 0.8%)) および 固定 TP (2.0R) を算出する."""
+    px = float(entry_px)
+    a1d = float(atr_1d) if (atr_1d is not None and math.isfinite(float(atr_1d)) and float(atr_1d) > 0) else 0.0
+    risk = max(a1d * float(sl_atr_1d_mult), px * float(min_risk_pct))
+    if str(side).lower() == "long":
+        sl_px = px - risk
+        tp_px = px + risk * float(tp_r_mult)
+    else:
+        sl_px = px + risk
+        tp_px = px - risk * float(tp_r_mult)
+    return {"risk": float(risk), "sl_price": float(sl_px), "tp_price": float(tp_px)}
+
+
+def ensure_position_tp_price(pos: Dict[str, Any], tp_r_mult: float = 2.0) -> Dict[str, Any]:
+    """旧仕様から引き継いだ tp_price 未設定ポジションに対し、SL距離基準で固定 TP 2.0R を補完する."""
+    if not pos:
+        return pos
+    if pos.get("tp_price") is not None and float(pos.get("tp_price") or 0.0) > 0:
+        return pos
+    epx = float(pos.get("entry_price", 0.0) or 0.0)
+    sl = float(pos.get("sl_price", 0.0) or 0.0)
+    side = str(pos.get("side", "long")).lower()
+    if epx <= 0:
+        return pos
+    risk = abs(epx - sl) if sl > 0 else (epx * 0.008)
+    risk = max(risk, epx * 0.004)
+    tp_px = (epx + risk * float(tp_r_mult)) if side == "long" else (epx - risk * float(tp_r_mult))
+    updated = dict(pos)
+    updated["risk"] = round(risk, 4)
+    updated["tp_price"] = round(tp_px, 4)
+    return updated
+
+
+def compute_orb15m_context(
+    df_closed_15m: pd.DataFrame,
+    anchor_hour_jst: int = 7,
+    tokyo_start_hour_jst: int = 9,
+    tokyo_end_hour_jst: int = 15,
+    ema_fast_days: int = 5,
+    ema_slow_days: int = 20,
+    daily_atr_period: int = 14,
+) -> Dict[str, Any]:
+    """最新確定 15m 足における東京レンジ・HTF EMA(5d/20d)・確定日足 ATR(14) コンテキストを返す."""
+    if df_closed_15m is None or df_closed_15m.empty:
+        return {"valid": False, "reason": "15mデータ空"}
+
+    work = df_closed_15m.sort_values("time_ms").drop_duplicates(subset=["time_ms"]).reset_index(drop=True)
+    ts = work["time_ms"].to_numpy(dtype=np.int64)
+    h = work["high"].to_numpy(dtype=np.float64)
+    l = work["low"].to_numpy(dtype=np.float64)
+    c = work["close"].to_numpy(dtype=np.float64)
+
+    day_id, hrs07, dow = compute_jst_calendar_arrays(ts, anchor_hour_jst=anchor_hour_jst)
+    cur_day = int(day_id[-1])
+    cur_hr = float(hrs07[-1])
+    cur_dow = int(dow[-1])
+
+    # 当営業日の東京レンジ (09:00-15:00 JST => hrs07 in [2.0, 8.0))
+    tky_s = float((int(tokyo_start_hour_jst) - int(anchor_hour_jst)) % 24)
+    tky_e = float((int(tokyo_end_hour_jst) - int(anchor_hour_jst)) % 24)
+    tky_mask = (day_id == cur_day) & (hrs07 >= tky_s) & (hrs07 < tky_e)
+    tky_bars = int(np.sum(tky_mask))
+    tky_hi = float(np.max(h[tky_mask])) if tky_bars > 0 else float("nan")
+    tky_lo = float(np.min(l[tky_mask])) if tky_bars > 0 else float("nan")
+
+    fast_span = int(ema_fast_days) * 96
+    slow_span = int(ema_slow_days) * 96
+    ema_fast_arr = calc_ema_np(c, fast_span)
+    ema_slow_arr = calc_ema_np(c, slow_span)
+    ema_fast = float(ema_fast_arr[-1]) if len(ema_fast_arr) else float("nan")
+    ema_slow = float(ema_slow_arr[-1]) if len(ema_slow_arr) else float("nan")
+
+    if math.isfinite(ema_fast) and math.isfinite(ema_slow):
+        trend_dir = "long" if ema_fast > ema_slow else ("short" if ema_fast < ema_slow else "none")
+    else:
+        trend_dir = "none"
+
+    atr_1d_arr = compute_daily_atr_causal(work, daily_atr_period=daily_atr_period)
+    atr_1d = float(atr_1d_arr[-1]) if len(atr_1d_arr) else float("nan")
+
+    return {
+        "valid": True,
+        "bar_count": len(work),
+        "latest_bar_ms": int(ts[-1]),
+        "close": float(c[-1]),
+        "high": float(h[-1]),
+        "low": float(l[-1]),
+        "trading_day_id": cur_day,
+        "hrs07": cur_hr,
+        "dow_jst": cur_dow,
+        "is_weekend": cur_dow in (5, 6),
+        "tokyo_hi": tky_hi,
+        "tokyo_lo": tky_lo,
+        "tokyo_bars": tky_bars,
+        "ema_fast": ema_fast,
+        "ema_slow": ema_slow,
+        "trend_dir": trend_dir,
+        "atr_1d": atr_1d,
+    }
+
+
+def evaluate_orb15m_entry(
+    df_closed_15m: pd.DataFrame,
+    last_traded_day_id: int = 0,
+    anchor_hour_jst: int = 7,
+    tokyo_start_hour_jst: int = 9,
+    tokyo_end_hour_jst: int = 15,
+    entry_end_hour_jst: int = 24,
+    ema_fast_days: int = 5,
+    ema_slow_days: int = 20,
+    daily_atr_period: int = 14,
+    sl_atr_1d_mult: float = 1.0,
+    min_risk_pct: float = 0.008,
+    tp_r_mult: float = 2.0,
+    retest_ttl_bars: int = 12,
+    min_tokyo_bars: int = 3,
+    skip_weekend: bool = True,
+) -> Dict[str, Any]:
+    """確定 15m 足に対する案3（東京ORB リテスト Maker × 固定 TP 2.0R）エントリー判定."""
+    ctx = compute_orb15m_context(
+        df_closed_15m,
+        anchor_hour_jst=anchor_hour_jst,
+        tokyo_start_hour_jst=tokyo_start_hour_jst,
+        tokyo_end_hour_jst=tokyo_end_hour_jst,
+        ema_fast_days=ema_fast_days,
+        ema_slow_days=ema_slow_days,
+        daily_atr_period=daily_atr_period,
+    )
+    if not ctx.get("valid"):
+        return {"should_place_limit": False, "reason": ctx.get("reason", "データ不足"), "context": ctx}
+
+    cur_day = int(ctx["trading_day_id"])
+    if skip_weekend and ctx["is_weekend"]:
+        return {"should_place_limit": False, "reason": "土日除外 (JST)", "context": ctx}
+
+    if int(last_traded_day_id or 0) == cur_day:
+        return {"should_place_limit": False, "reason": f"当営業日({cur_day})は既に1回約定済み", "context": ctx}
+
+    ew_s = float((int(tokyo_end_hour_jst) - int(anchor_hour_jst)) % 24)
+    ew_e = float(int(entry_end_hour_jst) - int(anchor_hour_jst))
+    if not (ew_s <= float(ctx["hrs07"]) < ew_e):
+        return {
+            "should_place_limit": False,
+            "reason": f"エントリー時間外 (15:00-24:00 JST対象 / hrs07={ctx['hrs07']:.2f})",
+            "context": ctx,
+        }
+
+    if int(ctx["tokyo_bars"]) < int(min_tokyo_bars) or (not math.isfinite(ctx["tokyo_hi"])) or ctx["tokyo_hi"] <= ctx["tokyo_lo"]:
+        return {"should_place_limit": False, "reason": f"東京レンジ未確定 (bars={ctx['tokyo_bars']})", "context": ctx}
+
+    trend_dir = str(ctx["trend_dir"])
+    if trend_dir not in ("long", "short"):
+        return {
+            "should_place_limit": False,
+            "reason": f"上位足EMA未収束 (bars={ctx['bar_count']})",
+            "context": ctx,
+        }
+
+    atr_1d = float(ctx["atr_1d"])
+    if (not math.isfinite(atr_1d)) or atr_1d <= 0:
+        return {"should_place_limit": False, "reason": "日足ATR算出不可", "context": ctx}
+
+    c = float(ctx["close"])
+    tky_hi = float(ctx["tokyo_hi"])
+    tky_lo = float(ctx["tokyo_lo"])
+
+    side: Optional[str] = None
+    limit_px = 0.0
+    if trend_dir == "long" and c > tky_hi:
+        side = "long"
+        limit_px = tky_hi
+    elif trend_dir == "short" and c < tky_lo:
+        side = "short"
+        limit_px = tky_lo
+
+    if side is None:
+        return {
+            "should_place_limit": False,
+            "reason": f"ブレイク未達 (dir={trend_dir}, C={c:.2f}, TKY=[{tky_lo:.2f}..{tky_hi:.2f}])",
+            "context": ctx,
+        }
+
+    lvls = compute_orb15m_risk_and_levels(
+        side=side,
+        entry_px=limit_px,
+        atr_1d=atr_1d,
+        sl_atr_1d_mult=sl_atr_1d_mult,
+        min_risk_pct=min_risk_pct,
+        tp_r_mult=tp_r_mult,
+    )
+    placed_bar_ms = int(ctx["latest_bar_ms"])
+    expire_bar_ms = placed_bar_ms + int(retest_ttl_bars) * BAR_15M_MS
+    return {
+        "should_place_limit": True,
+        "side": side,
+        "limit_price": limit_px,
+        "sl_price": lvls["sl_price"],
+        "tp_price": lvls["tp_price"],
+        "risk": lvls["risk"],
+        "atr_1d": atr_1d,
+        "trading_day_id": cur_day,
+        "placed_bar_ms": placed_bar_ms,
+        "expire_bar_ms": expire_bar_ms,
+        "reason": (
+            f"東京ORB 15m {side.upper()}ブレイク (C={c:.2f} {'>' if side == 'long' else '<'} "
+            f"TKY={limit_px:.2f} | EMA5d={ctx['ema_fast']:.2f} {'>' if side == 'long' else '<'} EMA20d={ctx['ema_slow']:.2f} "
+            f"| ATR1d={atr_1d:.2f})"
+        ),
+        "context": ctx,
+    }
+
+
+def check_retest_limit_fill(
+    pending: Dict[str, Any],
+    df_closed_15m: pd.DataFrame,
+    strict_penetration: float = 0.0002,
+    anchor_hour_jst: int = 7,
+) -> Dict[str, Any]:
+    """待機中リテスト Maker 指値の厳格約定(0.02%貫通)または TTL/日替わり失効を判定する (AIR / 因果検証用)."""
+    if not pending or df_closed_15m is None or df_closed_15m.empty:
+        return {"status": "waiting"}
+
+    work = df_closed_15m.sort_values("time_ms").drop_duplicates(subset=["time_ms"]).reset_index(drop=True)
+    placed_ms = int(pending.get("placed_bar_ms", 0))
+    expire_ms = int(pending.get("expire_bar_ms", 0))
+    orig_day = int(pending.get("trading_day_id", 0))
+    side = str(pending.get("side", "long")).lower()
+    limit_px = float(pending.get("limit_price", 0.0))
+    sl_px = float(pending.get("sl_price", 0.0))
+
+    sub = work[work["time_ms"] > placed_ms].reset_index(drop=True)
+    if sub.empty:
+        return {"status": "waiting"}
+
+    sub_days, _, _ = compute_jst_calendar_arrays(sub["time_ms"].to_numpy(dtype=np.int64), anchor_hour_jst=anchor_hour_jst)
+    for idx in range(len(sub)):
+        b_ms = int(sub["time_ms"].iloc[idx])
+        b_day = int(sub_days[idx])
+        if orig_day > 0 and b_day != orig_day:
+            return {"status": "expired", "reason": f"営業日切替キャンセル ({orig_day} -> {b_day})", "bar_ms": b_ms}
+        if expire_ms > 0 and b_ms > expire_ms:
+            return {"status": "expired", "reason": "リテスト待機TTL満了 (12本/3h)", "bar_ms": b_ms}
+
+        bh = float(sub["high"].iloc[idx])
+        bl = float(sub["low"].iloc[idx])
+        if side == "long":
+            if bl <= limit_px * (1.0 - float(strict_penetration)):
+                return {
+                    "status": "filled",
+                    "fill_price": limit_px,
+                    "fill_bar_ms": b_ms,
+                    "same_bar_sl_hit": bool(sl_px > 0 and bl <= sl_px),
+                }
+        else:
+            if bh >= limit_px * (1.0 + float(strict_penetration)):
+                return {
+                    "status": "filled",
+                    "fill_price": limit_px,
+                    "fill_bar_ms": b_ms,
+                    "same_bar_sl_hit": bool(sl_px > 0 and bh >= sl_px),
+                }
+
+    latest_ms = int(sub["time_ms"].iloc[-1])
+    if expire_ms > 0 and latest_ms >= expire_ms:
+        return {"status": "expired", "reason": "リテスト待機TTL満了 (12本/3h)", "bar_ms": latest_ms}
+    return {"status": "waiting"}
+
+
+def evaluate_orb15m_position_exit(
+    pos: Dict[str, Any],
+    df_closed_15m: pd.DataFrame,
+    live_bid: Optional[float] = None,
+    live_ask: Optional[float] = None,
+) -> Dict[str, Any]:
+    """保有中ポジションの固定 SL / 固定 TP 到達判定（同一足同時接触は必ず SL 優先の保守判定）."""
+    if not pos:
+        return {"should_exit": False, "reason": "no_position"}
+    p = ensure_position_tp_price(pos)
+    side = str(p.get("side", "long")).lower()
+    sl_px = float(p.get("sl_price", 0.0) or 0.0)
+    tp_px = float(p.get("tp_price", 0.0) or 0.0)
+    entry_bar_ms = int(p.get("entry_bar_ms", 0) or 0)
+
+    if df_closed_15m is not None and not df_closed_15m.empty:
+        sub = df_closed_15m[df_closed_15m["time_ms"] > entry_bar_ms].sort_values("time_ms")
+        for _, row in sub.iterrows():
+            bh = float(row["high"])
+            bl = float(row["low"])
+            b_ms = int(row["time_ms"])
+            if side == "long":
+                if sl_px > 0 and bl <= sl_px:
+                    return {"should_exit": True, "exit_type": "SL", "exit_price": sl_px, "bar_ms": b_ms, "reason": f"固定SL到達 (L={bl:.2f} <= SL={sl_px:.2f})"}
+                if tp_px > 0 and bh >= tp_px:
+                    return {"should_exit": True, "exit_type": "TP", "exit_price": tp_px, "bar_ms": b_ms, "reason": f"固定TP 2.0R到達 (H={bh:.2f} >= TP={tp_px:.2f})"}
+            else:
+                if sl_px > 0 and bh >= sl_px:
+                    return {"should_exit": True, "exit_type": "SL", "exit_price": sl_px, "bar_ms": b_ms, "reason": f"固定SL到達 (H={bh:.2f} >= SL={sl_px:.2f})"}
+                if tp_px > 0 and bl <= tp_px:
+                    return {"should_exit": True, "exit_type": "TP", "exit_price": tp_px, "bar_ms": b_ms, "reason": f"固定TP 2.0R到達 (L={bl:.2f} <= TP={tp_px:.2f})"}
+
+    # リアルタイム BBO フォールバック判定 (SL 優先)
+    if side == "long" and live_bid is not None and live_bid > 0:
+        if sl_px > 0 and live_bid <= sl_px:
+            return {"should_exit": True, "exit_type": "SL", "exit_price": sl_px, "reason": f"固定SL到達 (Bid={live_bid:.2f} <= SL={sl_px:.2f})"}
+        if tp_px > 0 and live_bid >= tp_px:
+            return {"should_exit": True, "exit_type": "TP", "exit_price": tp_px, "reason": f"固定TP 2.0R到達 (Bid={live_bid:.2f} >= TP={tp_px:.2f})"}
+    elif side == "short" and live_ask is not None and live_ask > 0:
+        if sl_px > 0 and live_ask >= sl_px:
+            return {"should_exit": True, "exit_type": "SL", "exit_price": sl_px, "reason": f"固定SL到達 (Ask={live_ask:.2f} >= SL={sl_px:.2f})"}
+        if tp_px > 0 and live_ask <= tp_px:
+            return {"should_exit": True, "exit_type": "TP", "exit_price": tp_px, "reason": f"固定TP 2.0R到達 (Ask={live_ask:.2f} <= TP={tp_px:.2f})"}
+
+    return {"should_exit": False, "reason": f"保有維持 (SL={sl_px:.2f}, TP={tp_px:.2f})"}
+

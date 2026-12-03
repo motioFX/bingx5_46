@@ -195,6 +195,52 @@ class BingXGoldAPI:
             print(f"[BingX API] klines error ({self.symbol}): {exc}")
             return pd.DataFrame()
 
+    def fetch_closed_15m_klines(self, bars: int = cfg.CANDLE_FETCH_BARS_15M) -> pd.DataFrame:
+        """本番公開 API から過去 `bars` 本分の確定 15m 足をページネーションで取得する（未確定足除外）."""
+        target_bars = max(200, int(bars))
+        now_ms = int(time.time() * 1000)
+        cur_end = now_ms
+        all_rows = []
+        max_pages = max(1, (target_bars // 900) + 2)
+        try:
+            for _ in range(max_pages):
+                resp = requests.get(
+                    f"{self.public_url}/openApi/swap/v3/quote/klines",
+                    params={
+                        "symbol": self.symbol,
+                        "interval": "15m",
+                        "endTime": int(cur_end),
+                        "limit": 1000,
+                    },
+                    timeout=12,
+                )
+                payload = resp.json()
+                rows = payload.get("data", []) if isinstance(payload, dict) else []
+                if not rows:
+                    break
+                all_rows.extend(rows)
+                min_t = min(int(r["time"]) for r in rows)
+                if len(rows) < 200 or len(all_rows) >= target_bars + 200:
+                    break
+                cur_end = min_t - 1
+                time.sleep(0.1)
+            if not all_rows:
+                return pd.DataFrame()
+            df = pd.DataFrame(all_rows)
+            for col in ("open", "high", "low", "close", "volume"):
+                df[col] = df[col].astype(float)
+            df["time_ms"] = df["time"].astype("int64")
+            df = df.sort_values("time_ms").drop_duplicates(subset=["time_ms"]).reset_index(drop=True)
+            # 未確定足除外: open_ms + 900s <= now_ms
+            df = df[df["time_ms"] + 900_000 <= now_ms].reset_index(drop=True)
+            if len(df) > target_bars:
+                df = df.iloc[-target_bars:].reset_index(drop=True)
+            df["timestamp"] = pd.to_datetime(df["time_ms"], unit="ms", utc=True)
+            return df[["time_ms", "timestamp", "open", "high", "low", "close", "volume"]]
+        except Exception as exc:
+            print(f"[BingX API] 15m klines error ({self.symbol}): {exc}")
+            return pd.DataFrame()
+
     # -------------------- Private Account / Execution (VST Demo or Live) --------------------
 
     async def get_balance(self) -> Dict[str, float]:
@@ -373,6 +419,104 @@ class BingXGoldAPI:
             ord_obj = data.get("order") if isinstance(data.get("order"), dict) else data
             return str(ord_obj.get("orderId") or "placed")
         print(f"[BingX API] STOP_MARKET placement failed (stop={spx}): {res}")
+        return None
+
+    async def place_maker_limit_entry(
+        self,
+        side: str,
+        qty: float,
+        limit_price: float,
+    ) -> Tuple[bool, str, float]:
+        """リテスト待機用 Maker PostOnly 指値を配置する（交差時は best_bid/ask 外側退避リトライ付き）."""
+        spec = self.fetch_contract_spec()
+        qty_prec = int(spec.get("qty_precision", 4))
+        px_prec = int(spec.get("price_precision", 2))
+        tick = 10.0 ** (-px_prec)
+        q = quantize_decimal(qty, qty_prec)
+        if q < float(spec.get("min_qty", 0.0006)):
+            return False, f"qty_below_min({q})", 0.0
+
+        is_short = str(side).lower() == "short"
+        target_px = quantize_decimal(float(limit_price), px_prec)
+        if target_px <= 0:
+            return False, "invalid_limit_price", 0.0
+
+        await self.cancel_all_orders()
+        last_res: Dict[str, Any] = {}
+        for attempt in range(3):
+            if attempt == 0:
+                px_try = target_px
+            else:
+                bid, ask, _ = self.fetch_book_ticker()
+                if is_short:
+                    base = max(target_px, float(ask)) if ask else target_px
+                    px_try = quantize_decimal(base + attempt * tick, px_prec)
+                else:
+                    base = min(target_px, float(bid)) if bid else target_px
+                    px_try = quantize_decimal(base - attempt * tick, px_prec)
+
+            res = await self._request(
+                "POST",
+                "/openApi/swap/v2/trade/order",
+                params={
+                    "symbol": self.symbol,
+                    "side": "SELL" if is_short else "BUY",
+                    "positionSide": "SHORT" if is_short else "LONG",
+                    "type": "LIMIT",
+                    "timeInForce": "PostOnly",
+                    "price": str(px_try),
+                    "quantity": str(q),
+                },
+                signed=True,
+            )
+            last_res = res
+            if res.get("code") == 0:
+                data = res.get("data") or {}
+                ord_obj = data.get("order") if isinstance(data.get("order"), dict) else data
+                st = str(ord_obj.get("status", "")).upper()
+                oid = str(ord_obj.get("orderId") or "placed")
+                if st not in ("CANCELLED", "CANCELED", "EXPIRED", "REJECTED"):
+                    return True, oid, float(px_try)
+            msg = str(res)
+            if not any(k in msg for k in ("101215", "109425", "101209", "PostOnly", "post only", "CANCELLED")):
+                break
+        return False, str(last_res), float(target_px)
+
+    async def place_take_profit_market(
+        self,
+        side: str,
+        qty: float,
+        tp_price: float,
+        prev_order_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """取引所ネイティブ TAKE_PROFIT_MARKET (MARK_PRICE) 利確注文を配置する."""
+        spec = self.fetch_contract_spec()
+        q = quantize_decimal(qty, int(spec.get("qty_precision", 4)))
+        tpx = quantize_decimal(tp_price, int(spec.get("price_precision", 2)))
+        if q <= 0 or tpx <= 0:
+            return None
+        if prev_order_id:
+            await self.cancel_order_by_id(prev_order_id)
+        is_short = str(side).lower() == "short"
+        res = await self._request(
+            "POST",
+            "/openApi/swap/v2/trade/order",
+            params={
+                "symbol": self.symbol,
+                "side": "BUY" if is_short else "SELL",
+                "positionSide": "SHORT" if is_short else "LONG",
+                "type": "TAKE_PROFIT_MARKET",
+                "stopPrice": str(tpx),
+                "quantity": str(q),
+                "workingType": "MARK_PRICE",
+            },
+            signed=True,
+        )
+        if res.get("code") == 0:
+            data = res.get("data") or {}
+            ord_obj = data.get("order") if isinstance(data.get("order"), dict) else data
+            return str(ord_obj.get("orderId") or "placed")
+        print(f"[BingX API] TAKE_PROFIT_MARKET placement failed (tp={tpx}): {res}")
         return None
 
     async def close_position_market(self, side: str, qty: float) -> Tuple[bool, str]:
