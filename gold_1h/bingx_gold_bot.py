@@ -568,7 +568,7 @@ class BingXGoldBot:
         return await self.process_15m_cycle(now_jst=now_jst, force=force)
 
     async def get_other_bot_used_slots(self, now_ts: Optional[float] = None) -> int:
-        """口座合算枠共有のため、他ボット(1号機)の使用枠数（保有＋待機指値）を読み取り専用で返す."""
+        """口座合算枠共有のため、他ボット(1号機 + 3号機 sp500_1d)の使用枠数（保有＋待機指値）を読み取り専用で返す."""
         now_val = time.time() if now_ts is None else float(now_ts)
         hb_active = 0
         hb_pending = 0
@@ -579,6 +579,16 @@ class BingXGoldBot:
                 hb_active = max(0, int(hb.get("active_positions_count", 0) or 0))
                 hb_pending = max(0, int(hb.get("pending_entry_count", 0) or 0))
 
+        # 3号機 (sp500_1d) の保有＋待機指値枠を参照
+        sp500_active = 0
+        sp500_pending = 0
+        sp500_state = _load_json(cfg.BASE_DIR.parent / "sp500_1d" / "Data" / "state_sp500.json", None)
+        if isinstance(sp500_state, dict):
+            if isinstance(sp500_state.get("position"), dict) and sp500_state.get("position"):
+                sp500_active = 1
+            elif isinstance(sp500_state.get("pending_order"), dict) and sp500_state.get("pending_order"):
+                sp500_pending = 1
+
         api_other: Optional[int] = None
         if not self.api.is_air:
             counter_fn = getattr(self.api, "count_other_account_positions", None)
@@ -588,8 +598,9 @@ class BingXGoldBot:
                 except Exception:
                     api_other = None
 
-        other_active = max(api_other, hb_active) if api_other is not None else hb_active
-        return other_active + hb_pending
+        file_active = hb_active + sp500_active
+        other_active = max(api_other, file_active) if api_other is not None else file_active
+        return other_active + hb_pending + sp500_pending
 
     def write_heartbeat(self, now_jst: datetime, ws_connected: bool = True) -> None:
         ctx = self.latest_context or {}

@@ -1058,27 +1058,58 @@ def get_last_external_bot_positions_count() -> int:
     return len(_LAST_EXTERNAL_BOT_POSITION_SYMBOLS)
 
 
-def count_external_bot_positions_bingx(
-    gold_state_file: Optional[Path] = None,
-    use_api_cache: bool = True,
-) -> int:
-    """口座合算最大枠共有のため、別ボット（2号機 gold_1h）の現在保有枠数を読み取り専用で返す。
-
-    実API（デモ/本番）で直近スナップショットが取得済みの場合は取引所API結果を SSoT として採用し、
-    AIR モードまたはスナップショット未取得時は gold_1h/Data/state_gold.json をフォールバック参照する。
-    """
-    if use_api_cache and (not is_air) and _LAST_EXTERNAL_BOT_SNAPSHOT_OK:
-        return len(_LAST_EXTERNAL_BOT_POSITION_SYMBOLS)
-
-    state_path = gold_state_file or (Path(__file__).resolve().parent / "gold_1h" / "Data" / "state_gold.json")
+def _count_subbot_state_slot(state_path: Path, count_pending: bool = True) -> int:
     try:
         if state_path.exists():
             data = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("position"), dict) and data.get("position"):
-                return 1
+            if isinstance(data, dict):
+                has_pos = isinstance(data.get("position"), dict) and bool(data.get("position"))
+                has_pend = count_pending and isinstance(data.get("pending_order"), dict) and bool(data.get("pending_order"))
+                if has_pos or has_pend:
+                    return 1
     except Exception:
         pass
     return 0
+
+
+def count_external_bot_positions_bingx(
+    gold_state_file: Optional[Path] = None,
+    use_api_cache: bool = True,
+    sp500_state_file: Optional[Path] = None,
+) -> int:
+    """口座合算最大枠共有のため、別ボット（2号機 gold_1h / 3号機 sp500_1d）の現在使用枠数を読み取り専用で返す。
+
+    実API（デモ/本番）で直近スナップショットが取得済みの場合は取引所API結果と待機指値を合算し、
+    AIR モードまたはスナップショット未取得時は各サブボットの state JSON をフォールバック参照する。
+    """
+    base_dir = Path(__file__).resolve().parent
+    gold_path = gold_state_file or (base_dir / "gold_1h" / "Data" / "state_gold.json")
+    check_sp500 = (sp500_state_file is not None) or (gold_state_file is None)
+    sp500_path = sp500_state_file or (base_dir / "sp500_1d" / "Data" / "state_sp500.json")
+
+    if use_api_cache and (not is_air) and _LAST_EXTERNAL_BOT_SNAPSHOT_OK:
+        api_active = len(_LAST_EXTERNAL_BOT_POSITION_SYMBOLS)
+        # 未約定待機指値も先着枠に含める (既に保有中の銘柄は二重計上しない)
+        pending_extra = 0
+        for sym, spath in (
+            ("NCCOGOLD2USD-USDT", gold_path),
+            ("NCSISP5002USD-USDT", sp500_path if check_sp500 else None),
+        ):
+            if spath is None or sym in _LAST_EXTERNAL_BOT_POSITION_SYMBOLS:
+                continue
+            try:
+                if spath.exists():
+                    data = json.loads(spath.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("pending_order"), dict) and data.get("pending_order"):
+                        pending_extra += 1
+            except Exception:
+                pass
+        return api_active + pending_extra
+
+    total = _count_subbot_state_slot(gold_path, count_pending=True)
+    if check_sp500:
+        total += _count_subbot_state_slot(sp500_path, count_pending=True)
+    return total
 
 
 async def fetch_all_positions_dict_bingx(

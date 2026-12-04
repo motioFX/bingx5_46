@@ -18,10 +18,10 @@ BENCHMARK_SYMBOL: str = "BTC-USDT"
 EXCLUDED_MEGA_CAPS: List[str] = ["BTC-USDT", "ETH-USDT"]
 EXCLUDED_TRADE_MEGA_CAPS: List[str] = ["SOL-USDT", "DOGE-USDT", "XRP-USDT"]
 
-# 独立稼働する別ボット（2号機: gold_1h 等）の専有銘柄。
+# 独立稼働する別ボット（2号機: gold_1h / 3号機: sp500_1d 等）の専有銘柄。
 # 同一口座（VSTデモ/本番）共有時の誤介入・決済・損益混入を防ぐため、
 # 1号機の口座監査・ポジション一括取得・全決済・API損益同期から完全に除外する。
-EXTERNAL_BOT_SYMBOLS: List[str] = ["NCCOGOLD2USD-USDT"]
+EXTERNAL_BOT_SYMBOLS: List[str] = ["NCCOGOLD2USD-USDT", "NCSISP5002USD-USDT"]
 
 FIXED_TRADABLE_SYMBOLS: List[str] = [
     "HYPE-USDT",
