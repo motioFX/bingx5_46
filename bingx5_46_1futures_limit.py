@@ -2942,32 +2942,8 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
         if is_periodic_reset_time or force_regime_flip_screening:
             trigger_reason = "定期" if is_periodic_reset_time else "地合い反転"
             force_regime_flip_screening = False
-            # 8時間節目（01:00, 09:00, 17:00 JST）の定期枠のみアスキーアートバナーおよびフルチャート画像を送信
+            # 8時間節目（01:00, 09:00, 17:00 JST）は定期チャート・実績レポート送信のみ（アスキーアートバナーは起動時のみ）
             is_major_slot = bool(is_periodic_reset_time and now_jst.hour in [1, 9, 17])
-            if is_major_slot:
-                periodic_banner = (
-                    "```text\n"
-                    " ____  _               __  __\n"
-                    "| __ )(_)_ __   __ _  \\ \\/ /\n"
-                    "|  _ \\| | '_ \\ / _` |  \\  / \n"
-                    "| |_) | | | | | (_| |  /  \\ \n"
-                    "|____/|_|_| |_|\\__, | /_/\\_\\\n"
-                    "               |___/        \n"
-                    "================================\n"
-                    " PERIODIC SCREENING & OPTIMIZE  \n"
-                    "================================\n"
-                    "```\n"
-                    "🔄 **【BingX 定期銘柄スクリーニング＆パラメータ最適化】**\n"
-                    "```text\n"
-                    "==================================================\n"
-                    f"  実行時刻     : {now_jst.strftime('%Y-%m-%d %H:%M')} JST\n"
-                    f"  取引口座設定 : {account_mode_str}\n"
-                    f"  戦略態勢     : {strat_banner_label}\n"
-                    f"  ローソク足   : {candle_banner_label}\n"
-                    "==================================================\n"
-                    "```"
-                )
-                discord.print_log(periodic_banner, force_send=True)
             discord.print_log(f"[Phase C] 定期銘柄選定時刻 ({now_jst.hour:02d}:00 JST) 到達。スクリーニング＆地合い判定を実行します (節目={is_major_slot})。")
 
             # 1. 定期スクリーニング＆最適化（チャート画像は節目 01/09/17 JST のみ送信、中間時間はスキップ）

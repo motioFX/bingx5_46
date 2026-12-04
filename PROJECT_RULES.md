@@ -287,7 +287,7 @@ Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11�
 ## §6. レポーティング・取引所 API 損益同期 ＆ Discord 通知運用
 
 - **文字化け防止 & 数式誤爆防止**: Discord Webhook へのファイル送信は必ず `payload_json`（UTF-8）を使用し、すべての matplotlib グラフ生成モジュールで `plt.rcParams["text.parse_math"] = False` を設定する。
-- **起動・定期選定バナー (`force_send=True`)**: 起動時および 8時間節目（`01:00, 09:00, 17:00 JST`）に `AUTO TRADING SYSTEM START` / `PERIODIC SCREENING & OPTIMIZE` バナー（最新 F7 C4 態勢・単発 `$15.0` 枠表記）を即時送信する。
+- **起動バナー (`force_send=True`)**: 起動時のみ `AUTO TRADING SYSTEM START` バナー（最新 F7 C4 態勢・単発 `$15.0` 枠表記）を即時送信する（8時間節目 `01:00, 09:00, 17:00 JST` の定期アスキーアートバナーは送信しない）。
 - **毎時ステータスサマリーテーブル（正時 00:00〜00:05 JST / 3カラム統一）**:
   - ヘッダーに口座残高（VST Demo / Live）、本日トレード進捗・CB 状態、全体地合い（`overall_regime` / 強度説明）、および **`🏛️ F7状態:` 行**（`NoExh`・`WF90d`・`NoEU`・`2d振れ幅:Amp{x}%/Disp{y}%`・`BUY+Amp2d`・`Disp2d団子<5%`・地合いティア）を表示。
   - テーブルは **`銘柄` / `現在価格` / `ポジション`** の 3カラム固定幅（`-USDT` 省略ティッカー、`保有S({sign}$X.XX/1枠)` / `保有L({sign}$X.XX/1枠)` / `指値($X.XXXX)` / **`ノーポジ`**）に統一する（クジラ列なし）。
