@@ -299,9 +299,10 @@ Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11�
 - **取引所 API 実損益同期 (`/openApi/swap/v2/user/income` SSoT / `real_trade_tracker.py`)**:
   - 起動時・決済直後・定期実行時に `/openApi/swap/v2/user/income` を `incomeType` フィルタなしで一括取得し、`REALIZED_PNL`・`TRADING_FEE`・`FUNDING_FEE` を合算して真の純損益（`Net PnL = gross_pnl + fee`）を `Data/real_trades_history.json` / `Data/trades_history.csv` へ同期する（`EXTERNAL_BOT_SYMBOLS` に該当する別ボット専有銘柄の損益レコードは同期・集計から完全除外する）。
   - `tranId` 未紐付けのボット決済レコード（`CLOSE`）は、同一銘柄・方向において時刻差 **`900秒`（15分）以内** かつ損益差 **`±$0.50 USDT` 以内** のうち時刻差最小の取引所 `REALIZED_PNL` と照合して統合・重複排除し、手動成行決済（Manual Flatten）や外部決済も漏れなく自動取り込みする。
-- **日次 14日間 理論BT vs 実運用比較レポート ＆ 月次レポート**:
+- **日次 14日間 理論BT vs 実運用比較レポート ＆ 月次レポート ＆ 3ボット統合サマリー**:
   - 起動時（日次送信枠 `Data/last_daily_14d_report_sent.json` は非消費）および毎日 `09:00 JST`（同日重複防止管理付き）に、直近14日間の理論BT（F7 C4 SSoT: `F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d`・時点1h地合い・2日振れ幅ゲート・2枠・CB `-$1.50`・往復 `0.08%` 手数料）と取引所 API 同期済み実運用 PnL の比較表＆白背景 (`#ffffff`) 2段比較チャート (`Data/daily_14d_bt_vs_live.png`) を送信する。
   - 毎月1日 `09:00 JST`（重複防止付き）に前月月次確定レポートと月次チャート (`monthly_performance_YYYYMM.png`) を配信する。
+  - 毎日 `09:10 JST` および毎週日曜 `09:15 JST` に、独立読み取り専用スクリプト `unified_portfolio_summary.py` により 1・2・3号機の口座残高・共有枠（`/2`）・稼働異常検知・7日/30日合算損益を Discord へ配信する。
 
 ---
 

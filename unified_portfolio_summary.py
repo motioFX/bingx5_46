@@ -1,0 +1,305 @@
+# -*- coding: utf-8 -*-
+"""
+BingX 1・2・3号機 統合ポートフォリオサマリー通知（読み取り専用・非干渉）
+==========================================================================
+- 1号機 (アルト F7 Two-Pillar): Data/bot_heartbeat.json + Data/real_trades_history.json
+- 2号機 (GOLD ORB15m): gold_1h/Data/bot_heartbeat.json + state_gold.json + trades_history.json
+- 3号機 (SP500 押し目): sp500_1d/Data/bot_heartbeat.json + state_sp500.json + trades_history.json
+- 取引所残高: VST デモ口座 Read-Only GET /openApi/swap/v2/user/balance
+
+CLI:
+  python3 unified_portfolio_summary.py --dry-run
+  python3 unified_portfolio_summary.py --send
+  python3 unified_portfolio_summary.py --weekly --send
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+BASE_DIR = Path(__file__).resolve().parent
+JST = timezone(timedelta(hours=9))
+STALE_HEARTBEAT_SEC = 600
+
+
+def _load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _parse_ts_utc(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    try:
+        # ISO8601 (Bot #1)
+        if "T" in s:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        # JST "YYYY-MM-DD HH:MM:SS" (Bot #2 / #3)
+        dt = datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def summarize_trades_window(
+    records: List[Dict[str, Any]],
+    now_utc: datetime,
+    days: Optional[int],
+    is_bot1_format: bool = False,
+) -> Dict[str, Any]:
+    """指定期間（days=Noneで全期間）の決済トレード回数・勝率・純損益を集計する."""
+    cutoff = (now_utc - timedelta(days=int(days))) if days is not None else None
+    pnls: List[float] = []
+    for row in records or []:
+        if not isinstance(row, dict):
+            continue
+        if is_bot1_format:
+            act = str(row.get("action", "")).upper()
+            if act == "ENTRY":
+                continue
+            ts_dt = _parse_ts_utc(row.get("timestamp"))
+            raw_pnl = row.get("pnl")
+        else:
+            ts_dt = _parse_ts_utc(row.get("closed_at_jst") or row.get("timestamp"))
+            raw_pnl = row.get("est_net_pnl_usdt")
+            if raw_pnl is None:
+                raw_pnl = row.get("net_pnl_usdt", row.get("pnl"))
+        if raw_pnl is None:
+            continue
+        if cutoff is not None and (ts_dt is None or ts_dt < cutoff):
+            continue
+        try:
+            pnls.append(float(raw_pnl))
+        except (TypeError, ValueError):
+            continue
+
+    n = len(pnls)
+    wins = sum(1 for p in pnls if p > 0.0)
+    wr = (wins / n * 100.0) if n > 0 else 0.0
+    return {"count": n, "wins": wins, "win_rate": round(wr, 1), "net_pnl": round(sum(pnls), 4)}
+
+
+def _load_bingx_credentials(base_dir: Path = BASE_DIR) -> Tuple[str, str, str]:
+    """Read-only credentials and webhook resolver from bingx_credentials.json."""
+    cfg = _load_json(base_dir / "bingx_credentials.json", {})
+    if not isinstance(cfg, dict):
+        return "", "", ""
+    apis_raw = cfg.get("apis", {})
+    if isinstance(apis_raw, dict) and any(k in ("win32", "linux", "darwin", "default") for k in apis_raw):
+        apis_raw = apis_raw.get(sys.platform) or apis_raw.get("default") or {}
+    demo_c = (apis_raw.get("bingx_demo") or apis_raw.get("bingx") or {}) if isinstance(apis_raw, dict) else {}
+    api_key = str(demo_c.get("api_key") or cfg.get("api_key") or "")
+    secret_key = str(demo_c.get("secret_key") or cfg.get("secret_key") or "")
+
+    wh = cfg.get("webhooks", {})
+    webhook_url = ""
+    if isinstance(wh, str):
+        webhook_url = wh
+    elif isinstance(wh, dict):
+        for key in ("summary_bingx", "real3_bngx", "gold_bingx", "sp500_bingx", "test4_backtest", "default"):
+            val = wh.get(key)
+            if isinstance(val, str) and val.startswith("http"):
+                webhook_url = val
+                break
+    return api_key, secret_key, webhook_url
+
+
+def fetch_bingx_demo_balance(api_key: str, secret_key: str) -> Optional[Dict[str, float]]:
+    """Read-only GET /openApi/swap/v2/user/balance against VST Demo API."""
+    if not api_key or not secret_key:
+        return None
+    try:
+        ts_ms = int(time.time() * 1000)
+        q = urllib.parse.urlencode([("timestamp", ts_ms)])
+        sig = hmac.new(secret_key.encode("utf-8"), q.encode("utf-8"), hashlib.sha256).hexdigest()
+        url = f"https://open-api-vst.bingx.com/openApi/swap/v2/user/balance?{q}&signature={sig}"
+        resp = requests.get(url, headers={"X-BX-APIKEY": api_key}, timeout=10).json()
+        if resp.get("code") == 0:
+            b = (resp.get("data") or {}).get("balance") or {}
+            return {
+                "equity": float(b.get("equity") or b.get("balance") or 0.0),
+                "available": float(b.get("availableMargin") or 0.0),
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _hb_status(hb: Optional[Dict[str, Any]], now_ts: float) -> Tuple[bool, str]:
+    if not isinstance(hb, dict):
+        return False, "🔴 停止/未検出"
+    ts = float(hb.get("timestamp", 0.0) or 0.0)
+    age = now_ts - ts if ts > 0 else 1e9
+    if age <= STALE_HEARTBEAT_SEC:
+        return True, "🟢 稼働中"
+    return False, f"🔴 停止({int(age // 60)}分前)"
+
+
+def collect_bingx_portfolio_snapshot(
+    base_dir: Path = BASE_DIR,
+    now_utc: Optional[datetime] = None,
+    balance_override: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """1・2・3号機の Heartbeat・State・履歴を読み取り専用で統合集計する."""
+    now_dt = now_utc or datetime.now(timezone.utc)
+    now_ts = now_dt.timestamp()
+
+    hb1 = _load_json(base_dir / "Data" / "bot_heartbeat.json", None)
+    hb2 = _load_json(base_dir / "gold_1h" / "Data" / "bot_heartbeat.json", None)
+    hb3 = _load_json(base_dir / "sp500_1d" / "Data" / "bot_heartbeat.json", None)
+
+    st2 = _load_json(base_dir / "gold_1h" / "Data" / "state_gold.json", {})
+    st3 = _load_json(base_dir / "sp500_1d" / "Data" / "state_sp500.json", {})
+
+    tr1 = _load_json(base_dir / "Data" / "real_trades_history.json", [])
+    tr2 = _load_json(base_dir / "gold_1h" / "Data" / "trades_history.json", [])
+    tr3 = _load_json(base_dir / "sp500_1d" / "Data" / "trades_history.json", [])
+
+    ok1, lbl1 = _hb_status(hb1, now_ts)
+    ok2, lbl2 = _hb_status(hb2, now_ts)
+    ok3, lbl3 = _hb_status(hb3, now_ts)
+
+    b1_active = int((hb1 or {}).get("active_positions_count", 0) or 0) if ok1 else 0
+    b1_pend = int((hb1 or {}).get("pending_entry_count", 0) or 0) if ok1 else 0
+    b1_syms = list((hb1 or {}).get("active_symbols") or [])
+
+    b2_pos = st2.get("position") if isinstance(st2, dict) else None
+    b2_pend = st2.get("pending_order") if isinstance(st2, dict) else None
+    b2_slots = 1 if (b2_pos or b2_pend) else 0
+
+    b3_pos = st3.get("position") if isinstance(st3, dict) else None
+    b3_pend = st3.get("pending_order") if isinstance(st3, dict) else None
+    b3_slots = 1 if (b3_pos or b3_pend) else 0
+
+    total_slots = b1_active + b1_pend + b2_slots + b3_slots
+
+    api_key, secret_key, _ = _load_bingx_credentials(base_dir)
+    bal = balance_override if balance_override is not None else fetch_bingx_demo_balance(api_key, secret_key)
+
+    b1_7d = summarize_trades_window(tr1, now_dt, 7, is_bot1_format=True)
+    b1_30d = summarize_trades_window(tr1, now_dt, 30, is_bot1_format=True)
+    b2_7d = summarize_trades_window(tr2, now_dt, 7, is_bot1_format=False)
+    b2_30d = summarize_trades_window(tr2, now_dt, 30, is_bot1_format=False)
+    b3_7d = summarize_trades_window(tr3, now_dt, 7, is_bot1_format=False)
+    b3_30d = summarize_trades_window(tr3, now_dt, 30, is_bot1_format=False)
+
+    def _combine(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        c = sum(x["count"] for x in items)
+        w = sum(x["wins"] for x in items)
+        p = round(sum(x["net_pnl"] for x in items), 4)
+        return {"count": c, "wins": w, "win_rate": round((w / c * 100.0) if c > 0 else 0.0, 1), "net_pnl": p}
+
+    alerts = []
+    if not ok1:
+        alerts.append("1号機(アルト)")
+    if not ok2:
+        alerts.append("2号機(GOLD)")
+    if not ok3:
+        alerts.append("3号機(SP500)")
+
+    return {
+        "generated_at_jst": now_dt.astimezone(JST).strftime("%Y-%m-%d %H:%M JST"),
+        "balance": bal,
+        "total_slots_used": total_slots,
+        "max_shared_slots": 2,
+        "alerts": alerts,
+        "bot1": {
+            "ok": ok1, "status": lbl1, "slots": b1_active + b1_pend,
+            "pos_text": (f"保有 {b1_active}({','.join(b1_syms)})" if b1_active else "ノーポジ") + (f" / 待機 {b1_pend}" if b1_pend else ""),
+            "d7": b1_7d, "d30": b1_30d,
+        },
+        "bot2": {
+            "ok": ok2, "status": lbl2, "mode": str((hb2 or {}).get("mode", "DEMO")), "slots": b2_slots,
+            "pos_text": (f"{str(b2_pos.get('side','')).upper()} `${float(b2_pos.get('entry_price',0)):.2f}`" if b2_pos else ("Maker待機中" if b2_pend else "ノーポジ")),
+            "d7": b2_7d, "d30": b2_30d,
+        },
+        "bot3": {
+            "ok": ok3, "status": lbl3, "mode": str((hb3 or {}).get("mode", "DEMO")), "slots": b3_slots,
+            "loss_streak": int((hb3 or {}).get("loss_streak", 0) or 0),
+            "pos_text": (f"LONG `${float(b3_pos.get('entry_price',0)):.2f}`" if b3_pos else ("Maker待機中" if b3_pend else "ノーポジ")),
+            "d7": b3_7d, "d30": b3_30d,
+        },
+        "combined_7d": _combine([b1_7d, b2_7d, b3_7d]),
+        "combined_30d": _combine([b1_30d, b2_30d, b3_30d]),
+    }
+
+
+def format_summary_message(snap: Dict[str, Any], weekly: bool = False) -> str:
+    title = "📅 **BingX 週次 3ボット統合サマリー**" if weekly else "📋 **BingX 日次 3ボット統合サマリー**"
+    lines = [f"{title} ({snap['generated_at_jst']})"]
+    if snap["alerts"]:
+        lines.append(f"⚠️ **稼働異常検知**: {', '.join(snap['alerts'])} の Heartbeat が停止しています")
+
+    bal = snap.get("balance")
+    if isinstance(bal, dict):
+        bal_str = f"残高 `${bal['equity']:.2f}` (余力 `${bal['available']:.2f}` USDT)"
+    else:
+        bal_str = "残高取得スキップ"
+    lines.append(f"- **口座**: {bal_str} | **共有枠**: `{snap['total_slots_used']} / {snap['max_shared_slots']} 枠`")
+    lines.append("")
+
+    b1, b2, b3 = snap["bot1"], snap["bot2"], snap["bot3"]
+    lines.append(f"1️⃣ **1号機 (アルト F7)**: {b1['status']} | {b1['pos_text']}")
+    lines.append(f"   └ 7日: `{b1['d7']['net_pnl']:+.2f}` ({b1['d7']['count']}回) | 30日: `{b1['d30']['net_pnl']:+.2f}` ({b1['d30']['count']}回)")
+    lines.append(f"2️⃣ **2号機 (GOLD/{b2['mode']})**: {b2['status']} | {b2['pos_text']}")
+    lines.append(f"   └ 7日: `{b2['d7']['net_pnl']:+.2f}` ({b2['d7']['count']}回) | 30日: `{b2['d30']['net_pnl']:+.2f}` ({b2['d30']['count']}回)")
+    lines.append(f"3️⃣ **3号機 (SP500/{b3['mode']})**: {b3['status']} | {b3['pos_text']} | 連敗 `{b3['loss_streak']}`")
+    lines.append(f"   └ 7日: `{b3['d7']['net_pnl']:+.2f}` ({b3['d7']['count']}回) | 30日: `{b3['d30']['net_pnl']:+.2f}` ({b3['d30']['count']}回)")
+    lines.append("")
+
+    c7, c30 = snap["combined_7d"], snap["combined_30d"]
+    lines.append(
+        f"🧾 **3ボット合算**: "
+        f"7日間 **`{c7['net_pnl']:+.2f} USDT`** ({c7['count']}回 / 勝率 {c7['win_rate']:.1f}%) | "
+        f"30日間 **`{c30['net_pnl']:+.2f} USDT`** ({c30['count']}回 / 勝率 {c30['win_rate']:.1f}%)"
+    )
+    return "\n".join(lines)
+
+
+def send_discord(text: str, webhook_url: str) -> bool:
+    if not webhook_url:
+        return False
+    try:
+        content = text if len(text) <= 1950 else (text[:1940] + "\n...(truncated)")
+        resp = requests.post(webhook_url, json={"content": content}, timeout=10)
+        return 200 <= resp.status_code < 300
+    except Exception as exc:
+        print(f"[Unified Summary Discord Error] {exc}")
+        return False
+
+
+def main() -> None:
+    weekly = "--weekly" in sys.argv
+    do_send = "--send" in sys.argv and ("--dry-run" not in sys.argv)
+    snap = collect_bingx_portfolio_snapshot(BASE_DIR)
+    msg = format_summary_message(snap, weekly=weekly)
+    print(msg)
+    if do_send:
+        _, _, wh = _load_bingx_credentials(BASE_DIR)
+        ok = send_discord(msg, wh)
+        print(f"[Unified Summary] Discord send={ok}")
+
+
+if __name__ == "__main__":
+    main()
