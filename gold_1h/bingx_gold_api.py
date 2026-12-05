@@ -2,12 +2,14 @@
 """BingX Futures API wrapper for bingx_gold_1h (VST Demo + Prod Market Data SSoT)."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import sys
 import time
 import urllib.parse
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import aiohttp
 import pandas as pd
@@ -52,6 +54,16 @@ def compute_fixed_notional_qty(
     return max(qty, min_qty)
 
 
+def resolve_cli_mode(argv: Optional[Sequence[str]] = None) -> Optional[str]:
+    """Allow per-bot --demo / --live CLI override (still gated by ALLOW_LIVE_TRADING)."""
+    args = list(sys.argv if argv is None else argv)
+    if "--demo" in args:
+        return "demo"
+    if "--live" in args:
+        return "live"
+    return None
+
+
 class BingXGoldAPI:
     """Isolated BingX REST API client for NCCOGOLD2USD-USDT."""
 
@@ -62,8 +74,9 @@ class BingXGoldAPI:
         is_air: Optional[bool] = None,
     ) -> None:
         self.symbol = symbol
-        # ALLOW_LIVE_TRADING=False の間は常に demo に強制ロック
-        requested_mode = mode or ("live" if cfg.BINGX_IS_LIVE else "demo")
+        # ALLOW_LIVE_TRADING=False の間は常に demo に強制ロック（--demo / --live 個別切替対応）
+        cli_mode = resolve_cli_mode() if mode is None else mode
+        requested_mode = cli_mode or ("live" if cfg.BINGX_IS_LIVE else "demo")
         self.mode = "live" if (requested_mode == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
         self.is_air = cfg.BINGX_IS_AIR if is_air is None else bool(is_air)
         self.base_url = cfg.BINGX_LIVE_REST_URL if self.mode == "live" else cfg.BINGX_DEMO_REST_URL
@@ -316,10 +329,25 @@ class BingXGoldAPI:
             print(f"[BingX API] count_other_account_positions error: {exc}")
             return None
 
-    async def set_leverage(self, leverage: int = cfg.LEVERAGE) -> bool:
-        """Set isolated/cross leverage on BOTH LONG and SHORT position sides."""
+    async def set_margin_type_crossed(self) -> bool:
+        """Ensure CROSSED margin mode on startup/entry (safe no-op if already crossed)."""
         if self.is_air or not self.api_key:
             return True
+        res = await self._request(
+            "POST",
+            "/openApi/swap/v2/trade/marginType",
+            params={"symbol": self.symbol, "marginType": "CROSSED"},
+            signed=True,
+        )
+        await asyncio.sleep(0.5)
+        msg_low = str(res.get("msg", "")).lower()
+        return (res.get("code") == 0) or any(k in msg_low for k in ("no need", "already", "same", "unchanged"))
+
+    async def set_leverage(self, leverage: int = cfg.LEVERAGE) -> bool:
+        """Set CROSSED margin & leverage on BOTH LONG and SHORT position sides with polite pacing."""
+        if self.is_air or not self.api_key:
+            return True
+        await self.set_margin_type_crossed()
         ok = True
         for pos_side in ("LONG", "SHORT"):
             res = await self._request(
@@ -330,6 +358,7 @@ class BingXGoldAPI:
             )
             if res.get("code") != 0:
                 ok = False
+            await asyncio.sleep(0.5)
         return ok
 
     async def cancel_all_orders(self) -> bool:

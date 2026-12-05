@@ -569,6 +569,11 @@ async def main() -> None:
     sys.stderr = sys.stdout
 
     bot = BingXSP500Bot()
+    if not bot.api.is_air and bot.state.get("position") is None:
+        try:
+            await bot.api.set_margin_type_crossed()
+        except Exception as exc:
+            print(f"[SP500 Startup MarginType Warning] {exc}")
     mode_lbl = "AIR Simulation" if bot.api.is_air else ("LIVE" if bot.api.mode == "live" else "VST Demo Real API")
     once_mode = "--once" in sys.argv
 

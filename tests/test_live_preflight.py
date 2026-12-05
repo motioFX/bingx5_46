@@ -119,6 +119,40 @@ class TestLivePreflightAndSummaryMode(unittest.TestCase):
             arch = Path(done["archive_dir"])
             self.assertTrue((arch / "ls_basket_12h/Data/ls_state.json").exists())
 
+    def test_bot2_and_bot3_individual_cli_live_demo_override(self) -> None:
+        import importlib
+
+        for sub_dir, cfg_mod_name, api_mod_name, cls_name in (
+            ("gold_1h", "gold_config", "bingx_gold_api", "BingXGoldAPI"),
+            ("sp500_1d", "sp500_config", "bingx_sp500_api", "BingXSP500API"),
+        ):
+            sub_path = str(ROOT_DIR / sub_dir)
+            if sub_path not in sys.path:
+                sys.path.insert(0, sub_path)
+            cfg_m = importlib.import_module(cfg_mod_name)
+            api_m = importlib.import_module(api_mod_name)
+            api_cls = getattr(api_m, cls_name)
+
+            # 1) ALLOW_LIVE_TRADING=False physically blocks --live
+            with patch.object(sys, "argv", ["bot.py", "--live", "--loop"]), \
+                 patch.object(cfg_m, "ALLOW_LIVE_TRADING", False):
+                inst = api_cls(is_air=False)
+                self.assertEqual(inst.mode, "demo")
+
+            # 2) ALLOW_LIVE_TRADING=True + --live activates LIVE independently
+            with patch.object(sys, "argv", ["bot.py", "--live", "--loop"]), \
+                 patch.object(cfg_m, "ALLOW_LIVE_TRADING", True), \
+                 patch.object(cfg_m, "BINGX_IS_LIVE", False):
+                inst = api_cls(is_air=False)
+                self.assertEqual(inst.mode, "live")
+
+            # 3) ALLOW_LIVE_TRADING=True + BINGX_IS_LIVE=True + --demo forces DEMO
+            with patch.object(sys, "argv", ["bot.py", "--demo", "--loop"]), \
+                 patch.object(cfg_m, "ALLOW_LIVE_TRADING", True), \
+                 patch.object(cfg_m, "BINGX_IS_LIVE", True):
+                inst = api_cls(is_air=False)
+                self.assertEqual(inst.mode, "demo")
+
 
 if __name__ == "__main__":
     unittest.main()

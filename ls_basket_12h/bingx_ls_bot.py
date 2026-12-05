@@ -460,6 +460,8 @@ class BingXLSBot:
             else:
                 close_failed_syms.add(sym)
                 self.notifier.send(f"⚠️ クローズ失敗 {sym}: {res.get('msg')}", force_send=True)
+            if not self.is_air:
+                await asyncio.sleep(0.4)
 
         # Save state immediately after closes so Bot #1 sees freed symbols cleanly
         self.state["positions"] = owned_pos
@@ -513,6 +515,8 @@ class BingXLSBot:
             else:
                 open_failed_syms.add(sym)
                 self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
+            if not self.is_air:
+                await asyncio.sleep(0.4)
 
         # 5) Execute Phase 3: RESIZE held legs if weight drifted >= threshold
         resized_notes: List[str] = []
@@ -562,6 +566,8 @@ class BingXLSBot:
                         pos["qty"] = cur_qty - red_qty
                         pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
                         resized_notes.append(f"{sym.replace('-USDT','')}(-${red_qty*fpx:.1f})")
+            if not self.is_air:
+                await asyncio.sleep(0.4)
 
         has_failures = bool(close_failed_syms or open_failed_syms)
         self.state["positions"] = owned_pos
@@ -616,9 +622,18 @@ class BingXLSBot:
         }
 
     async def run_forever(self) -> None:
+        cross_note = "AIR"
+        if (not self.is_air) and (not self.dry_run):
+            try:
+                ex_pos = await self.api.get_all_positions() or {}
+                held = set(ex_pos.keys()) | set((self.state.get("positions") or {}).keys())
+                cm = await self.api.ensure_startup_cross_margin(cfg.UNIVERSE_SYMBOLS, skip_symbols=held, pace_sec=1.2)
+                cross_note = f"CROSSED(OK:{cm['ok']}/Skip:{cm['skipped']}/RL:{cm['rate_limited']})"
+            except Exception as exc:
+                cross_note = f"CROSSED_ERR({type(exc).__name__})"
         self.notifier.send(
             f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 片側 `${cfg.SIDE_NOTIONAL_USDT:.0f}` (4L+4S) | "
-            f"リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON`",
+            f"リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )
         last_emg_ts = 0.0

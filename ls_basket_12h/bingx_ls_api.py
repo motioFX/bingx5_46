@@ -94,6 +94,7 @@ class BingXLSAPI:
         self._specs_cache: Dict[str, Dict[str, float]] = {}
         self._specs_cache_ts: float = 0.0
         self._leverage_configured: set[str] = set()
+        self._margin_configured: set[str] = set()
 
     def _is_live_trade_blocked(self, base_url: str, endpoint: str) -> bool:
         is_trade = "/openApi/swap/v2/trade/" in endpoint
@@ -115,25 +116,40 @@ class BingXLSAPI:
         if self.is_air and "/openApi/swap/v2/trade/" in endpoint:
             return {"code": 0, "msg": "MOCK_ORDER_AIR_MODE", "data": {"orderId": "MOCK_AIR"}}
 
-        q = dict(params or {})
-        headers = {"X-BX-APIKEY": self.api_key} if (signed and self.api_key) else {}
-        if signed:
-            if not self.api_key or not self.secret_key:
-                return {"code": -1, "msg": "API credentials not configured"}
-            q["timestamp"] = int(time.time() * 1000)
-            query_str = urllib.parse.urlencode(sorted(q.items()))
-            sig = sign_bingx(self.secret_key, query_str)
-            url = f"{target_base}{endpoint}?{query_str}&signature={sig}"
-        else:
-            query_str = urllib.parse.urlencode(q) if q else ""
-            url = f"{target_base}{endpoint}" + (f"?{query_str}" if query_str else "")
+        idempotent = (method.upper() != "POST") or any(
+            ep in endpoint for ep in ("/marginType", "/leverage")
+        )
+        max_attempts = 3 if idempotent else 1
+        last_res: Dict[str, Any] = {"code": -1, "msg": "NO_RESPONSE"}
+        for attempt in range(1, max_attempts + 1):
+            q = dict(params or {})
+            headers = {"X-BX-APIKEY": self.api_key} if (signed and self.api_key) else {}
+            if signed:
+                if not self.api_key or not self.secret_key:
+                    return {"code": -1, "msg": "API credentials not configured"}
+                q["timestamp"] = int(time.time() * 1000)
+                query_str = urllib.parse.urlencode(sorted(q.items()))
+                sig = sign_bingx(self.secret_key, query_str)
+                url = f"{target_base}{endpoint}?{query_str}&signature={sig}"
+            else:
+                query_str = urllib.parse.urlencode(q) if q else ""
+                url = f"{target_base}{endpoint}" + (f"?{query_str}" if query_str else "")
 
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.request(method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                    return await resp.json(content_type=None)
-        except Exception as exc:
-            return {"code": -1, "msg": str(exc)}
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.request(method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                        data = await resp.json(content_type=None)
+                        last_res = data if isinstance(data, dict) else {"code": -1, "msg": str(data)}
+            except Exception as exc:
+                last_res = {"code": -1, "msg": str(exc)}
+
+            code_val = last_res.get("code")
+            msg_low = str(last_res.get("msg", "")).lower()
+            is_rl = (code_val == 100410) or ("rate limit" in msg_low) or ("frequency limit" in msg_low)
+            if not is_rl or attempt >= max_attempts:
+                return last_res
+            await asyncio.sleep(1.5 * attempt)
+        return last_res
 
     # -------------------- Public Market Data (Production SSoT) --------------------
 
@@ -188,18 +204,78 @@ class BingXLSAPI:
 
     # -------------------- Account & Execution (VST Demo / Live) --------------------
 
+    async def ensure_margin_type(self, symbol: str, margin_type: str = "CROSSED", pace_sec: float = 0.5) -> Tuple[bool, bool]:
+        """Set symbol margin mode to CROSSED (cross margin) so L/S legs share collateral safely.
+
+        Returns (ok_or_already_set, rate_limited).
+        """
+        su = symbol.upper()
+        if self.is_air or su in self._margin_configured:
+            return True, False
+        res = await self._request(
+            "POST",
+            "/openApi/swap/v2/trade/marginType",
+            params={"symbol": su, "marginType": str(margin_type).upper()},
+            signed=True,
+        )
+        if pace_sec > 0.0:
+            await asyncio.sleep(pace_sec)
+        code_val = res.get("code")
+        msg_low = str(res.get("msg", "")).lower()
+        if code_val == 0 or any(k in msg_low for k in ("no need", "already", "same", "unchanged")):
+            self._margin_configured.add(su)
+            return True, False
+        is_rl = (code_val == 100410) or ("rate limit" in msg_low) or ("frequency limit" in msg_low)
+        print(f"[BingX LS API] marginType({su}->{margin_type}) note: code={code_val} msg={res.get('msg')}")
+        return False, is_rl
+
+    async def ensure_startup_cross_margin(
+        self,
+        symbols: List[str],
+        skip_symbols: Optional[set[str]] = None,
+        pace_sec: float = 1.2,
+    ) -> Dict[str, int]:
+        """Politely switch unheld universe symbols to CROSSED at startup with anti-100410 pacing."""
+        if self.is_air:
+            return {"ok": len(symbols), "skipped": 0, "failed": 0, "rate_limited": 0}
+        skip_u = {str(s).strip().upper() for s in (skip_symbols or set())}
+        ok_n, skip_n, fail_n, rl_n = 0, 0, 0, 0
+        for sym in symbols:
+            su = str(sym).strip().upper()
+            if su in skip_u:
+                skip_n += 1
+                continue
+            ok, is_rl = await self.ensure_margin_type(su, margin_type="CROSSED", pace_sec=pace_sec)
+            if ok:
+                ok_n += 1
+            else:
+                fail_n += 1
+                if is_rl:
+                    rl_n += 1
+                    print(f"[BingX LS API] Startup marginType paused on 100410 rate limit; remaining symbols will auto-configure on first trade.")
+                    break
+        return {"ok": ok_n, "skipped": skip_n, "failed": fail_n, "rate_limited": rl_n}
+
     async def ensure_leverage(self, symbol: str, leverage: int = cfg.LEVERAGE) -> None:
         su = symbol.upper()
-        if self.is_air or su in self._leverage_configured:
+        if self.is_air:
             return
+        await self.ensure_margin_type(su, margin_type="CROSSED", pace_sec=0.5)
+        if su in self._leverage_configured:
+            return
+        all_ok = True
         for side in ("LONG", "SHORT"):
-            await self._request(
+            res = await self._request(
                 "POST",
                 "/openApi/swap/v2/trade/leverage",
                 params={"symbol": su, "side": side, "leverage": int(leverage)},
                 signed=True,
             )
-        self._leverage_configured.add(su)
+            if res.get("code") != 0:
+                all_ok = False
+            await asyncio.sleep(0.5)
+        if all_ok:
+            self._leverage_configured.add(su)
 
     async def get_all_positions_by_leg(self) -> Optional[Dict[Tuple[str, str], Dict[str, Any]]]:
         """Return {(SYMBOL, SIDE): {symbol, side, qty, entry_price (avgPrice), unrealized_pnl}} or None on error."""

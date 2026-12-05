@@ -394,6 +394,37 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertIn("建玉: L `$11.0` / S `$9.5` (純差 `+1.5`)", msg)
             self.assertIn("含み: `+1.50`", msg)
 
+    def test_startup_cross_margin_skips_held_and_stops_on_100410(self) -> None:
+        async def _run() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api.api_key = "k"
+            api.secret_key = "s"
+            calls: list[str] = []
+
+            async def _fake_req(method: str, endpoint: str, params=None, **kwargs):
+                sym = (params or {}).get("symbol", "")
+                calls.append(sym)
+                if sym == "SOL-USDT":
+                    return {"code": 0, "msg": ""}
+                if sym == "XRP-USDT":
+                    return {"code": 100410, "msg": "rate limited"}
+                return {"code": 0, "msg": ""}
+
+            api._request = _fake_req  # type: ignore[method-assign]
+            res = await api.ensure_startup_cross_margin(
+                ["HYPE-USDT", "SOL-USDT", "XRP-USDT", "SUI-USDT"],
+                skip_symbols={"HYPE-USDT"},
+                pace_sec=0.0,
+            )
+            self.assertEqual(res["skipped"], 1)
+            self.assertEqual(res["ok"], 1)
+            self.assertEqual(res["rate_limited"], 1)
+            self.assertEqual(calls, ["SOL-USDT", "XRP-USDT"])
+            self.assertIn("SOL-USDT", api._margin_configured)
+            self.assertNotIn("XRP-USDT", api._margin_configured)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
