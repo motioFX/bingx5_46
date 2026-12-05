@@ -62,3 +62,12 @@
 ## 9. Polymarket Top 20 Daily Normalized Chart & Paper Trader
 - `polymarket_top20_chart.py` monitors market sentiment by filtering top active non-closed Polymarket events (`fetch_top_active_events(limit=150)`) to 5 categories (`Crypto`, `Econ/Fin`, `Tech/AI`, `Geo`, `Politics` — excluding sports, esports, gaming/entertainment, tweet-count, and math/science markets, plus placeholders, <1d short-lived events, and settled extremes), plots 1-month normalized probability charts with `[Category]` labels (Base = 100%, split into Top 1-10 & Top 11-20) plus 96th-percentile smart Y-axis outlier clipping and `★` markers for causal 1h 3σ shocks (`|Δp| >= 3.0pt` & `>= 3.0σ`), displays a `🚨 【ボラ警戒モード】` banner when `Econ/Fin` or `Geo` 3σ shocks occur within 8h (`🟢 平常` otherwise), includes a Top 5 24-hour probability shock summary (`delta_24h_pt`), and posts to Discord (`real1_bitbank`) 3 times daily at 01:00, 09:00, and 17:00 JST via VPS cron.
 - `polymarket_paper_trader.py` runs an independent virtual `Maker Buy No` paper-trading ledger (`$100` initial balance → `$200` target, 5% max per position, max 12 slots, non-geopolitical NegRisk + high-IV BTC/ETH targets) every 2 hours (`15 */2 * * *` via VPS cron) and reports events/scheduled summaries to `real1_bitbank` (zero real order placement).
+
+## 10. 実行姿勢・品質基準（勝利への執念 ＆ 100倍思考）
+- **勝利への執念**: すべてのタスク（戦略研究・実装・デバッグ・改善）において「とりあえず動く」で妥協せず、**勝利への執念** を持って最高水準の結果を取りにいくこと。
+- **100倍よくする基準（高い目標から逆算する）**:
+  - 改善・設計の際は小手先の微修正に留まらず、「100倍速く・100倍堅牢に・100倍シンプルにできないか」という水準から発想すること。
+  - **無破壊の簡素化**: 既存動作を一切壊さず、不要な複雑さや重複コードを大胆に削減できないか常に検討すること。
+  - **再発根絶テスト**: バグや仕様漏れを修正した際は単発修正で終わらせず、同種バグを網羅的に防ぐテスト（境界値・プロパティベース検証等）へ落とし込むこと。
+  - **暗黙の不変条件と反例探索**: コードや戦略に潜む暗黙の前提・不変条件をすべて洗い出し、成立を確認するとともに、それを破る反例（ルックアヘッド、欠損、急変、エッジケース）を自ら探して潰すこと。
+- **安全・客観性との両立**: 上記の徹底した追求と並行し、既存の安全ロック・稼働中の仕様保護・データドリブンな客観性（過学習の回避・誇張表現の禁止）は絶対に損なわないこと。
