@@ -13,8 +13,8 @@ LOGS_DIR = DATA_DIR / "logs"
 ALLOW_LIVE_TRADING: bool = False
 BINGX_IS_LIVE: bool = False
 BINGX_IS_AIR: bool = ("--air" in sys.argv or "--mock" in sys.argv)
-# データ収集専用モード: True の間は発注・キャンセル・口座設定 API を物理遮断し市場データ蓄積のみ実行
-DATA_ONLY_MODE: bool = True
+# データ収集専用モード: False で VST デモ実 API トレード稼働（--data-only 指定時のみ発注遮断）
+DATA_ONLY_MODE: bool = False
 DATA_ONLY_INCREMENTAL_BARS: int = 64
 
 # 対象銘柄 (BingX 無期限先物 金現物連動ペア)

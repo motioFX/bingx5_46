@@ -291,9 +291,9 @@ class TestBingXGoldOrb15m(unittest.TestCase):
             self.assertEqual(len(bot.trades_history), 1)
 
     def test_data_only_mode_blocks_all_trades_and_persists_market_data(self):
-        # 1) CLI / default resolver & API-layer physical trade block
-        self.assertTrue(cfg.DATA_ONLY_MODE)
-        self.assertTrue(resolve_data_only_mode(["bingx_gold_bot.py"]))
+        # 1) CLI / default resolver (default is VST Demo trading; --data-only enables collection-only)
+        self.assertFalse(cfg.DATA_ONLY_MODE)
+        self.assertFalse(resolve_data_only_mode(["bingx_gold_bot.py"]))
         self.assertTrue(resolve_data_only_mode(["bingx_gold_bot.py", "--data-only"]))
         self.assertFalse(resolve_data_only_mode(["bingx_gold_bot.py", "--trade"]))
 
@@ -404,6 +404,61 @@ class TestBingXGoldOrb15m(unittest.TestCase):
             self.assertFalse(hb["has_pending_order"])
             self.assertEqual(hb["candles_15m_rows"], len(df))
             self.assertEqual(hb["snapshots_rows"], 2)
+
+    def test_demo_trade_uses_incremental_db_cache_and_skips_redundant_fetches(self):
+        # Saturday 16:00 JST -> flat_skip (weekend), verifies DB incremental fetch & zero redundant REST calls
+        t_sat_16 = datetime(2026, 12, 5, 16, 0, tzinfo=JST)
+        df = _make_15m_series(t_sat_16 - timedelta(minutes=15), trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3708.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            mstore = GoldMarketStore(tdir / "gold_market_data.db")
+            mstore.upsert_candles_15m(cfg.SYMBOL, df)
+
+            class _CacheAPI:
+                is_air = False
+                mode = "demo"
+
+                def __init__(self):
+                    self.kline_calls = []
+
+                def fetch_contract_spec(self):
+                    return {"qty_precision": 4.0, "price_precision": 2.0, "min_qty": 0.0006, "maker_fee": 0.0002, "taker_fee": 0.0005}
+
+                def fetch_book_ticker(self):
+                    return 3707.5, 3708.0, 0.5
+
+                def fetch_closed_15m_klines(self, bars=3840):
+                    self.kline_calls.append(bars)
+                    return df.tail(bars).reset_index(drop=True)
+
+                def fetch_market_snapshot(self):
+                    return {"bid": 3707.5, "ask": 3708.0, "spread_abs": 0.5, "spread_bps": 1.35}
+
+                async def get_position(self):
+                    return None
+
+            capi = _CacheAPI()
+            bot = BingXGoldBot(
+                api=capi,
+                notifier=GoldDiscordNotifier(enabled=False),
+                state_file=tdir / "state.json",
+                history_file=tdir / "hist.json",
+                heartbeat_file=tdir / "hb.json",
+                parent_heartbeat_file=tdir / "parent_hb.json",
+                data_only=False,
+                market_store=mstore,
+            )
+
+            # 1) DB already seeded -> uses lightweight incremental fetch (64 bars)
+            r1 = asyncio.run(bot.process_15m_cycle(now_jst=t_sat_16))
+            self.assertEqual(r1["status"], "flat_skip")
+            self.assertEqual(capi.kline_calls, [cfg.DATA_ONLY_INCREMENTAL_BARS])
+
+            # 2) Same 15m bar re-check -> skips REST completely
+            r2 = asyncio.run(bot.process_15m_cycle(now_jst=t_sat_16 + timedelta(minutes=2)))
+            self.assertEqual(r2["status"], "already_evaluated")
+            self.assertEqual(len(capi.kline_calls), 1)
 
 
 if __name__ == "__main__":

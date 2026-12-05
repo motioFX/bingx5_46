@@ -72,23 +72,15 @@
   - Discord 通知は全件冒頭に `🥇 [BingX GOLD 2号機]` を付与して1号機と明確に識別する。
 - **VPS 運用（Oracle Cloud VPS #2 / Git デプロイ厳守）**:
   - ホスト: `158.101.157.117` (`ubuntu`) / ディレクトリ: `/home/ubuntu/bingx5_46/gold_1h` / 仮想環境: `/home/ubuntu/pybot-env`
-  - `.py` / `.sh` の SCP 直接上書きを禁止し、`git pull origin main` ＋ 5分間隔 cron `/home/ubuntu/bingx5_46/gold_1h/check_and_restart.sh`（現行デフォルト: 超軽量データ収録コレクター `python3 -u gold_data_collector.py`）で運用する。
+  - `.py` / `.sh` の SCP 直接上書きを禁止し、`git pull origin main` ＋ 5分間隔 cron `/home/ubuntu/bingx5_46/gold_1h/check_and_restart.sh`（現行デフォルト: VST デモ実 API トレード `python3 -u bingx_gold_bot.py --demo --loop`）で運用する。
 
 ---
 
-## §5. 超軽量データ採取・収録専用コレクター (`gold_data_collector.py` / 脱 pandas)
+## §5. 15m 確定足ローカルキャッシュ ＆ データ採取併用（軽量化・`no_data` 抑止）
 
-- **目的**: 売買ロジック・戦略監視（EMA/ORB/ATR 計算）・発注 API・認証キー読込・`pandas` / `numpy` を一切ロードせず、Oracle VPS (1GB RAM) 上で **RSS ~15–25 MB** の超軽量プロセスとして GOLD 市場データ一式の採取・永続収録のみに専念する。
-- **物理的な非取引構造**:
-  - `gold_data_collector.py` は本番公開マーケットデータ（認証不要）のみを参照し、取引エンドポイント（`/openApi/swap/v2/trade/`）の呼び出しコードおよび認証情報読込を一切持たない。
-  - 口座共有枠（`MAX_SHARED_ACCOUNT_POSITIONS = 2`）は 0 枠消費固定。
-  - 既存の売買本体（`bingx_gold_bot.py`）は将来再開用に温存し、`DATA_ONLY_MODE = True` による二重遮断も維持する。
-- **永続収録データ（3系統・無制限蓄積）**:
-  1. **15m 確定足 OHLCV (`Data/gold_market_data.db` / `gold_candles_15m`)**:
-     - 初回のみ直近 40日分（`3,840` 本）を補完し、以降は毎15分確定後に未収録足がある場合のみ単一非同期 GET（最新 `64` 本）で差分 UPSERT。
-  2. **15m 板気配・FR・OI スナップショット (`Data/gold_market_data.db` / `gold_market_snapshots`)**:
-     - 毎15分確定足タイミングで `bookTicker`（bid/ask/spread_bps）、`premiumIndex`（mark/index/funding_rate）、`openInterest` を並列取得・記録。
-  3. **リアルタイム 1h 約定フロー (`Data/gold_orderflow.db` / `gold_orderflow_1h`)**:
-     - `BingXGoldWS`（`kline_1h` + `@trade`）と `GoldOrderflowStore` を常駐稼働させ、欠損時は起動時にバックグラウンド補完しつつ、実測約定フロー（出来高・デルタ・大口売買）を 10秒バッチで永続収録する。
-- **ハートビート・統合サマリー連携**:
-  - `Data/bot_heartbeat.json` に `mode: "DATA_ONLY"`, `data_only: true`, `collector: "gold_data_collector"`, `candles_15m_rows`, `snapshots_rows`, `orderflow_rows`, `ws_connected`, `last_close`, `rss_mb` を出力し、`unified_portfolio_summary.py` 上で `📊 データ収集専用` として正常稼働表示する。
+- **VST デモ実 API 運用時のデータ永続キャッシュ (`gold_market_data.db`)**:
+  - `bingx_gold_bot.py --demo --loop` の通常稼働中も、`GoldMarketStore`（`Data/gold_market_data.db`）を併用し、既に 3,840 本以上を保持している場合は毎 15m 確定足で **差分 `64` 本（単一 REST リクエスト）** のみ取得・追記した上で DB から最新 `3,840` 本を読み出して戦略評価を行う。
+  - ノーポジ・待機指値なし状態で当該 15m 確定足が既に評価済み（`last_evaluated_bar_ms >= expected_closed_open_ms`）の場合は REST 取得自体をスキップし、`no_data (bars: 0)` 空振りおよび不要な API 消費を根絶する。
+  - 併せて毎 15m 確定足タイミングで `bookTicker` / `premiumIndex` / `openInterest` スナップショットも `gold_market_snapshots` へ記録する。
+- **代替オプション（発注停止・超軽量収録専用）**:
+  - 取引停止してデータ収録のみ行いたい場合は、脱 `pandas` 独立コレクター `python3 -u gold_data_collector.py`（または `bingx_gold_bot.py --data-only --loop`）へ切替可能。

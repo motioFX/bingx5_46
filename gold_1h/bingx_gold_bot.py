@@ -376,16 +376,63 @@ class BingXGoldBot:
             "backfill": need_backfill,
         }
 
+    def _fetch_15m_candles_for_trade(self, now_jst: datetime) -> Any:
+        """Fetch closed 15m candles, using SQLite WAL incremental cache when market_store is attached."""
+        if self.market_store is None:
+            return self.api.fetch_closed_15m_klines(bars=cfg.CANDLE_FETCH_BARS_15M)
+
+        bar_ms_unit = 900_000
+        now_ms = int(now_jst.timestamp() * 1000)
+        expected_closed_open_ms = ((now_ms // bar_ms_unit) - 1) * bar_ms_unit
+        stats = self.market_store.get_stats(cfg.SYMBOL)
+        last_stored_ms = int(stats.get("latest_bar_ms", 0) or 0)
+        stored_rows = int(stats.get("candles_15m_rows", 0) or 0)
+
+        inc_bars = max(16, int(getattr(cfg, "DATA_ONLY_INCREMENTAL_BARS", 64)))
+        gap_bars = ((expected_closed_open_ms - last_stored_ms) // bar_ms_unit) if last_stored_ms > 0 else cfg.CANDLE_FETCH_BARS_15M
+        need_backfill = (stored_rows < 200) or (gap_bars > (inc_bars - 4))
+        fetch_bars = cfg.CANDLE_FETCH_BARS_15M if need_backfill else inc_bars
+
+        df_new = self.api.fetch_closed_15m_klines(bars=fetch_bars)
+        if df_new is None or df_new.empty:
+            return df_new
+        self.market_store.upsert_candles_15m(cfg.SYMBOL, df_new)
+
+        snap_fn = getattr(self.api, "fetch_market_snapshot", None)
+        if callable(snap_fn):
+            try:
+                snap = snap_fn()
+                if isinstance(snap, dict) and any(v is not None for v in snap.values()):
+                    self.market_store.insert_snapshot(cfg.SYMBOL, snap, ts_utc=int(now_jst.timestamp()))
+            except Exception as exc:
+                print(f"[Gold Snapshot Warning] {exc}")
+
+        self.latest_market_stats = self.market_store.get_stats(cfg.SYMBOL)
+        return self.market_store.load_recent_candles_15m(cfg.SYMBOL, limit=cfg.CANDLE_FETCH_BARS_15M)
+
     async def process_15m_cycle(self, now_jst: Optional[datetime] = None, force: bool = False) -> Dict[str, Any]:
         """毎 15 分確定足における案3（東京ORB リテスト Maker × 固定 TP 2.0R）の単一評価サイクル."""
         if self.data_only:
             return await self.process_data_only_cycle(now_jst=now_jst, force=force)
         now_jst = now_jst or datetime.now(JST)
+
+        # ノーポジ・待機指値なし・コンテキスト構築済みかつ当該15m確定足を既に評価済みなら REST 呼び出し自体をスキップ
+        bar_ms_unit = 900_000
+        expected_closed_open_ms = ((int(now_jst.timestamp() * 1000) // bar_ms_unit) - 1) * bar_ms_unit
+        if (
+            (not force)
+            and self.state.get("position") is None
+            and self.state.get("pending_order") is None
+            and bool(self.latest_context)
+            and int(self.state.get("last_evaluated_bar_ms", 0) or 0) >= expected_closed_open_ms
+        ):
+            return {"status": "already_evaluated", "bar_ms": int(self.state["last_evaluated_bar_ms"])}
+
         spec = self.api.fetch_contract_spec()
         bid, ask, _ = self.api.fetch_book_ticker()
-        df_15m = self.api.fetch_closed_15m_klines(bars=cfg.CANDLE_FETCH_BARS_15M)
-        if df_15m.empty or len(df_15m) < 200:
-            return {"status": "no_data", "bars": len(df_15m)}
+        df_15m = self._fetch_15m_candles_for_trade(now_jst)
+        if df_15m is None or df_15m.empty or len(df_15m) < 200:
+            return {"status": "no_data", "bars": 0 if df_15m is None else len(df_15m)}
 
         ctx = compute_orb15m_context(
             df_15m,
@@ -757,7 +804,7 @@ async def main() -> None:
     sys.stdout = TeeLogger(cfg.DATA_DIR / "bot_output.log", sys.stdout)
     sys.stderr = sys.stdout
 
-    bot = BingXGoldBot()
+    bot = BingXGoldBot(market_store=GoldMarketStore(cfg.MARKET_DATA_DB_PATH))
     ws_client: Optional[BingXGoldWS] = None
 
     if bot.data_only:
