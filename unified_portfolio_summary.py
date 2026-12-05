@@ -100,7 +100,7 @@ def summarize_trades_window(
     return {"count": n, "wins": wins, "win_rate": round(wr, 1), "net_pnl": round(sum(pnls), 4)}
 
 
-def _load_bingx_credentials(base_dir: Path = BASE_DIR) -> Tuple[str, str, str]:
+def _load_bingx_credentials(base_dir: Path = BASE_DIR, mode: str = "demo") -> Tuple[str, str, str]:
     """Read-only credentials and webhook resolver from bingx_credentials.json."""
     cfg = _load_json(base_dir / "bingx_credentials.json", {})
     if not isinstance(cfg, dict):
@@ -108,9 +108,15 @@ def _load_bingx_credentials(base_dir: Path = BASE_DIR) -> Tuple[str, str, str]:
     apis_raw = cfg.get("apis", {})
     if isinstance(apis_raw, dict) and any(k in ("win32", "linux", "darwin", "default") for k in apis_raw):
         apis_raw = apis_raw.get(sys.platform) or apis_raw.get("default") or {}
-    demo_c = (apis_raw.get("bingx_demo") or apis_raw.get("bingx") or {}) if isinstance(apis_raw, dict) else {}
-    api_key = str(demo_c.get("api_key") or cfg.get("api_key") or "")
-    secret_key = str(demo_c.get("secret_key") or cfg.get("secret_key") or "")
+    if isinstance(apis_raw, dict):
+        if str(mode).lower() == "live":
+            sel_c = apis_raw.get("bingx") or {}
+        else:
+            sel_c = apis_raw.get("bingx_demo") or apis_raw.get("bingx") or {}
+    else:
+        sel_c = {}
+    api_key = str(sel_c.get("api_key") or cfg.get("api_key") or "")
+    secret_key = str(sel_c.get("secret_key") or cfg.get("secret_key") or "")
 
     wh = cfg.get("webhooks", {})
     webhook_url = ""
@@ -125,15 +131,29 @@ def _load_bingx_credentials(base_dir: Path = BASE_DIR) -> Tuple[str, str, str]:
     return api_key, secret_key, webhook_url
 
 
-def fetch_bingx_demo_balance(api_key: str, secret_key: str) -> Optional[Dict[str, float]]:
-    """Read-only GET /openApi/swap/v2/user/balance against VST Demo API."""
+def detect_bingx_account_mode(
+    cli_mode: Optional[str] = None,
+    heartbeats: Optional[List[Optional[Dict[str, Any]]]] = None,
+) -> str:
+    """Resolve 'live' vs 'demo' from explicit CLI flag or running bot heartbeats."""
+    if cli_mode in ("live", "demo"):
+        return cli_mode
+    for hb in (heartbeats or []):
+        if isinstance(hb, dict) and str(hb.get("mode", "")).strip().upper() == "LIVE":
+            return "live"
+    return "demo"
+
+
+def fetch_bingx_balance(api_key: str, secret_key: str, mode: str = "demo") -> Optional[Dict[str, float]]:
+    """Read-only GET /openApi/swap/v2/user/balance against LIVE or VST Demo API."""
     if not api_key or not secret_key:
         return None
+    base_url = "https://open-api.bingx.com" if str(mode).lower() == "live" else "https://open-api-vst.bingx.com"
     try:
         ts_ms = int(time.time() * 1000)
         q = urllib.parse.urlencode([("timestamp", ts_ms)])
         sig = hmac.new(secret_key.encode("utf-8"), q.encode("utf-8"), hashlib.sha256).hexdigest()
-        url = f"https://open-api-vst.bingx.com/openApi/swap/v2/user/balance?{q}&signature={sig}"
+        url = f"{base_url}/openApi/swap/v2/user/balance?{q}&signature={sig}"
         resp = requests.get(url, headers={"X-BX-APIKEY": api_key}, timeout=10).json()
         if resp.get("code") == 0:
             b = (resp.get("data") or {}).get("balance") or {}
@@ -144,6 +164,11 @@ def fetch_bingx_demo_balance(api_key: str, secret_key: str) -> Optional[Dict[str
     except Exception:
         pass
     return None
+
+
+def fetch_bingx_demo_balance(api_key: str, secret_key: str) -> Optional[Dict[str, float]]:
+    """Backwards-compatible wrapper for VST Demo balance."""
+    return fetch_bingx_balance(api_key, secret_key, mode="demo")
 
 
 def _hb_status(hb: Optional[Dict[str, Any]], now_ts: float) -> Tuple[bool, str]:
@@ -202,6 +227,7 @@ def collect_bingx_portfolio_snapshot(
     base_dir: Path = BASE_DIR,
     now_utc: Optional[datetime] = None,
     balance_override: Optional[Dict[str, float]] = None,
+    account_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """1・2・3号機の Heartbeat・State・履歴を読み取り専用で統合集計する."""
     now_dt = now_utc or datetime.now(timezone.utc)
@@ -242,8 +268,9 @@ def collect_bingx_portfolio_snapshot(
 
     total_slots = b1_active + b1_pend + b2_slots + b3_slots
 
-    api_key, secret_key, _ = _load_bingx_credentials(base_dir)
-    bal = balance_override if balance_override is not None else fetch_bingx_demo_balance(api_key, secret_key)
+    eff_mode = detect_bingx_account_mode(cli_mode=account_mode, heartbeats=[hb1, hb2, hb3, hb4])
+    api_key, secret_key, _ = _load_bingx_credentials(base_dir, mode=eff_mode)
+    bal = balance_override if balance_override is not None else fetch_bingx_balance(api_key, secret_key, mode=eff_mode)
 
     b1_7d = summarize_trades_window(tr1, now_dt, 7, is_bot1_format=True)
     b1_30d = summarize_trades_window(tr1, now_dt, 30, is_bot1_format=True)
@@ -281,6 +308,7 @@ def collect_bingx_portfolio_snapshot(
 
     out_snap = {
         "generated_at_jst": now_dt.astimezone(JST).strftime("%Y-%m-%d %H:%M JST"),
+        "account_mode": eff_mode.upper(),
         "balance": bal,
         "total_slots_used": total_slots,
         "max_shared_slots": 2,
@@ -325,7 +353,8 @@ def format_summary_message(snap: Dict[str, Any], weekly: bool = False) -> str:
         bal_str = f"残高 `${bal['equity']:.2f}` (余力 `${bal['available']:.2f}` USDT)"
     else:
         bal_str = "残高取得スキップ"
-    lines.append(f"- **口座**: {bal_str} | **方向性共有枠**: `{snap['total_slots_used']} / {snap['max_shared_slots']} 枠`")
+    acc_tag = str(snap.get("account_mode", "DEMO")).upper()
+    lines.append(f"- **口座({acc_tag})**: {bal_str} | **方向性共有枠**: `{snap['total_slots_used']} / {snap['max_shared_slots']} 枠`")
     lines.append("")
 
     b1, b2, b3 = snap["bot1"], snap["bot2"], snap["bot3"]
@@ -372,11 +401,12 @@ def send_discord(text: str, webhook_url: str) -> bool:
 def main() -> None:
     weekly = "--weekly" in sys.argv
     do_send = "--send" in sys.argv and ("--dry-run" not in sys.argv)
-    snap = collect_bingx_portfolio_snapshot(BASE_DIR)
+    cli_mode = "live" if "--live" in sys.argv else ("demo" if "--demo" in sys.argv else None)
+    snap = collect_bingx_portfolio_snapshot(BASE_DIR, account_mode=cli_mode)
     msg = format_summary_message(snap, weekly=weekly)
     print(msg)
     if do_send:
-        _, _, wh = _load_bingx_credentials(BASE_DIR)
+        _, _, wh = _load_bingx_credentials(BASE_DIR, mode=str(snap.get("account_mode", "demo")).lower())
         ok = send_discord(msg, wh)
         print(f"[Unified Summary] Discord send={ok}")
 
