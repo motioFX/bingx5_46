@@ -3,6 +3,7 @@
 gold_market_store.py
 GOLD 2号機専用 市場データ (15m 確定足 OHLCV + 板気配/FR/OI スナップショット) SQLite WAL ストア
 ================================================================================================
+- 標準ライブラリのみ（pandas / numpy 不使用）で起動・動作し、超軽量コレクターでもゼロ負荷で使える。
 - 親1号機とは完全に分離した専用 WAL DB (`gold_1h/Data/gold_market_data.db`) へ無制限蓄積する。
 - 15m 確定足は `(symbol, time_ms)` 主キーで冪等 UPSERT し、差分取得のみで API 負荷を最小化する。
 - スナップショットは `(symbol, ts_utc)` 主キーで板気配・スプレッド・Mark/Index・FR・OI を記録する。
@@ -12,13 +13,11 @@ from __future__ import annotations
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-
-import pandas as pd
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 
 class GoldMarketStore:
-    """Persistent SQLite WAL store for GOLD 15m closed candles and market snapshots."""
+    """Persistent SQLite WAL store for GOLD 15m closed candles and market snapshots (zero-pandas)."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -75,24 +74,22 @@ class GoldMarketStore:
         finally:
             conn.close()
 
-    def upsert_candles_15m(self, symbol: str, df: pd.DataFrame) -> int:
-        """Upsert closed 15m OHLCV rows idempotently into gold_candles_15m."""
-        if df is None or df.empty:
-            return 0
+    def upsert_candle_rows(
+        self,
+        symbol: str,
+        rows: Iterable[Tuple[int, float, float, float, float, float]],
+    ) -> int:
+        """Upsert raw (time_ms, open, high, low, close, volume) tuples without pandas."""
         sym = str(symbol).strip()
         now_utc = int(time.time())
-        rows = []
-        for row in df.itertuples(index=False):
-            t_ms = int(getattr(row, "time_ms"))
-            o = float(getattr(row, "open"))
-            h = float(getattr(row, "high"))
-            lo = float(getattr(row, "low"))
-            c = float(getattr(row, "close"))
-            v = float(getattr(row, "volume"))
-            if t_ms <= 0 or c <= 0.0:
+        prepared = []
+        for t_ms, o, h, lo, c, v in rows:
+            t_i = int(t_ms)
+            c_f = float(c)
+            if t_i <= 0 or c_f <= 0.0:
                 continue
-            rows.append((sym, t_ms, o, h, lo, c, v, now_utc))
-        if not rows:
+            prepared.append((sym, t_i, float(o), float(h), float(lo), c_f, float(v), now_utc))
+        if not prepared:
             return 0
         sql = """
             INSERT INTO gold_candles_15m (
@@ -108,11 +105,28 @@ class GoldMarketStore:
         """
         conn = self._connect(readonly=False)
         try:
-            conn.executemany(sql, rows)
+            conn.executemany(sql, prepared)
             conn.commit()
-            return len(rows)
+            return len(prepared)
         finally:
             conn.close()
+
+    def upsert_candles_15m(self, symbol: str, df: Any) -> int:
+        """Backward-compatible DataFrame wrapper around upsert_candle_rows."""
+        if df is None or getattr(df, "empty", True):
+            return 0
+        rows = [
+            (
+                int(getattr(row, "time_ms")),
+                float(getattr(row, "open")),
+                float(getattr(row, "high")),
+                float(getattr(row, "low")),
+                float(getattr(row, "close")),
+                float(getattr(row, "volume")),
+            )
+            for row in df.itertuples(index=False)
+        ]
+        return self.upsert_candle_rows(symbol, rows)
 
     def insert_snapshot(self, symbol: str, snapshot: Dict[str, Any], ts_utc: Optional[int] = None) -> bool:
         """Record a point-in-time market snapshot (bookTicker + premiumIndex + openInterest)."""
@@ -158,8 +172,10 @@ class GoldMarketStore:
         finally:
             conn.close()
 
-    def load_recent_candles_15m(self, symbol: str, limit: int = 3840) -> pd.DataFrame:
-        """Load the most recent `limit` 15m candles in ascending time_ms order."""
+    def load_recent_candles_15m(self, symbol: str, limit: int = 3840) -> Any:
+        """Load the most recent `limit` 15m candles as a pandas DataFrame (lazy import)."""
+        import pandas as pd
+
         sym = str(symbol).strip()
         lim = max(1, int(limit))
         conn = self._connect(readonly=True)
@@ -187,7 +203,7 @@ class GoldMarketStore:
         return df[["time_ms", "timestamp", "open", "high", "low", "close", "volume"]]
 
     def get_stats(self, symbol: str) -> Dict[str, Any]:
-        """Return row counts and latest timestamps for heartbeat/monitoring."""
+        """Return row counts, latest close, and latest timestamps for heartbeat/monitoring."""
         sym = str(symbol).strip()
         conn = self._connect(readonly=True)
         try:
@@ -195,6 +211,14 @@ class GoldMarketStore:
                 "SELECT COUNT(*), COALESCE(MAX(time_ms), 0) FROM gold_candles_15m WHERE symbol = ?",
                 (sym,),
             ).fetchone()
+            last_close_row = (
+                conn.execute(
+                    "SELECT close FROM gold_candles_15m WHERE symbol = ? AND time_ms = ?",
+                    (sym, int(c_max)),
+                ).fetchone()
+                if c_max
+                else None
+            )
             s_cnt, s_max = conn.execute(
                 "SELECT COUNT(*), COALESCE(MAX(ts_utc), 0) FROM gold_market_snapshots WHERE symbol = ?",
                 (sym,),
@@ -204,6 +228,7 @@ class GoldMarketStore:
         return {
             "candles_15m_rows": int(c_cnt or 0),
             "latest_bar_ms": int(c_max or 0),
+            "last_close": float(last_close_row[0]) if last_close_row else None,
             "snapshots_rows": int(s_cnt or 0),
             "latest_snapshot_utc": int(s_max or 0),
         }
