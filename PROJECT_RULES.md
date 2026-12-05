@@ -332,3 +332,27 @@ Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11�
   1. 構文検証: `python -m py_compile`（対象 `.py` 一式）
   2. 受入＆単体テスト: `python -m unittest discover -s tests -p "*.py" -v`
   3. ステータス確認: `python show_symbol_status.py`
+
+
+---
+
+## §10. 4 号機：アルト・クロスセクション L/S ボット (`ls_basket_12h/`)
+
+2021〜2026 年（6 年間・51,927 時間・往復 `0.08%` 手数料・IS 2021–2023 / OOS 2024–2026 分離・4 時刻シフト耐性検証）で実証された **マーケットニュートラル L/S モデル (`LS3: MOM168+OF168 / Hyst 4→6 / 12h`)** を、1〜3 号機とは独立した 4 号機プロセスとして稼働させる。
+
+- **対象ユニバース**: `FIXED_TRADABLE_SYMBOLS`（厳選 21 アルト / `U21_Exist`）
+- **スコア算出（完全因果・確定 1h 足）**:
+  - `mom_z_168 = ret_168h / (std_72h(ret_1h) * sqrt(168))`
+  - `of_dr_168 = sum_168h(delta_quote) / sum_168h(quote_volume)`
+  - `score = 0.5 * rank_unit(mom_z_168) + 0.5 * rank_unit(of_dr_168)`
+- **バスケット構築・リバランス**:
+  - **時刻**: 12 時間ごと（`00:05 UTC` / `12:05 UTC` ＝ `09:05 JST` / `21:05 JST`）
+  - **ヒステリシス選定 (`Hyst 4→6`)**: 上位 4 銘柄ロング・下位 4 銘柄ショート（継続保有銘柄は 6 位圏内なら維持し回転手数料を抑制）
+  - **逆ボラ加重 ＆ 最小名目額保証**: 片側 **`$30.0 USDT`**（4L 計 `$30` ＋ 4S 計 `$30` ＝ 総建玉 `$60`、レバ 10 倍、各銘柄最低 `$5.5` 保証、継続銘柄リサイズ閾値 `$2.5`）
+- **1 号機 (F7) との双方向「動的排他ロック」規約**:
+  - 4 号機はリバランス直前に 1 号機保有・待機銘柄を動的除外 (`DYNAMIC_F7_LOCK = True`) し、残余銘柄から 4L/4S を選定する。
+  - 1 号機は `symbol_universe.is_ls_basket_active_symbol()` により 4 号機保有銘柄（`ls_basket_12h/Data/ls_state.json`）を口座監査・一括決済・新規エントリーから完全非干渉除外する（方向性 2 枠共有カウントには算入しない）。
+- **安全ガード ＆ 死活監視**:
+  - `ALLOW_LIVE_TRADING = False` / `BINGX_IS_LIVE = False` 二重物理ロック（VST デモ実 API 標準）。
+  - 単銘柄 `-15%` 異常損切り（5 分間隔監視）・日次確定損失 CB `-$3.00 USDT`。
+  - `ls_basket_12h/check_and_restart.sh`（5 分間隔 Cron）＋ `unified_portfolio_summary.py` 4 ボット合算通知。

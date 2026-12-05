@@ -1,0 +1,495 @@
+# -*- coding: utf-8 -*-
+"""BingX Bot #4 (ls_basket_12h): Cross-Sectional Altcoin L/S Basket Bot.
+
+Model: LS3 (MOM168 + OF168 / Hyst 4->6 / 12h) on U21厳選アルト + Dynamic F7 Exclusion Lock.
+CLI:
+  python3 -u bingx_ls_bot.py --demo --loop        # VST Demo Real API daemon
+  python3 -u bingx_ls_bot.py --air --once         # AIR paper single rebalance check
+  python3 -u bingx_ls_bot.py --dry-run            # Read-only ranking & plan preview
+  python3 -u bingx_ls_bot.py --demo --once --force-rebalance
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+import ls_config as cfg
+from bingx_ls_api import BingXLSAPI, compute_qty_for_notional
+from discord_notifier import LSDiscordNotifier
+from ls_data import fetch_universe_1h_orderflow
+from ls_strategy import (
+    compute_symbol_features,
+    plan_rebalance_actions,
+    select_rebalance_targets,
+)
+
+JST = timezone(timedelta(hours=9))
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def collect_bot1_locked_symbols(
+    bot1_state_path: Path = cfg.BOT1_STATE_PATH,
+    bot1_hb_path: Path = cfg.BOT1_HEARTBEAT_PATH,
+    exchange_positions: Optional[Dict[str, Dict[str, Any]]] = None,
+    bot4_owned_symbols: Optional[Set[str]] = None,
+) -> Set[str]:
+    """Collect symbols currently active/pending in Bot #1 (F7) so Bot #4 never collides."""
+    locked: Set[str] = set()
+    st1 = _load_json(bot1_state_path, {})
+    if isinstance(st1, dict):
+        for key in ("active_positions", "pending_entry_orders"):
+            bucket = st1.get(key)
+            if isinstance(bucket, dict):
+                for s in bucket.keys():
+                    locked.add(str(s).strip().upper())
+
+    hb1 = _load_json(bot1_hb_path, {})
+    if isinstance(hb1, dict):
+        for s in (hb1.get("active_symbols") or []):
+            locked.add(str(s).strip().upper())
+
+    # Any live exchange position not owned by Bot #4 is treated as externally locked
+    owned = {str(s).strip().upper() for s in (bot4_owned_symbols or set())}
+    for sym in (exchange_positions or {}).keys():
+        su = str(sym).strip().upper()
+        if su not in owned:
+            locked.add(su)
+
+    return locked
+
+
+def current_rebalance_slot_id(now_utc: datetime) -> Optional[str]:
+    """Return 'YYYY-MM-DDTHH' slot ID when inside a valid 12h rebalance window (>= HH:05 UTC)."""
+    slot_hr = 12 if now_utc.hour >= 12 else 0
+    if now_utc.hour == slot_hr and now_utc.minute < cfg.REBALANCE_UTC_MINUTE:
+        return None
+    return f"{now_utc.strftime('%Y-%m-%d')}T{slot_hr:02d}"
+
+
+class BingXLSBot:
+    """Independent 4th Bot: 12h Cross-Sectional Altcoin L/S Basket."""
+
+    def __init__(
+        self,
+        mode: str = "demo",
+        is_air: bool = False,
+        dry_run: bool = False,
+        state_path: Path = cfg.STATE_PATH,
+        trades_path: Path = cfg.TRADES_HISTORY_PATH,
+        heartbeat_path: Path = cfg.HEARTBEAT_PATH,
+    ) -> None:
+        self.mode = "live" if (mode == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
+        self.is_air = bool(is_air)
+        self.dry_run = bool(dry_run)
+        self.state_path = state_path
+        self.trades_path = trades_path
+        self.heartbeat_path = heartbeat_path
+
+        self.api = BingXLSAPI(mode=self.mode, is_air=(self.is_air or self.dry_run))
+        mode_tag = "AIR" if self.is_air else ("DRY" if self.dry_run else ("LIVE" if self.mode == "live" else "DEMO"))
+        self.mode_tag = mode_tag
+        self.notifier = LSDiscordNotifier(prefix=f"⚖️ [BingX L/S 4号機/{mode_tag}]", enabled=(not self.dry_run))
+
+        self.state: Dict[str, Any] = self._load_state()
+        self.trades_history: List[Dict[str, Any]] = _load_json(self.trades_path, [])
+        if not isinstance(self.trades_history, list):
+            self.trades_history = []
+
+    def _load_state(self) -> Dict[str, Any]:
+        default_state = {
+            "strategy": cfg.STRATEGY_NAME,
+            "mode": self.mode_tag,
+            "last_rebalance_slot": "",
+            "last_rebalance_utc": "",
+            "daily_cb_day": "",
+            "daily_realized_pnl": 0.0,
+            "positions": {},  # {SYMBOL: {side, qty, entry_price, notional_usdt, opened_at_jst, score}}
+            "active_symbols": [],
+        }
+        loaded = _load_json(self.state_path, default_state)
+        if not isinstance(loaded, dict):
+            return default_state
+        for k, v in default_state.items():
+            loaded.setdefault(k, v)
+        return loaded
+
+    def _save_state(self) -> None:
+        if self.dry_run:
+            return
+        pos = self.state.get("positions") or {}
+        self.state["active_symbols"] = sorted(pos.keys())
+        self.state["mode"] = self.mode_tag
+        _atomic_write_json(self.state_path, self.state)
+
+    def _save_trades(self) -> None:
+        if self.dry_run:
+            return
+        _atomic_write_json(self.trades_path, self.trades_history[-1000:])
+
+    def _write_heartbeat(self, note: str = "OK") -> None:
+        if self.dry_run:
+            return
+        pos = self.state.get("positions") or {}
+        longs = sorted([s for s, p in pos.items() if str(p.get("side", "")).upper() == "LONG"])
+        shorts = sorted([s for s, p in pos.items() if str(p.get("side", "")).upper() == "SHORT"])
+        payload = {
+            "timestamp": time.time(),
+            "updated_at_jst": datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"),
+            "bot": "ls_basket_12h",
+            "strategy": cfg.STRATEGY_NAME,
+            "mode": self.mode_tag,
+            "long_count": len(longs),
+            "short_count": len(shorts),
+            "long_symbols": longs,
+            "short_symbols": shorts,
+            "active_symbols": sorted(pos.keys()),
+            "last_rebalance_slot": self.state.get("last_rebalance_slot", ""),
+            "daily_realized_pnl": round(float(self.state.get("daily_realized_pnl", 0.0) or 0.0), 4),
+            "note": note,
+        }
+        _atomic_write_json(self.heartbeat_path, payload)
+
+    def _reset_daily_cb_if_needed(self, now_utc: datetime) -> None:
+        today = now_utc.strftime("%Y-%m-%d")
+        if self.state.get("daily_cb_day") != today:
+            self.state["daily_cb_day"] = today
+            self.state["daily_realized_pnl"] = 0.0
+
+    def _record_closed_leg(
+        self,
+        symbol: str,
+        pos: Dict[str, Any],
+        exit_price: float,
+        reason: str,
+        now_utc: datetime,
+    ) -> float:
+        side = str(pos.get("side", "LONG")).upper()
+        qty = float(pos.get("qty", 0.0) or 0.0)
+        epx = float(pos.get("entry_price", 0.0) or 0.0)
+        if qty <= 0.0 or epx <= 0.0 or exit_price <= 0.0:
+            return 0.0
+        gross = (exit_price - epx) * qty if side == "LONG" else (epx - exit_price) * qty
+        fee_est = (epx * qty * cfg.MAKER_FEE_RATE) + (exit_price * qty * cfg.TAKER_FEE_RATE)
+        net = gross - fee_est
+
+        self._reset_daily_cb_if_needed(now_utc)
+        self.state["daily_realized_pnl"] = round(float(self.state.get("daily_realized_pnl", 0.0)) + net, 4)
+
+        rec = {
+            "symbol": symbol,
+            "side": side,
+            "qty": round(qty, 6),
+            "entry_price": round(epx, 6),
+            "exit_price": round(exit_price, 6),
+            "gross_pnl_usdt": round(gross, 4),
+            "est_net_pnl_usdt": round(net, 4),
+            "reason": reason,
+            "opened_at_jst": pos.get("opened_at_jst", ""),
+            "closed_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
+            "mode": self.mode_tag,
+        }
+        self.trades_history.append(rec)
+        return net
+
+    async def sync_positions_with_exchange(self) -> Dict[str, Dict[str, Any]]:
+        """Reconcile Bot #4 owned positions with live VST/Live exchange positions."""
+        ex_pos = await self.api.get_all_positions()
+        if ex_pos is None:
+            return {}
+        if self.is_air or self.dry_run:
+            return ex_pos
+
+        owned = self.state.get("positions") or {}
+        for sym in list(owned.keys()):
+            ep = ex_pos.get(sym)
+            if ep is None:
+                # Position already closed externally / via SL
+                owned.pop(sym, None)
+            else:
+                owned[sym]["qty"] = float(ep["qty"])
+                if float(ep.get("entry_price", 0.0)) > 0.0:
+                    owned[sym]["entry_price"] = float(ep["entry_price"])
+                owned[sym]["side"] = str(ep["side"]).upper()
+        self.state["positions"] = owned
+        self._save_state()
+        return ex_pos
+
+    async def check_emergency_stops(self) -> None:
+        """Close any single leg exceeding -15% adverse move between 12h rebalances."""
+        pos_map = self.state.get("positions") or {}
+        if not pos_map:
+            return
+        now_utc = datetime.now(timezone.utc)
+        triggered: List[str] = []
+        for sym, pos in list(pos_map.items()):
+            epx = float(pos.get("entry_price", 0.0) or 0.0)
+            if epx <= 0.0:
+                continue
+            bid, ask = self.api.fetch_book_ticker(sym)
+            side = str(pos.get("side", "LONG")).upper()
+            cur_px = (bid if side == "LONG" else ask) or 0.0
+            if cur_px <= 0.0:
+                continue
+            ret = ((cur_px - epx) / epx) if side == "LONG" else ((epx - cur_px) / epx)
+            if ret <= -abs(cfg.EMERGENCY_SINGLE_LEG_SL_PCT):
+                qty = float(pos.get("qty", 0.0) or 0.0)
+                res = await self.api.close_position_market(sym, side, qty, cur_px)
+                if res.get("ok"):
+                    fill_px = float(res.get("fill_price") or cur_px)
+                    net = self._record_closed_leg(sym, pos, fill_px, "EMERGENCY_SL_15PCT", now_utc)
+                    pos_map.pop(sym, None)
+                    triggered.append(f"{sym}({side}, {ret*100:+.1f}%, Net {net:+.2f})")
+        if triggered:
+            self.state["positions"] = pos_map
+            self._save_state()
+            self._save_trades()
+            self.notifier.send(f"🚨 異常損切り発動 (-15%): {', '.join(triggered)}", force_send=True)
+
+    async def run_rebalance_cycle(self, force: bool = False) -> Dict[str, Any]:
+        now_utc = datetime.now(timezone.utc)
+        self._reset_daily_cb_if_needed(now_utc)
+        slot_id = current_rebalance_slot_id(now_utc) or now_utc.strftime("%Y-%m-%dT%H")
+
+        if (not force) and (not self.dry_run):
+            if current_rebalance_slot_id(now_utc) is None:
+                self._write_heartbeat("WAITING_SLOT")
+                return {"executed": False, "reason": "BEFORE_REBALANCE_MINUTE"}
+            if self.state.get("last_rebalance_slot") == slot_id:
+                self._write_heartbeat("SLOT_ALREADY_DONE")
+                return {"executed": False, "reason": "SLOT_ALREADY_DONE"}
+
+        # Daily CB check
+        daily_pnl = float(self.state.get("daily_realized_pnl", 0.0) or 0.0)
+        if (not force) and daily_pnl <= -abs(cfg.DAILY_CB_LOSS_USDT):
+            self._write_heartbeat("DAILY_CB_PAUSED")
+            self.notifier.send(f"🛑 日次損失CB発動中 (当日 {daily_pnl:+.2f} <= -{cfg.DAILY_CB_LOSS_USDT:.2f} USDT) のためリバランス見送り", force_send=True)
+            return {"executed": False, "reason": "DAILY_CB_PAUSED"}
+
+        # 1) Sync owned positions & detect Bot #1 locked symbols
+        ex_pos = await self.sync_positions_with_exchange()
+        owned_pos = self.state.get("positions") or {}
+        locked_syms: Set[str] = set()
+        if cfg.DYNAMIC_F7_LOCK:
+            locked_syms = collect_bot1_locked_symbols(
+                exchange_positions=ex_pos,
+                bot4_owned_symbols=set(owned_pos.keys()),
+            )
+
+        # 2) Fetch strictly closed 1h OHLCV + OrderFlow for U21 universe
+        ohlcv_map = fetch_universe_1h_orderflow(cfg.UNIVERSE_SYMBOLS, limit=cfg.CANDLE_FETCH_HOURS)
+        features = compute_symbol_features(ohlcv_map, excluded_symbols=locked_syms)
+
+        cur_longs = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "LONG"]
+        cur_shorts = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "SHORT"]
+
+        sel = select_rebalance_targets(
+            features=features,
+            current_long_syms=cur_longs,
+            current_short_syms=cur_shorts,
+            top_k=cfg.TOP_K,
+            hyst_exit_k=cfg.HYST_EXIT_K,
+            side_notional=cfg.SIDE_NOTIONAL_USDT,
+            min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
+            min_valid_symbols=cfg.MIN_VALID_SYMBOLS,
+        )
+        if not sel.get("ready"):
+            self._write_heartbeat(f"SKIP:{sel.get('reason')}")
+            self.notifier.send(f"⚠️ リバランス見送り: {sel.get('reason')}", force_send=True)
+            return {"executed": False, "reason": sel.get("reason")}
+
+        # Update last_price on existing positions for accurate resize delta
+        for sym, pos in owned_pos.items():
+            if sym in features:
+                pos["last_price"] = float(features[sym]["close"])
+                pos["notional_usdt"] = round(float(pos.get("qty", 0.0)) * pos["last_price"], 2)
+
+        plan = plan_rebalance_actions(
+            current_positions=owned_pos,
+            long_targets=sel["long_targets"],
+            short_targets=sel["short_targets"],
+            resize_threshold_usdt=cfg.RESIZE_DIFF_THRESHOLD_USDT,
+        )
+
+        # Print / dry-run preview
+        l_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["long_targets"].items())
+        s_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["short_targets"].items())
+        lock_str = ", ".join(sorted(locked_syms)) if locked_syms else "なし"
+
+        if self.dry_run:
+            print(f"[DRY-RUN] Slot={slot_id} | Valid={sel['valid_symbols']}/21 | F7排他ロック={lock_str}")
+            print(f"  LONG  (${cfg.SIDE_NOTIONAL_USDT:.0f}): {l_str}")
+            print(f"  SHORT (${cfg.SIDE_NOTIONAL_USDT:.0f}): {s_str}")
+            print(f"  Actions: close={len(plan['closes'])}, open={len(plan['opens'])}, resize={len(plan['resizes'])}, hold={len(plan['holds'])}")
+            return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms)}
+
+        # 3) Execute Phase 1: CLOSE removed/flipped legs first
+        realized_sum = 0.0
+        closed_notes: List[str] = []
+        for act in plan["closes"]:
+            sym = act["symbol"]
+            pos = owned_pos.get(sym)
+            if not pos:
+                continue
+            ref_px = float((features.get(sym) or {}).get("close") or pos.get("last_price") or pos.get("entry_price") or 0.0)
+            res = await self.api.close_position_market(sym, pos["side"], float(pos["qty"]), ref_px)
+            if res.get("ok"):
+                fill_px = float(res.get("fill_price") or ref_px)
+                net = self._record_closed_leg(sym, pos, fill_px, act["reason"], now_utc)
+                realized_sum += net
+                owned_pos.pop(sym, None)
+                closed_notes.append(f"{sym.replace('-USDT','')}({pos['side'][:1]}:{net:+.2f})")
+            else:
+                self.notifier.send(f"⚠️ クローズ失敗 {sym}: {res.get('msg')}", force_send=True)
+
+        # Save state immediately after closes so Bot #1 sees freed symbols cleanly
+        self.state["positions"] = owned_pos
+        self._save_state()
+
+        # 4) Execute Phase 2: OPEN new legs
+        opened_notes: List[str] = []
+        for act in plan["opens"]:
+            sym = act["symbol"]
+            side = act["side"]
+            ref_px = float(act["close"])
+            spec = self.api.get_spec(sym)
+            qty = compute_qty_for_notional(ref_px, float(act["notional_usdt"]), spec)
+            if qty <= 0.0:
+                continue
+            res = await self.api.place_entry_order(sym, side, qty, ref_px, market_fallback=True)
+            if res.get("ok"):
+                fpx = float(res.get("fill_price") or ref_px)
+                fqty = float(res.get("qty") or qty)
+                owned_pos[sym] = {
+                    "side": side,
+                    "qty": fqty,
+                    "entry_price": fpx,
+                    "last_price": fpx,
+                    "notional_usdt": round(fpx * fqty, 2),
+                    "score": act["score"],
+                    "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
+            else:
+                self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
+
+        # 5) Execute Phase 3: RESIZE held legs if weight drifted >= threshold
+        resized_notes: List[str] = []
+        for act in plan["resizes"]:
+            sym = act["symbol"]
+            pos = owned_pos.get(sym)
+            if not pos:
+                continue
+            side = act["side"]
+            delta = float(act["delta_notional"])
+            ref_px = float(act["close"])
+            spec = self.api.get_spec(sym)
+            if delta > 0.0:
+                add_qty = compute_qty_for_notional(ref_px, delta, spec)
+                if add_qty > 0.0 and (add_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
+                    res = await self.api.place_entry_order(sym, side, add_qty, ref_px, market_fallback=True)
+                    if res.get("ok"):
+                        fpx = float(res.get("fill_price") or ref_px)
+                        fqty = float(res.get("qty") or add_qty)
+                        old_qty = float(pos["qty"])
+                        old_epx = float(pos["entry_price"])
+                        new_qty = old_qty + fqty
+                        pos["entry_price"] = (old_epx * old_qty + fpx * fqty) / new_qty if new_qty > 0 else fpx
+                        pos["qty"] = new_qty
+                        pos["notional_usdt"] = round(new_qty * ref_px, 2)
+                        resized_notes.append(f"{sym.replace('-USDT','')}(+${fqty*fpx:.1f})")
+            elif delta < 0.0:
+                red_usdt = abs(delta)
+                red_qty = compute_qty_for_notional(ref_px, red_usdt, spec)
+                cur_qty = float(pos["qty"])
+                if 0.0 < red_qty < cur_qty * 0.85 and (red_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
+                    res = await self.api.close_position_market(sym, side, red_qty, ref_px)
+                    if res.get("ok"):
+                        fpx = float(res.get("fill_price") or ref_px)
+                        partial_pos = dict(pos, qty=red_qty)
+                        net = self._record_closed_leg(sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc)
+                        realized_sum += net
+                        pos["qty"] = cur_qty - red_qty
+                        pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
+                        resized_notes.append(f"{sym.replace('-USDT','')}(-${red_qty*fpx:.1f})")
+
+        self.state["positions"] = owned_pos
+        self.state["last_rebalance_slot"] = slot_id
+        self.state["last_rebalance_utc"] = now_utc.isoformat()
+        self._save_state()
+        self._save_trades()
+        self._write_heartbeat("REBALANCED")
+
+        msg_lines = [
+            f"🔄 **12h リバランス完了** (`{slot_id} UTC` | 対象 {sel['valid_symbols']}/21 銘柄 | F7排他: {lock_str})",
+            f"- **LONG (4枠)**: {l_str}",
+            f"- **SHORT (4枠)**: {s_str}",
+            f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
+            f"- **今回確定損益**: `{realized_sum:+.2f} USDT` | **当日累計**: `{self.state['daily_realized_pnl']:+.2f} USDT`",
+        ]
+        self.notifier.send("\n".join(msg_lines), force_send=True)
+        return {"executed": True, "slot": slot_id, "closed": len(closed_notes), "opened": len(opened_notes), "realized_pnl": realized_sum}
+
+    async def run_forever(self) -> None:
+        self.notifier.send(
+            f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 片側 `${cfg.SIDE_NOTIONAL_USDT:.0f}` (4L+4S) | "
+            f"リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON`",
+            force_send=True,
+        )
+        last_emg_ts = 0.0
+        while True:
+            try:
+                now_ts = time.time()
+                if (now_ts - last_emg_ts) >= 300:
+                    await self.check_emergency_stops()
+                    last_emg_ts = now_ts
+                await self.run_rebalance_cycle(force=False)
+                self._write_heartbeat("RUNNING")
+            except Exception as exc:
+                print(f"[BingX LS Bot Loop Error] {exc}")
+                self._write_heartbeat(f"ERR:{type(exc).__name__}")
+            await asyncio.sleep(cfg.LOOP_POLL_SECONDS)
+
+
+async def _async_main() -> None:
+    is_air = ("--air" in sys.argv) or ("--mock" in sys.argv)
+    dry_run = "--dry-run" in sys.argv
+    mode = "live" if ("--live" in sys.argv and cfg.ALLOW_LIVE_TRADING) else "demo"
+    once = ("--once" in sys.argv) or dry_run
+    force = "--force-rebalance" in sys.argv
+
+    bot = BingXLSBot(mode=mode, is_air=is_air, dry_run=dry_run)
+    if once:
+        await bot.run_rebalance_cycle(force=(force or dry_run or is_air))
+    else:
+        await bot.run_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(_async_main())

@@ -11,7 +11,9 @@ bingx5_46 統一銘柄ユニバース定義 (Single Source of Truth)
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, List
+import json
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Set
 
 BENCHMARK_SYMBOL: str = "BTC-USDT"
 
@@ -88,11 +90,44 @@ def to_base_ticker(symbol: str) -> str:
 
 
 def is_external_bot_symbol(symbol: str) -> bool:
-    """2号機など独立ボットの専有銘柄（1号機非干渉対象）か判定する。"""
+    """2号機・3号機など独立ボットの専有銘柄（1号機非干渉対象）か判定する。"""
     norm = normalize_symbol(symbol)
     if not norm:
         return False
     return norm in EXTERNAL_BOT_SYMBOLS
+
+
+def get_ls_basket_active_symbols(state_path: Optional[Path] = None) -> Set[str]:
+    """4号機 (ls_basket_12h) が現在保有中のアルト銘柄集合を読み取り専用で返す（動的排他ロック）。"""
+    path = state_path or (Path(__file__).resolve().parent / "ls_basket_12h" / "Data" / "ls_state.json")
+    if not path.exists():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return set()
+        out: Set[str] = set()
+        for s in (data.get("active_symbols") or []):
+            ns = normalize_symbol(str(s))
+            if ns:
+                out.add(ns)
+        pos = data.get("positions")
+        if isinstance(pos, dict):
+            for s in pos.keys():
+                ns = normalize_symbol(str(s))
+                if ns:
+                    out.add(ns)
+        return out
+    except Exception:
+        return set()
+
+
+def is_ls_basket_active_symbol(symbol: str, state_path: Optional[Path] = None) -> bool:
+    """指定銘柄が 4号機 (ls_basket_12h) で現在保有中であれば True を返す。"""
+    norm = normalize_symbol(symbol)
+    if not norm:
+        return False
+    return norm in get_ls_basket_active_symbols(state_path=state_path)
 
 
 def is_tradable_symbol(symbol: str) -> bool:

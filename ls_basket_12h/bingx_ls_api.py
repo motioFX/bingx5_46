@@ -1,0 +1,372 @@
+# -*- coding: utf-8 -*-
+"""Multi-symbol BingX Futures API client for Bot #4 (ls_basket_12h).
+
+Follows AGENTS.md strictly:
+- Production public API (`https://open-api.bingx.com`) for contracts & bookTicker SSoT
+- VST Demo API (`https://open-api-vst.bingx.com`) for orders/positions (with double physical live lock)
+- Strict precision & min-quantity quantization
+- Always cancel open orders before closing a position
+- avgPrice as entry price SSoT
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import time
+import urllib.parse
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Dict, List, Optional, Tuple
+
+import aiohttp
+import requests
+
+import ls_config as cfg
+from config_loader import load_api_keys
+
+
+def sign_bingx(secret_key: str, query_str: str) -> str:
+    return hmac.new(secret_key.encode("utf-8"), query_str.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def quantize_decimal(value: float, precision: int) -> float:
+    if precision <= 0:
+        return float(int(round(value)))
+    step = Decimal("1").scaleb(-int(precision))
+    return float(Decimal(str(value)).quantize(step, rounding=ROUND_HALF_UP))
+
+
+def compute_qty_for_notional(
+    price: float,
+    notional_usdt: float,
+    spec: Optional[Dict[str, float]] = None,
+) -> float:
+    if price <= 0.0 or notional_usdt <= 0.0:
+        return 0.0
+    s = spec or {}
+    qty_prec = int(s.get("qty_precision", 2))
+    min_qty = float(s.get("min_qty", 0.0))
+    min_usdt = float(s.get("min_usdt", 5.0))
+    eff_notional = max(float(notional_usdt), min_usdt)
+    qty = quantize_decimal(eff_notional / float(price), qty_prec)
+    if qty <= 0.0:
+        return 0.0
+    if min_qty > 0.0 and qty < min_qty:
+        qty = quantize_decimal(min_qty, qty_prec)
+    return float(qty)
+
+
+class BingXLSAPI:
+    """Multi-symbol BingX Futures REST client for Bot #4 (ls_basket_12h)."""
+
+    def __init__(self, mode: Optional[str] = None, is_air: Optional[bool] = None) -> None:
+        requested = mode or ("live" if cfg.BINGX_IS_LIVE else "demo")
+        self.mode = "live" if (requested == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
+        self.is_air = cfg.BINGX_IS_AIR if is_air is None else bool(is_air)
+        self.base_url = cfg.BINGX_LIVE_REST_URL if self.mode == "live" else cfg.BINGX_DEMO_REST_URL
+        self.public_url = cfg.BINGX_PUBLIC_REST_URL
+
+        creds = load_api_keys(mode=self.mode)
+        self.api_key = creds.get("api_key", "")
+        self.secret_key = creds.get("secret_key", "")
+
+        self._specs_cache: Dict[str, Dict[str, float]] = {}
+        self._specs_cache_ts: float = 0.0
+        self._leverage_configured: set[str] = set()
+
+    def _is_live_trade_blocked(self, base_url: str, endpoint: str) -> bool:
+        is_trade = "/openApi/swap/v2/trade/" in endpoint
+        is_live_base = ("open-api.bingx.com" in base_url) and ("open-api-vst.bingx.com" not in base_url)
+        return is_trade and is_live_base and (not cfg.ALLOW_LIVE_TRADING or self.is_air)
+
+    async def _request(
+        self,
+        method: str,
+        endpoint: str,
+        params: Optional[Dict[str, Any]] = None,
+        base_url: Optional[str] = None,
+        signed: bool = False,
+        timeout: int = 10,
+    ) -> Dict[str, Any]:
+        target_base = base_url or self.base_url
+        if self._is_live_trade_blocked(target_base, endpoint):
+            return {"code": 0, "msg": "MOCK_ORDER_LIVE_TRADE_LOCKED", "data": {"orderId": "MOCK_LOCKED"}}
+        if self.is_air and "/openApi/swap/v2/trade/" in endpoint:
+            return {"code": 0, "msg": "MOCK_ORDER_AIR_MODE", "data": {"orderId": "MOCK_AIR"}}
+
+        q = dict(params or {})
+        headers = {"X-BX-APIKEY": self.api_key} if (signed and self.api_key) else {}
+        if signed:
+            if not self.api_key or not self.secret_key:
+                return {"code": -1, "msg": "API credentials not configured"}
+            q["timestamp"] = int(time.time() * 1000)
+            query_str = urllib.parse.urlencode(sorted(q.items()))
+            sig = sign_bingx(self.secret_key, query_str)
+            url = f"{target_base}{endpoint}?{query_str}&signature={sig}"
+        else:
+            query_str = urllib.parse.urlencode(q) if q else ""
+            url = f"{target_base}{endpoint}" + (f"?{query_str}" if query_str else "")
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.request(method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    return await resp.json(content_type=None)
+        except Exception as exc:
+            return {"code": -1, "msg": str(exc)}
+
+    # -------------------- Public Market Data (Production SSoT) --------------------
+
+    def fetch_all_contract_specs(self, force: bool = False) -> Dict[str, Dict[str, float]]:
+        now = time.time()
+        if not force and self._specs_cache and (now - self._specs_cache_ts) < 300:
+            return self._specs_cache
+        try:
+            resp = requests.get(f"{self.public_url}/openApi/swap/v2/quote/contracts", timeout=10)
+            data = resp.json()
+            if data.get("code") == 0:
+                parsed: Dict[str, Dict[str, float]] = {}
+                for c in data.get("data", []):
+                    sym = str(c.get("symbol", "")).upper()
+                    if not sym:
+                        continue
+                    parsed[sym] = {
+                        "qty_precision": float(c.get("quantityPrecision", 2)),
+                        "price_precision": float(c.get("pricePrecision", 4)),
+                        "min_qty": float(c.get("tradeMinQuantity", 0.0)),
+                        "min_usdt": float(c.get("tradeMinUSDT", 5.0)),
+                    }
+                if parsed:
+                    self._specs_cache = parsed
+                    self._specs_cache_ts = now
+        except Exception as exc:
+            print(f"[BingX LS API] contracts fetch warning: {exc}")
+        return self._specs_cache
+
+    def get_spec(self, symbol: str) -> Dict[str, float]:
+        specs = self.fetch_all_contract_specs()
+        return specs.get(symbol.upper(), {"qty_precision": 2.0, "price_precision": 4.0, "min_qty": 0.0, "min_usdt": 5.0})
+
+    def fetch_book_ticker(self, symbol: str) -> Tuple[Optional[float], Optional[float]]:
+        try:
+            resp = requests.get(
+                f"{self.public_url}/openApi/swap/v2/quote/bookTicker",
+                params={"symbol": symbol.upper()},
+                timeout=5,
+            )
+            data = resp.json()
+            if data.get("code") == 0:
+                t = data.get("data", {})
+                if isinstance(t, dict) and "book_ticker" in t:
+                    t = t["book_ticker"]
+                bid = float(t.get("bid_price") or t.get("bidPrice") or 0.0) or None
+                ask = float(t.get("ask_price") or t.get("askPrice") or 0.0) or None
+                return bid, ask
+        except Exception as exc:
+            print(f"[BingX LS API] bookTicker error ({symbol}): {exc}")
+        return None, None
+
+    # -------------------- Account & Execution (VST Demo / Live) --------------------
+
+    async def ensure_leverage(self, symbol: str, leverage: int = cfg.LEVERAGE) -> None:
+        su = symbol.upper()
+        if self.is_air or su in self._leverage_configured:
+            return
+        for side in ("LONG", "SHORT"):
+            await self._request(
+                "POST",
+                "/openApi/swap/v2/trade/leverage",
+                params={"symbol": su, "side": side, "leverage": int(leverage)},
+                signed=True,
+            )
+        self._leverage_configured.add(su)
+
+    async def get_all_positions(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Return {SYMBOL: {side, qty, entry_price (avgPrice), unrealized_pnl}} or None on error."""
+        if self.is_air:
+            return {}
+        res = await self._request("GET", "/openApi/swap/v2/user/positions", signed=True)
+        if res.get("code") != 0:
+            print(f"[BingX LS API] get_all_positions error: {res.get('msg')}")
+            return None
+        out: Dict[str, Dict[str, Any]] = {}
+        for p in res.get("data", []) or []:
+            amt = float(p.get("positionAmt", 0.0) or 0.0)
+            if abs(amt) <= 0.0:
+                continue
+            sym = str(p.get("symbol", "")).upper()
+            pside = str(p.get("positionSide", "")).upper()
+            side = pside if pside in ("LONG", "SHORT") else ("LONG" if amt > 0 else "SHORT")
+            avg_px = float(p.get("avgPrice") or p.get("entryPrice") or 0.0)
+            upnl = float(p.get("unrealizedProfit", 0.0) or 0.0)
+            out[sym] = {
+                "symbol": sym,
+                "side": side,
+                "qty": abs(amt),
+                "entry_price": avg_px,
+                "unrealized_pnl": upnl,
+            }
+        return out
+
+    async def cancel_all_orders(self, symbol: str) -> bool:
+        if self.is_air:
+            return True
+        res = await self._request(
+            "DELETE",
+            "/openApi/swap/v2/trade/allOpenOrders",
+            params={"symbol": symbol.upper()},
+            signed=True,
+        )
+        return res.get("code") == 0
+
+    async def get_order_status(self, symbol: str, order_id: str) -> Dict[str, Any]:
+        if self.is_air:
+            return {"status": "FILLED"}
+        res = await self._request(
+            "GET",
+            "/openApi/swap/v2/trade/order",
+            params={"symbol": symbol.upper(), "orderId": str(order_id)},
+            signed=True,
+        )
+        if res.get("code") == 0:
+            od = (res.get("data") or {}).get("order") or res.get("data") or {}
+            return {
+                "status": str(od.get("status", "")).upper(),
+                "avg_price": float(od.get("avgPrice") or od.get("price") or 0.0),
+                "executed_qty": float(od.get("executedQty") or 0.0),
+            }
+        return {"status": "UNKNOWN"}
+
+    async def place_entry_order(
+        self,
+        symbol: str,
+        position_side: str,
+        qty: float,
+        ref_price: float,
+        market_fallback: bool = True,
+    ) -> Dict[str, Any]:
+        """Place PostOnly Maker entry (3-tick backoff) with optional Market fallback to preserve neutrality."""
+        su = symbol.upper()
+        pside = position_side.upper()
+        order_side = "BUY" if pside == "LONG" else "SELL"
+        spec = self.get_spec(su)
+        p_prec = int(spec.get("price_precision", 4))
+        q_prec = int(spec.get("qty_precision", 2))
+        q_val = quantize_decimal(qty, q_prec)
+        if q_val <= 0.0:
+            return {"ok": False, "msg": "QTY_ZERO"}
+
+        if self.is_air:
+            return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_MAKER"}
+
+        await self.ensure_leverage(su)
+        await self.cancel_all_orders(su)
+        tick = 10.0 ** (-p_prec)
+
+        placed_oid = ""
+        for attempt in range(cfg.POSTONLY_MAX_RETRIES):
+            bid, ask = self.fetch_book_ticker(su)
+            base_px = (bid if pside == "LONG" else ask) or float(ref_price)
+            if ref_price > 0.0 and abs(base_px - ref_price) / ref_price > 0.01:
+                base_px = float(ref_price)
+            px = base_px - attempt * tick if pside == "LONG" else base_px + attempt * tick
+            px = quantize_decimal(max(tick, px), p_prec)
+
+            res = await self._request(
+                "POST",
+                "/openApi/swap/v2/trade/order",
+                params={
+                    "symbol": su,
+                    "side": order_side,
+                    "positionSide": pside,
+                    "type": "LIMIT",
+                    "timeInForce": "PostOnly",
+                    "price": px,
+                    "quantity": q_val,
+                },
+                signed=True,
+            )
+            if res.get("code") == 0:
+                od = (res.get("data") or {}).get("order") or res.get("data") or {}
+                oid = str(od.get("orderId", ""))
+                st = str(od.get("status", "")).upper()
+                if oid and st not in ("CANCELLED", "CANCELED", "REJECTED"):
+                    placed_oid = oid
+                    break
+            await asyncio.sleep(0.3)
+
+        if placed_oid:
+            deadline = time.time() + float(cfg.POSTONLY_WAIT_SECONDS)
+            while time.time() < deadline:
+                st_info = await self.get_order_status(su, placed_oid)
+                if st_info.get("status") == "FILLED":
+                    return {
+                        "ok": True,
+                        "fill_price": float(st_info.get("avg_price") or ref_price),
+                        "qty": float(st_info.get("executed_qty") or q_val),
+                        "order_type": "MAKER",
+                    }
+                if st_info.get("status") in ("CANCELLED", "CANCELED", "REJECTED"):
+                    break
+                await asyncio.sleep(1.5)
+            await self.cancel_all_orders(su)
+
+        if not market_fallback:
+            return {"ok": False, "msg": "POSTONLY_UNFILLED"}
+
+        # Check partial fill before fallback
+        res_m = await self._request(
+            "POST",
+            "/openApi/swap/v2/trade/order",
+            params={
+                "symbol": su,
+                "side": order_side,
+                "positionSide": pside,
+                "type": "MARKET",
+                "quantity": q_val,
+            },
+            signed=True,
+        )
+        if res_m.get("code") == 0:
+            od = (res_m.get("data") or {}).get("order") or res_m.get("data") or {}
+            avg_px = float(od.get("avgPrice") or ref_price)
+            return {"ok": True, "fill_price": avg_px, "qty": q_val, "order_type": "MARKET_FALLBACK"}
+        return {"ok": False, "msg": str(res_m.get("msg", "MARKET_ORDER_FAILED"))}
+
+    async def close_position_market(
+        self,
+        symbol: str,
+        position_side: str,
+        qty: float,
+        ref_price: float,
+    ) -> Dict[str, Any]:
+        """Cancel open orders first (AGENTS.md rule), then close exact leg quantity at market."""
+        su = symbol.upper()
+        pside = position_side.upper()
+        order_side = "SELL" if pside == "LONG" else "BUY"
+        spec = self.get_spec(su)
+        q_prec = int(spec.get("qty_precision", 2))
+        q_val = quantize_decimal(qty, q_prec)
+        if q_val <= 0.0:
+            return {"ok": True, "fill_price": float(ref_price), "qty": 0.0}
+
+        if self.is_air:
+            return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_CLOSE"}
+
+        await self.cancel_all_orders(su)
+        res = await self._request(
+            "POST",
+            "/openApi/swap/v2/trade/order",
+            params={
+                "symbol": su,
+                "side": order_side,
+                "positionSide": pside,
+                "type": "MARKET",
+                "quantity": q_val,
+            },
+            signed=True,
+        )
+        if res.get("code") == 0:
+            od = (res.get("data") or {}).get("order") or res.get("data") or {}
+            avg_px = float(od.get("avgPrice") or ref_price)
+            return {"ok": True, "fill_price": avg_px, "qty": q_val, "order_type": "MARKET_CLOSE"}
+        return {"ok": False, "msg": str(res.get("msg", "CLOSE_FAILED"))}

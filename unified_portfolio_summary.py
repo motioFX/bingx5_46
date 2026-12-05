@@ -168,17 +168,23 @@ def collect_bingx_portfolio_snapshot(
     hb1 = _load_json(base_dir / "Data" / "bot_heartbeat.json", None)
     hb2 = _load_json(base_dir / "gold_1h" / "Data" / "bot_heartbeat.json", None)
     hb3 = _load_json(base_dir / "sp500_1d" / "Data" / "bot_heartbeat.json", None)
+    ls4_dir = base_dir / "ls_basket_12h" / "Data"
+    has_bot4 = ls4_dir.exists()
+    hb4 = _load_json(ls4_dir / "bot_heartbeat.json", None) if has_bot4 else None
 
     st2 = _load_json(base_dir / "gold_1h" / "Data" / "state_gold.json", {})
     st3 = _load_json(base_dir / "sp500_1d" / "Data" / "state_sp500.json", {})
+    st4 = _load_json(ls4_dir / "ls_state.json", {}) if has_bot4 else {}
 
     tr1 = _load_json(base_dir / "Data" / "real_trades_history.json", [])
     tr2 = _load_json(base_dir / "gold_1h" / "Data" / "trades_history.json", [])
     tr3 = _load_json(base_dir / "sp500_1d" / "Data" / "trades_history.json", [])
+    tr4 = _load_json(ls4_dir / "trades_history.json", []) if has_bot4 else []
 
     ok1, lbl1 = _hb_status(hb1, now_ts)
     ok2, lbl2 = _hb_status(hb2, now_ts)
     ok3, lbl3 = _hb_status(hb3, now_ts)
+    ok4, lbl4 = _hb_status(hb4, now_ts) if has_bot4 else (True, "未導入")
 
     b1_active = int((hb1 or {}).get("active_positions_count", 0) or 0) if ok1 else 0
     b1_pend = int((hb1 or {}).get("pending_entry_count", 0) or 0) if ok1 else 0
@@ -203,6 +209,8 @@ def collect_bingx_portfolio_snapshot(
     b2_30d = summarize_trades_window(tr2, now_dt, 30, is_bot1_format=False)
     b3_7d = summarize_trades_window(tr3, now_dt, 7, is_bot1_format=False)
     b3_30d = summarize_trades_window(tr3, now_dt, 30, is_bot1_format=False)
+    b4_7d = summarize_trades_window(tr4, now_dt, 7, is_bot1_format=False) if has_bot4 else {"count": 0, "wins": 0, "win_rate": 0.0, "net_pnl": 0.0}
+    b4_30d = summarize_trades_window(tr4, now_dt, 30, is_bot1_format=False) if has_bot4 else {"count": 0, "wins": 0, "win_rate": 0.0, "net_pnl": 0.0}
 
     def _combine(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         c = sum(x["count"] for x in items)
@@ -217,13 +225,24 @@ def collect_bingx_portfolio_snapshot(
         alerts.append("2号機(GOLD)")
     if not ok3:
         alerts.append("3号機(SP500)")
+    if has_bot4 and not ok4:
+        alerts.append("4号機(L/S)")
 
-    return {
+    b4_pos_map = (st4.get("positions") or {}) if isinstance(st4, dict) else {}
+    b4_l = sorted([s.replace("-USDT", "") for s, p in b4_pos_map.items() if str(p.get("side", "")).upper() == "LONG"])
+    b4_s = sorted([s.replace("-USDT", "") for s, p in b4_pos_map.items() if str(p.get("side", "")).upper() == "SHORT"])
+    b4_pos_text = f"L:{len(b4_l)}({','.join(b4_l)}) / S:{len(b4_s)}({','.join(b4_s)})" if (b4_l or b4_s) else "ノーポジ"
+
+    comb_list_7d = [b1_7d, b2_7d, b3_7d] + ([b4_7d] if has_bot4 else [])
+    comb_list_30d = [b1_30d, b2_30d, b3_30d] + ([b4_30d] if has_bot4 else [])
+
+    out_snap = {
         "generated_at_jst": now_dt.astimezone(JST).strftime("%Y-%m-%d %H:%M JST"),
         "balance": bal,
         "total_slots_used": total_slots,
         "max_shared_slots": 2,
         "alerts": alerts,
+        "has_bot4": has_bot4,
         "bot1": {
             "ok": ok1, "status": lbl1, "slots": b1_active + b1_pend,
             "pos_text": (f"保有 {b1_active}({','.join(b1_syms)})" if b1_active else "ノーポジ") + (f" / 待機 {b1_pend}" if b1_pend else ""),
@@ -240,13 +259,20 @@ def collect_bingx_portfolio_snapshot(
             "pos_text": (f"LONG `${float(b3_pos.get('entry_price',0)):.2f}`" if b3_pos else ("Maker待機中" if b3_pend else "ノーポジ")),
             "d7": b3_7d, "d30": b3_30d,
         },
-        "combined_7d": _combine([b1_7d, b2_7d, b3_7d]),
-        "combined_30d": _combine([b1_30d, b2_30d, b3_30d]),
+        "combined_7d": _combine(comb_list_7d),
+        "combined_30d": _combine(comb_list_30d),
     }
+    if has_bot4:
+        out_snap["bot4"] = {
+            "ok": ok4, "status": lbl4, "mode": str((hb4 or {}).get("mode", "DEMO")),
+            "pos_text": b4_pos_text, "d7": b4_7d, "d30": b4_30d,
+        }
+    return out_snap
 
 
 def format_summary_message(snap: Dict[str, Any], weekly: bool = False) -> str:
-    title = "📅 **BingX 週次 3ボット統合サマリー**" if weekly else "📋 **BingX 日次 3ボット統合サマリー**"
+    n_bots = 4 if snap.get("has_bot4") else 3
+    title = f"📅 **BingX 週次 {n_bots}ボット統合サマリー**" if weekly else f"📋 **BingX 日次 {n_bots}ボット統合サマリー**"
     lines = [f"{title} ({snap['generated_at_jst']})"]
     if snap["alerts"]:
         lines.append(f"⚠️ **稼働異常検知**: {', '.join(snap['alerts'])} の Heartbeat が停止しています")
@@ -256,7 +282,7 @@ def format_summary_message(snap: Dict[str, Any], weekly: bool = False) -> str:
         bal_str = f"残高 `${bal['equity']:.2f}` (余力 `${bal['available']:.2f}` USDT)"
     else:
         bal_str = "残高取得スキップ"
-    lines.append(f"- **口座**: {bal_str} | **共有枠**: `{snap['total_slots_used']} / {snap['max_shared_slots']} 枠`")
+    lines.append(f"- **口座**: {bal_str} | **方向性共有枠**: `{snap['total_slots_used']} / {snap['max_shared_slots']} 枠`")
     lines.append("")
 
     b1, b2, b3 = snap["bot1"], snap["bot2"], snap["bot3"]
@@ -266,11 +292,15 @@ def format_summary_message(snap: Dict[str, Any], weekly: bool = False) -> str:
     lines.append(f"   └ 7日: `{b2['d7']['net_pnl']:+.2f}` ({b2['d7']['count']}回) | 30日: `{b2['d30']['net_pnl']:+.2f}` ({b2['d30']['count']}回)")
     lines.append(f"3️⃣ **3号機 (SP500/{b3['mode']})**: {b3['status']} | {b3['pos_text']} | 連敗 `{b3['loss_streak']}`")
     lines.append(f"   └ 7日: `{b3['d7']['net_pnl']:+.2f}` ({b3['d7']['count']}回) | 30日: `{b3['d30']['net_pnl']:+.2f}` ({b3['d30']['count']}回)")
+    if snap.get("has_bot4") and "bot4" in snap:
+        b4 = snap["bot4"]
+        lines.append(f"4️⃣ **4号機 (アルトL/S/{b4['mode']})**: {b4['status']} | {b4['pos_text']}")
+        lines.append(f"   └ 7日: `{b4['d7']['net_pnl']:+.2f}` ({b4['d7']['count']}回) | 30日: `{b4['d30']['net_pnl']:+.2f}` ({b4['d30']['count']}回)")
     lines.append("")
 
     c7, c30 = snap["combined_7d"], snap["combined_30d"]
     lines.append(
-        f"🧾 **3ボット合算**: "
+        f"🧾 **{n_bots}ボット合算**: "
         f"7日間 **`{c7['net_pnl']:+.2f} USDT`** ({c7['count']}回 / 勝率 {c7['win_rate']:.1f}%) | "
         f"30日間 **`{c30['net_pnl']:+.2f} USDT`** ({c30['count']}回 / 勝率 {c30['win_rate']:.1f}%)"
     )

@@ -1,6 +1,6 @@
 from __future__ import annotations
 from bingx5_46_3logic import send_discord, backtester, PositionSizer, calc_add_pct, VPTrailingManager
-from symbol_universe import is_external_bot_symbol
+from symbol_universe import is_external_bot_symbol, is_ls_basket_active_symbol
 from decimal import Decimal, ROUND_HALF_UP
 import time
 import pandas as pd
@@ -1041,7 +1041,7 @@ async def fetch_all_position_symbols_bingx(
                 amt = float(p.get("positionAmt", 0.0))
                 if abs(amt) > 0:
                     sym = normalize_symbol(p.get("symbol", ""))
-                    if exclude_external_bots and is_external_bot_symbol(sym):
+                    if exclude_external_bots and (is_external_bot_symbol(sym) or is_ls_basket_active_symbol(sym)):
                         continue
                     symbols.append(sym)
             return list(set(symbols))
@@ -1142,6 +1142,8 @@ async def fetch_all_positions_dict_bingx(
                         ext_syms.add(sym)
                     if exclude_external_bots:
                         continue
+                if exclude_external_bots and is_ls_basket_active_symbol(sym):
+                    continue
                 entry_px = float(p.get("avgPrice") or p.get("entryPrice") or p.get("avgEntryPrice") or 0.0)
                 unrealized_pnl = float(p.get("unrealizedProfit", 0.0))
                 side = str(p.get("positionSide", "")).upper()
@@ -1188,7 +1190,7 @@ async def flatten_all_positions_bingx(
         return True
     all_ok = True
     for sym in symbols:
-        if is_external_bot_symbol(sym):
+        if is_external_bot_symbol(sym) or is_ls_basket_active_symbol(sym):
             continue
         ok = await flatten_current_position_bingx(sym, coin, mode, reason, take_profit_pct, force_market)
         all_ok = all_ok and ok
