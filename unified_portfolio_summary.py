@@ -258,9 +258,11 @@ def collect_bingx_portfolio_snapshot(
     b1_pend = int((hb1 or {}).get("pending_entry_count", 0) or 0) if ok1 else 0
     b1_syms = list((hb1 or {}).get("active_symbols") or [])
 
-    b2_pos = st2.get("position") if isinstance(st2, dict) else None
-    b2_pend = st2.get("pending_order") if isinstance(st2, dict) else None
-    b2_slots = 1 if (b2_pos or b2_pend) else 0
+    b2_mode = str((hb2 or {}).get("mode", "DEMO")).upper()
+    b2_data_only = bool((hb2 or {}).get("data_only", False)) or (b2_mode == "DATA_ONLY")
+    b2_pos = None if b2_data_only else (st2.get("position") if isinstance(st2, dict) else None)
+    b2_pend = None if b2_data_only else (st2.get("pending_order") if isinstance(st2, dict) else None)
+    b2_slots = 0 if b2_data_only else (1 if (b2_pos or b2_pend) else 0)
 
     b3_pos = st3.get("position") if isinstance(st3, dict) else None
     b3_pend = st3.get("pending_order") if isinstance(st3, dict) else None
@@ -320,9 +322,22 @@ def collect_bingx_portfolio_snapshot(
             "d7": b1_7d, "d30": b1_30d,
         },
         "bot2": {
-            "ok": ok2, "status": lbl2, "mode": str((hb2 or {}).get("mode", "DEMO")), "slots": b2_slots,
-            "pos_text": (f"{str(b2_pos.get('side','')).upper()} `${float(b2_pos.get('entry_price',0)):.2f}`" if b2_pos else ("Maker待機中" if b2_pend else "ノーポジ")),
-            "d7": b2_7d, "d30": b2_30d,
+            "ok": ok2,
+            "status": lbl2,
+            "mode": b2_mode,
+            "data_only": b2_data_only,
+            "slots": b2_slots,
+            "pos_text": (
+                f"📊 データ収集専用 (15m:{int((hb2 or {}).get('candles_15m_rows', 0) or 0)}本 / OF:{int((hb2 or {}).get('orderflow_rows', 0) or 0)}h)"
+                if b2_data_only
+                else (
+                    f"{str(b2_pos.get('side','')).upper()} `${float(b2_pos.get('entry_price',0)):.2f}`"
+                    if b2_pos
+                    else ("Maker待機中" if b2_pend else "ノーポジ")
+                )
+            ),
+            "d7": b2_7d,
+            "d30": b2_30d,
         },
         "bot3": {
             "ok": ok3, "status": lbl3, "mode": str((hb3 or {}).get("mode", "DEMO")), "slots": b3_slots,

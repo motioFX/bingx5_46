@@ -336,3 +336,18 @@ class GoldOrderflowStore:
             return 0, "none"
         cnt = self.upsert_buckets(rows, overwrite_ws=False)
         return cnt, src
+
+    def count_buckets(self, symbol: str) -> int:
+        """指定銘柄の蓄積済み 1h 約定フローバケット行数を返す."""
+        if not self.db_path.exists():
+            return 0
+        sym = str(symbol).strip()
+        conn = self._connect(readonly=True)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM gold_orderflow_1h WHERE symbol = ?",
+                (sym,),
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            conn.close()

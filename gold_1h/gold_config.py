@@ -13,6 +13,9 @@ LOGS_DIR = DATA_DIR / "logs"
 ALLOW_LIVE_TRADING: bool = False
 BINGX_IS_LIVE: bool = False
 BINGX_IS_AIR: bool = ("--air" in sys.argv or "--mock" in sys.argv)
+# データ収集専用モード: True の間は発注・キャンセル・口座設定 API を物理遮断し市場データ蓄積のみ実行
+DATA_ONLY_MODE: bool = True
+DATA_ONLY_INCREMENTAL_BARS: int = 64
 
 # 対象銘柄 (BingX 無期限先物 金現物連動ペア)
 SYMBOL: str = "NCCOGOLD2USD-USDT"
@@ -89,4 +92,5 @@ STATE_FILE = DATA_DIR / "state_gold.json"
 OPTIMIZED_PARAMS_FILE = DATA_DIR / "optimized_params.json"
 TRADES_HISTORY_FILE = DATA_DIR / "trades_history.json"
 HEARTBEAT_FILE = DATA_DIR / "bot_heartbeat.json"
+MARKET_DATA_DB_PATH = DATA_DIR / "gold_market_data.db"
 CREDENTIALS_FILE = BASE_DIR / "bingx_credentials.json"

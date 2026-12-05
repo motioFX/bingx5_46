@@ -76,6 +76,52 @@ class TestBingXUnifiedSummary(unittest.TestCase):
             self.assertIn("2 / 2 枠", msg)
             self.assertIn("+0.65 USDT", msg)
 
+    def test_bot2_data_only_display_and_zero_slot(self) -> None:
+        now_utc = datetime(2026, 12, 6, 0, 10, 0, tzinfo=timezone.utc)
+        now_ts = now_utc.timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Data").mkdir(parents=True)
+            (root / "gold_1h" / "Data").mkdir(parents=True)
+            (root / "sp500_1d" / "Data").mkdir(parents=True)
+
+            (root / "Data" / "bot_heartbeat.json").write_text(
+                json.dumps({"timestamp": now_ts - 10, "active_positions_count": 0, "pending_entry_count": 0}),
+                encoding="utf-8",
+            )
+            (root / "Data" / "real_trades_history.json").write_text("[]", encoding="utf-8")
+            (root / "gold_1h" / "Data" / "bot_heartbeat.json").write_text(
+                json.dumps({
+                    "timestamp": now_ts - 10,
+                    "mode": "DATA_ONLY",
+                    "data_only": True,
+                    "candles_15m_rows": 3840,
+                    "orderflow_rows": 1005,
+                }),
+                encoding="utf-8",
+            )
+            # Even if stale state_gold had a position field, DATA_ONLY consumes 0 shared slots
+            (root / "gold_1h" / "Data" / "state_gold.json").write_text(
+                json.dumps({"position": {"side": "long", "entry_price": 3700.0}}),
+                encoding="utf-8",
+            )
+            (root / "gold_1h" / "Data" / "trades_history.json").write_text("[]", encoding="utf-8")
+            (root / "sp500_1d" / "Data" / "bot_heartbeat.json").write_text(
+                json.dumps({"timestamp": now_ts - 10, "mode": "DEMO", "loss_streak": 0}),
+                encoding="utf-8",
+            )
+            (root / "sp500_1d" / "Data" / "state_sp500.json").write_text(json.dumps({"position": None}), encoding="utf-8")
+            (root / "sp500_1d" / "Data" / "trades_history.json").write_text("[]", encoding="utf-8")
+
+            snap = collect_bingx_portfolio_snapshot(root, now_utc=now_utc, balance_override={"equity": 99991.9, "available": 99986.7})
+            self.assertEqual(snap["total_slots_used"], 0)
+            self.assertEqual(snap["alerts"], [])
+            self.assertEqual(snap["account_mode"], "DEMO")
+            self.assertTrue(snap["bot2"]["data_only"])
+            msg = format_summary_message(snap, weekly=False)
+            self.assertIn("GOLD/DATA_ONLY", msg)
+            self.assertIn("データ収集専用 (15m:3840本 / OF:1005h)", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

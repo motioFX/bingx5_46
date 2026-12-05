@@ -19,9 +19,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gold_config as cfg
-from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty
+from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty, resolve_data_only_mode
 from bingx_gold_bot import BingXGoldBot
 from discord_notifier import GoldDiscordNotifier
+from gold_market_store import GoldMarketStore
+from gold_orderflow_store import GoldOrderflowStore
 from gold_strategy import (
     BAR_15M_MS,
     check_retest_limit_fill,
@@ -250,6 +252,7 @@ class TestBingXGoldOrb15m(unittest.TestCase):
                 history_file=tdir / "hist.json",
                 heartbeat_file=tdir / "hb.json",
                 parent_heartbeat_file=parent_hb,
+                data_only=False,
             )
 
             # 1) Parent uses 2 slots -> blocked
@@ -286,6 +289,121 @@ class TestBingXGoldOrb15m(unittest.TestCase):
             self.assertGreater(api.cancel_all_calls, prev_cancels)
             self.assertIsNone(bot.state["position"])
             self.assertEqual(len(bot.trades_history), 1)
+
+    def test_data_only_mode_blocks_all_trades_and_persists_market_data(self):
+        # 1) CLI / default resolver & API-layer physical trade block
+        self.assertTrue(cfg.DATA_ONLY_MODE)
+        self.assertTrue(resolve_data_only_mode(["bingx_gold_bot.py"]))
+        self.assertTrue(resolve_data_only_mode(["bingx_gold_bot.py", "--data-only"]))
+        self.assertFalse(resolve_data_only_mode(["bingx_gold_bot.py", "--trade"]))
+
+        api_blocked = BingXGoldAPI(mode="demo", is_air=False, data_only=True)
+        res_blk = asyncio.run(api_blocked._request("POST", "/openApi/swap/v2/trade/order", {"symbol": cfg.SYMBOL}, signed=True))
+        self.assertEqual(res_blk.get("msg"), "BLOCKED_DATA_ONLY_MODE")
+
+        # 2) Bot-layer breakout signal MUST NOT trigger any trade/account call; persists candles & snapshots
+        t_thu_16 = datetime(2026, 12, 3, 16, 0, tzinfo=JST)
+        # Closed bar open time = 15:45 JST when now_jst = 16:00 JST
+        df = _make_15m_series(t_thu_16 - timedelta(minutes=15), trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3708.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            mstore = GoldMarketStore(tdir / "gold_market_data.db")
+            ofstore = GoldOrderflowStore(tdir / "gold_orderflow.db")
+
+            class _SpyDataAPI:
+                is_air = False
+                mode = "demo"
+                data_only = True
+
+                def __init__(self):
+                    self.fetch_calls = []
+                    self.snapshot_calls = 0
+                    self.trade_calls = 0
+
+                def fetch_closed_15m_klines(self, bars=3840):
+                    self.fetch_calls.append(bars)
+                    return df.tail(bars).reset_index(drop=True)
+
+                def fetch_market_snapshot(self):
+                    self.snapshot_calls += 1
+                    return {
+                        "bid": 3707.5,
+                        "ask": 3708.0,
+                        "spread_abs": 0.5,
+                        "spread_bps": 1.3485,
+                        "mark_price": 3707.8,
+                        "index_price": 3707.7,
+                        "funding_rate": -0.00005,
+                        "open_interest": 2320098.55,
+                    }
+
+                async def get_position(self):
+                    self.trade_calls += 1
+                    raise AssertionError("get_position must not be called in data_only mode")
+
+                async def set_leverage(self, leverage=10):
+                    self.trade_calls += 1
+                    raise AssertionError("set_leverage must not be called in data_only mode")
+
+                async def place_maker_limit_entry(self, side, qty, limit_price):
+                    self.trade_calls += 1
+                    raise AssertionError("place_maker_limit_entry must not be called in data_only mode")
+
+                async def cancel_all_orders(self):
+                    self.trade_calls += 1
+                    raise AssertionError("cancel_all_orders must not be called in data_only mode")
+
+            spy = _SpyDataAPI()
+            bot = BingXGoldBot(
+                api=spy,
+                notifier=GoldDiscordNotifier(enabled=False),
+                state_file=tdir / "state.json",
+                history_file=tdir / "hist.json",
+                heartbeat_file=tdir / "hb.json",
+                parent_heartbeat_file=tdir / "parent_hb.json",
+                data_only=True,
+                market_store=mstore,
+                orderflow_store=ofstore,
+            )
+
+            # First cycle: initial backfill (3840) + snapshot + zero trade calls
+            r1 = asyncio.run(bot.process_15m_cycle(now_jst=t_thu_16))
+            self.assertEqual(r1["status"], "collected")
+            self.assertTrue(r1["backfill"])
+            self.assertEqual(spy.fetch_calls, [cfg.CANDLE_FETCH_BARS_15M])
+            self.assertEqual(spy.snapshot_calls, 1)
+            self.assertEqual(spy.trade_calls, 0)
+            self.assertEqual(r1["candles_15m_rows"], len(df))
+            self.assertEqual(r1["snapshots_rows"], 1)
+            self.assertIsNone(bot.state["position"])
+            self.assertIsNone(bot.state["pending_order"])
+
+            # Same 15m bar re-check: MUST NOT hit REST again (eliminates no_data spam)
+            r2 = asyncio.run(bot.process_15m_cycle(now_jst=t_thu_16 + timedelta(minutes=2)))
+            self.assertEqual(r2["status"], "already_collected")
+            self.assertEqual(len(spy.fetch_calls), 1)
+
+            # Next 15m bar: uses lightweight incremental fetch (64 bars, 1 REST page)
+            r3 = asyncio.run(bot.process_15m_cycle(now_jst=t_thu_16 + timedelta(minutes=15)))
+            self.assertEqual(r3["status"], "collected")
+            self.assertFalse(r3["backfill"])
+            self.assertEqual(spy.fetch_calls[-1], cfg.DATA_ONLY_INCREMENTAL_BARS)
+            self.assertEqual(spy.trade_calls, 0)
+
+            # poll_live_status is skipped safely
+            rp = asyncio.run(bot.poll_live_status(now_jst=t_thu_16 + timedelta(minutes=16)))
+            self.assertEqual(rp["status"], "data_only_skip")
+
+            # Heartbeat reflects DATA_ONLY and DB stats
+            bot.write_heartbeat(t_thu_16 + timedelta(minutes=16), ws_connected=True)
+            hb = json.loads((tdir / "hb.json").read_text(encoding="utf-8"))
+            self.assertEqual(hb["mode"], "DATA_ONLY")
+            self.assertTrue(hb["data_only"])
+            self.assertFalse(hb["has_position"])
+            self.assertFalse(hb["has_pending_order"])
+            self.assertEqual(hb["candles_15m_rows"], len(df))
+            self.assertEqual(hb["snapshots_rows"], 2)
 
 
 if __name__ == "__main__":

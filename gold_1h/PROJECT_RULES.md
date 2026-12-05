@@ -72,4 +72,22 @@
   - Discord 通知は全件冒頭に `🥇 [BingX GOLD 2号機]` を付与して1号機と明確に識別する。
 - **VPS 運用（Oracle Cloud VPS #2 / Git デプロイ厳守）**:
   - ホスト: `158.101.157.117` (`ubuntu`) / ディレクトリ: `/home/ubuntu/bingx5_46/gold_1h` / 仮想環境: `/home/ubuntu/pybot-env`
-  - `.py` / `.sh` の SCP 直接上書きを禁止し、`git pull origin main` ＋ 5分間隔 cron `/home/ubuntu/bingx5_46/gold_1h/check_and_restart.sh`（`python3 -u bingx_gold_bot.py --demo --loop`）で運用する。
+  - `.py` / `.sh` の SCP 直接上書きを禁止し、`git pull origin main` ＋ 5分間隔 cron `/home/ubuntu/bingx5_46/gold_1h/check_and_restart.sh`（現行デフォルト: `python3 -u bingx_gold_bot.py --data-only --loop`）で運用する。
+
+---
+
+## §5. データ収集専用モード (`DATA_ONLY_MODE` / `--data-only`)
+
+- **目的**: 実発注・待機指値配置・口座設定変更（レバレッジ/マージン変更）を一切行わず、将来の戦略検証および特徴量分析に必要な GOLD 市場データ一式を無制限・低負荷で永続蓄積する。
+- **モード制御と物理遮断**:
+  - `gold_config.py` の `DATA_ONLY_MODE = True` を現行運用デフォルトとする（CLI 引数 `--data-only` で強制有効、`--trade` 指定時のみ取引評価を有効化）。
+  - `BingXGoldBot`（業務ロジック層）および `BingXGoldAPI._request()`（通信層）の双方で `/openApi/swap/v2/trade/` へのリクエストを物理遮断し、口座共有枠（`MAX_SHARED_ACCOUNT_POSITIONS = 2`）を一切消費しない。
+- **永続蓄積データ（すべて本番公開市場 SSoT 参照）**:
+  1. **15m 確定足 OHLCV (`Data/gold_market_data.db` / `gold_candles_15m`)**:
+     - 初回のみ直近 40日分（`3,840` 本）をバックフィルし、以降は毎15分確定後に未取得確定足がある場合のみ軽量差分（最新 `64` 本 / 単一 REST リクエスト）を `INSERT OR REPLACE` で無制限蓄積する。
+  2. **15m 板気配・FR・OI スナップショット (`Data/gold_market_data.db` / `gold_market_snapshots`)**:
+     - 毎15分確定足タイミングで `bookTicker`（bid/ask/spread_bps）、`premiumIndex`（mark/index/funding_rate）、`openInterest` を記録する。
+  3. **リアルタイム 1h 約定フロー (`Data/gold_orderflow.db` / `gold_orderflow_1h`)**:
+     - `BingXGoldWS`（`kline_1h` + `@trade`）と `GoldOrderflowStore` を常駐稼働させ、欠損時は起動時にバックグラウンド補完しつつ、実測約定フロー（出来高・デルタ・大口売買）を 10秒バッチで永続蓄積する。
+- **ハートビート・統合サマリー連携**:
+  - `Data/bot_heartbeat.json` に `mode: "DATA_ONLY"`, `data_only: true`, `candles_15m_rows`, `snapshots_rows`, `orderflow_rows`, `ws_connected`, `last_close` を出力し、`unified_portfolio_summary.py` 上では `📊 データ収集専用` として正常稼働表示する。

@@ -22,8 +22,11 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 import gold_config as cfg
-from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty
+from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty, resolve_data_only_mode
+from bingx_gold_ws import BingXGoldWS
 from discord_notifier import GoldDiscordNotifier
+from gold_market_store import GoldMarketStore
+from gold_orderflow_store import GoldOrderflowStore
 from gold_strategy import (
     check_retest_limit_fill,
     compute_orb15m_context,
@@ -97,13 +100,23 @@ class BingXGoldBot:
         history_file: Path = cfg.TRADES_HISTORY_FILE,
         heartbeat_file: Path = cfg.HEARTBEAT_FILE,
         parent_heartbeat_file: Path = cfg.PARENT_BOT_HEARTBEAT_FILE,
+        data_only: Optional[bool] = None,
+        market_store: Optional[GoldMarketStore] = None,
+        orderflow_store: Optional[GoldOrderflowStore] = None,
     ) -> None:
-        self.api = api or BingXGoldAPI()
+        self.data_only: bool = resolve_data_only_mode() if data_only is None else bool(data_only)
+        self.api = api or BingXGoldAPI(data_only=self.data_only)
         self.notifier = notifier or GoldDiscordNotifier(enabled=("--no-discord" not in sys.argv))
         self.state_file = state_file
         self.history_file = history_file
         self.heartbeat_file = heartbeat_file
         self.parent_heartbeat_file = parent_heartbeat_file
+        self.market_store: Optional[GoldMarketStore] = (
+            market_store if market_store is not None else (GoldMarketStore(cfg.MARKET_DATA_DB_PATH) if self.data_only else None)
+        )
+        self.orderflow_store: Optional[GoldOrderflowStore] = (
+            orderflow_store if orderflow_store is not None else (GoldOrderflowStore(cfg.ORDERFLOW_DB_PATH) if self.data_only else None)
+        )
 
         loaded = _load_json(self.state_file, {})
         if not isinstance(loaded, dict):
@@ -117,6 +130,7 @@ class BingXGoldBot:
         }
         self.trades_history: List[Dict[str, Any]] = _load_json(self.history_file, [])
         self.latest_context: Dict[str, Any] = {}
+        self.latest_market_stats: Dict[str, Any] = {}
 
     def save_state(self) -> None:
         self.state["strategy"] = cfg.STRATEGY_NAME
@@ -257,6 +271,8 @@ class BingXGoldBot:
 
     async def poll_live_status(self, now_jst: Optional[datetime] = None) -> Dict[str, Any]:
         """中間サイクル (15秒ごと) で待機指値の約定および保有ポジションのSL/TP決済を高速検知する."""
+        if self.data_only:
+            return {"status": "data_only_skip"}
         if self.api.is_air:
             return {"status": "air_skip"}
         if self.state.get("position") is None and self.state.get("pending_order") is None:
@@ -280,8 +296,90 @@ class BingXGoldBot:
 
         return {"status": "active_ok"}
 
+    async def process_data_only_cycle(self, now_jst: Optional[datetime] = None, force: bool = False) -> Dict[str, Any]:
+        """発注・口座操作を一切行わず、15m 確定足 OHLCV および板気配/FR/OI スナップショットのみを永続蓄積する."""
+        now_jst = now_jst or datetime.now(JST)
+        if self.market_store is None:
+            self.market_store = GoldMarketStore(cfg.MARKET_DATA_DB_PATH)
+
+        bar_ms_unit = 900_000
+        now_ms = int(now_jst.timestamp() * 1000)
+        expected_closed_open_ms = ((now_ms // bar_ms_unit) - 1) * bar_ms_unit
+        stats = self.market_store.get_stats(cfg.SYMBOL)
+        last_stored_ms = int(stats.get("latest_bar_ms", 0) or 0)
+        stored_rows = int(stats.get("candles_15m_rows", 0) or 0)
+
+        if (not force) and stored_rows >= 200 and last_stored_ms >= expected_closed_open_ms:
+            self.latest_market_stats = stats
+            return {
+                "status": "already_collected",
+                "bar_ms": last_stored_ms,
+                "candles_15m_rows": stored_rows,
+            }
+
+        inc_bars = max(16, int(getattr(cfg, "DATA_ONLY_INCREMENTAL_BARS", 64)))
+        gap_bars = ((expected_closed_open_ms - last_stored_ms) // bar_ms_unit) if last_stored_ms > 0 else cfg.CANDLE_FETCH_BARS_15M
+        need_backfill = (stored_rows < 200) or (gap_bars > (inc_bars - 4))
+        fetch_bars = cfg.CANDLE_FETCH_BARS_15M if need_backfill else inc_bars
+
+        df_new = self.api.fetch_closed_15m_klines(bars=fetch_bars)
+        if df_new is None or df_new.empty:
+            self.latest_market_stats = stats
+            return {"status": "no_data", "bars": 0}
+
+        saved_bars = self.market_store.upsert_candles_15m(cfg.SYMBOL, df_new)
+
+        snap_saved = False
+        snap_fn = getattr(self.api, "fetch_market_snapshot", None)
+        if callable(snap_fn):
+            try:
+                snap = snap_fn()
+                if isinstance(snap, dict) and any(v is not None for v in snap.values()):
+                    snap_saved = self.market_store.insert_snapshot(cfg.SYMBOL, snap, ts_utc=int(now_jst.timestamp()))
+            except Exception as exc:
+                print(f"[Gold DataOnly Snapshot Warning] {exc}")
+
+        df_recent = self.market_store.load_recent_candles_15m(cfg.SYMBOL, limit=cfg.CANDLE_FETCH_BARS_15M)
+        if len(df_recent) >= 200:
+            try:
+                self.latest_context = compute_orb15m_context(
+                    df_recent,
+                    anchor_hour_jst=cfg.TRADING_DAY_ANCHOR_HOUR_JST,
+                    tokyo_start_hour_jst=cfg.TOKYO_START_HOUR_JST,
+                    tokyo_end_hour_jst=cfg.TOKYO_END_HOUR_JST,
+                    ema_fast_days=cfg.EMA_FAST_DAYS,
+                    ema_slow_days=cfg.EMA_SLOW_DAYS,
+                    daily_atr_period=cfg.DAILY_ATR_PERIOD,
+                )
+            except Exception as exc:
+                print(f"[Gold DataOnly Context Warning] {exc}")
+        elif not df_recent.empty:
+            self.latest_context = {
+                "latest_bar_ms": int(df_recent["time_ms"].iloc[-1]),
+                "close": float(df_recent["close"].iloc[-1]),
+            }
+
+        new_stats = self.market_store.get_stats(cfg.SYMBOL)
+        self.latest_market_stats = new_stats
+        latest_bar_ms = int(new_stats.get("latest_bar_ms", 0) or 0)
+        if latest_bar_ms > int(self.state.get("last_evaluated_bar_ms", 0) or 0):
+            self.state["last_evaluated_bar_ms"] = latest_bar_ms
+            self.save_state()
+
+        return {
+            "status": "collected",
+            "saved_bars": saved_bars,
+            "candles_15m_rows": new_stats.get("candles_15m_rows", 0),
+            "snapshots_rows": new_stats.get("snapshots_rows", 0),
+            "snapshot_saved": snap_saved,
+            "latest_bar_ms": latest_bar_ms,
+            "backfill": need_backfill,
+        }
+
     async def process_15m_cycle(self, now_jst: Optional[datetime] = None, force: bool = False) -> Dict[str, Any]:
         """毎 15 分確定足における案3（東京ORB リテスト Maker × 固定 TP 2.0R）の単一評価サイクル."""
+        if self.data_only:
+            return await self.process_data_only_cycle(now_jst=now_jst, force=force)
         now_jst = now_jst or datetime.now(JST)
         spec = self.api.fetch_contract_spec()
         bid, ask, _ = self.api.fetch_book_ticker()
@@ -607,22 +705,49 @@ class BingXGoldBot:
         tky_hi = ctx.get("tokyo_hi")
         tky_lo = ctx.get("tokyo_lo")
         atr_1d = ctx.get("atr_1d")
+        close_px = ctx.get("close")
+        stats = self.latest_market_stats or {}
+        if self.data_only and self.market_store is not None and not stats:
+            try:
+                stats = self.market_store.get_stats(cfg.SYMBOL)
+                self.latest_market_stats = stats
+            except Exception:
+                stats = {}
+        of_rows = 0
+        if self.orderflow_store is not None:
+            try:
+                of_rows = int(self.orderflow_store.count_buckets(cfg.SYMBOL))
+            except Exception:
+                of_rows = 0
+        latest_bar_ms = int(stats.get("latest_bar_ms") or ctx.get("latest_bar_ms") or 0)
+        latest_bar_jst = (
+            datetime.fromtimestamp(latest_bar_ms / 1000.0, tz=JST).strftime("%Y-%m-%d %H:%M")
+            if latest_bar_ms > 0
+            else None
+        )
+        mode_str = "DATA_ONLY" if self.data_only else ("AIR" if self.api.is_air else self.api.mode.upper())
         _save_json(
             self.heartbeat_file,
             {
                 "timestamp": time.time(),
                 "datetime_jst": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
-                "strategy": cfg.STRATEGY_NAME,
+                "strategy": "GOLD_DATA_COLLECTOR" if self.data_only else cfg.STRATEGY_NAME,
                 "symbol": cfg.SYMBOL,
-                "mode": "AIR" if self.api.is_air else self.api.mode.upper(),
+                "mode": mode_str,
+                "data_only": bool(self.data_only),
                 "ws_connected": bool(ws_connected),
-                "has_position": self.state.get("position") is not None,
-                "has_pending_order": self.state.get("pending_order") is not None,
-                "standby": False,
+                "has_position": False if self.data_only else (self.state.get("position") is not None),
+                "has_pending_order": False if self.data_only else (self.state.get("pending_order") is not None),
+                "standby": bool(self.data_only),
                 "trend_dir": ctx.get("trend_dir", "unknown"),
+                "last_close": round(float(close_px), 2) if (close_px is not None and math.isfinite(float(close_px))) else None,
                 "tokyo_hi": round(float(tky_hi), 2) if (tky_hi is not None and math.isfinite(float(tky_hi))) else None,
                 "tokyo_lo": round(float(tky_lo), 2) if (tky_lo is not None and math.isfinite(float(tky_lo))) else None,
                 "atr_1d": round(float(atr_1d), 2) if (atr_1d is not None and math.isfinite(float(atr_1d))) else None,
+                "candles_15m_rows": int(stats.get("candles_15m_rows", 0) or 0),
+                "snapshots_rows": int(stats.get("snapshots_rows", 0) or 0),
+                "orderflow_rows": of_rows,
+                "latest_bar_jst": latest_bar_jst,
             },
         )
 
@@ -633,6 +758,70 @@ async def main() -> None:
     sys.stderr = sys.stdout
 
     bot = BingXGoldBot()
+    ws_client: Optional[BingXGoldWS] = None
+
+    if bot.data_only:
+        bot.notifier.send(
+            f"=====================================\n"
+            f"  bingx_gold_1h START (DATA_ONLY / 発注完全停止)\n"
+            f"  Symbol: {cfg.SYMBOL} ({cfg.DISPLAY_SYMBOL})\n"
+            f"  Collect: 15m確定足OHLCV + 板気配/FR/OI -> gold_market_data.db\n"
+            f"  Stream : BingX WS 1h約定フロー (@trade) -> gold_orderflow.db\n"
+            f"=====================================",
+            force_send=True,
+        )
+        if "--loop" not in sys.argv:
+            res = await bot.process_data_only_cycle(force="--force" in sys.argv)
+            bot.write_heartbeat(datetime.now(JST), ws_connected=False)
+            print(f"[DataOnly Once Complete] {res}")
+            return
+
+        # リアルタイム 1h 約定フロー WS 起動 & 欠損分バックグラウンド補完
+        ws_client = BingXGoldWS(symbol=cfg.SYMBOL, orderflow_store=bot.orderflow_store)
+        await ws_client.start()
+        bg_tasks: set[asyncio.Task] = set()
+        if bot.orderflow_store is not None:
+            async def _bg_of_backfill() -> None:
+                try:
+                    cnt, src = await asyncio.to_thread(
+                        bot.orderflow_store.backfill_1h_history,
+                        cfg.SYMBOL,
+                        cfg.ORDERFLOW_BACKFILL_HOURS,
+                    )
+                    print(f"[Gold DataOnly OF Backfill] inserted={cnt} source={src}")
+                except Exception as exc:
+                    print(f"[Gold DataOnly OF Backfill Warning] {exc}")
+
+            bf_task = asyncio.create_task(_bg_of_backfill())
+            bg_tasks.add(bf_task)
+            bf_task.add_done_callback(bg_tasks.discard)
+
+        init_res = await bot.process_data_only_cycle(force=False)
+        print(f"[Init DataOnly 15m Cycle] {init_res}")
+        bot.write_heartbeat(datetime.now(JST), ws_connected=bool(ws_client.connected))
+
+        last_hb = time.time()
+        try:
+            while True:
+                now_jst = datetime.now(JST)
+                mod15 = now_jst.minute % 15
+                if (mod15 == 0 and now_jst.second >= cfg.EVAL_DELAY_SEC) or (1 <= mod15 <= 3):
+                    try:
+                        res = await bot.process_data_only_cycle(now_jst=now_jst)
+                        if res.get("status") not in ("already_collected",):
+                            print(f"[{now_jst.strftime('%Y-%m-%d %H:%M:%S')} JST] DataOnly 15m: {res}")
+                    except Exception as exc:
+                        print(f"[Gold DataOnly Cycle Warning] {exc}")
+
+                if time.time() - last_hb >= cfg.HEARTBEAT_INTERVAL_SEC:
+                    bot.write_heartbeat(now_jst, ws_connected=bool(ws_client.connected))
+                    last_hb = time.time()
+                await asyncio.sleep(cfg.LOOP_SLEEP_SEC)
+        finally:
+            if ws_client is not None:
+                await ws_client.stop()
+        return
+
     if not bot.api.is_air and bot.state.get("position") is None:
         try:
             await bot.api.set_margin_type_crossed()

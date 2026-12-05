@@ -64,6 +64,16 @@ def resolve_cli_mode(argv: Optional[Sequence[str]] = None) -> Optional[str]:
     return None
 
 
+def resolve_data_only_mode(argv: Optional[Sequence[str]] = None) -> bool:
+    """Resolve whether GOLD bot runs in strict data-collection-only mode (no trading)."""
+    args = list(sys.argv if argv is None else argv)
+    if "--data-only" in args:
+        return True
+    if "--trade" in args:
+        return False
+    return bool(getattr(cfg, "DATA_ONLY_MODE", False))
+
+
 class BingXGoldAPI:
     """Isolated BingX REST API client for NCCOGOLD2USD-USDT."""
 
@@ -72,6 +82,7 @@ class BingXGoldAPI:
         symbol: str = cfg.SYMBOL,
         mode: Optional[str] = None,
         is_air: Optional[bool] = None,
+        data_only: Optional[bool] = None,
     ) -> None:
         self.symbol = symbol
         # ALLOW_LIVE_TRADING=False の間は常に demo に強制ロック（--demo / --live 個別切替対応）
@@ -79,6 +90,7 @@ class BingXGoldAPI:
         requested_mode = cli_mode or ("live" if cfg.BINGX_IS_LIVE else "demo")
         self.mode = "live" if (requested_mode == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
         self.is_air = cfg.BINGX_IS_AIR if is_air is None else bool(is_air)
+        self.data_only = resolve_data_only_mode() if data_only is None else bool(data_only)
         self.base_url = cfg.BINGX_LIVE_REST_URL if self.mode == "live" else cfg.BINGX_DEMO_REST_URL
         self.public_url = cfg.BINGX_PUBLIC_REST_URL
 
@@ -103,6 +115,8 @@ class BingXGoldAPI:
         timeout: int = 10,
     ) -> Dict[str, Any]:
         target_base = base_url or self.base_url
+        if self.data_only and "/openApi/swap/v2/trade/" in endpoint:
+            return {"code": 0, "msg": "BLOCKED_DATA_ONLY_MODE", "data": {"orderId": "DATA_ONLY_BLOCKED"}}
         if self._is_live_trade_blocked(target_base, endpoint):
             return {"code": 0, "msg": "MOCK_ORDER_LIVE_TRADE_LOCKED", "data": {"orderId": "MOCK_LOCKED"}}
         if self.is_air and "/openApi/swap/v2/trade/" in endpoint:
@@ -210,11 +224,13 @@ class BingXGoldAPI:
 
     def fetch_closed_15m_klines(self, bars: int = cfg.CANDLE_FETCH_BARS_15M) -> pd.DataFrame:
         """本番公開 API から過去 `bars` 本分の確定 15m 足をページネーションで取得する（未確定足除外）."""
-        target_bars = max(200, int(bars))
+        target_bars = max(1, int(bars))
         now_ms = int(time.time() * 1000)
         cur_end = now_ms
         all_rows = []
-        max_pages = max(1, (target_bars // 900) + 2)
+        single_page = target_bars <= 950
+        req_limit = min(1000, max(target_bars + 4, 10)) if single_page else 1000
+        max_pages = 1 if single_page else max(1, (target_bars // 900) + 2)
         try:
             for _ in range(max_pages):
                 resp = requests.get(
@@ -223,7 +239,7 @@ class BingXGoldAPI:
                         "symbol": self.symbol,
                         "interval": "15m",
                         "endTime": int(cur_end),
-                        "limit": 1000,
+                        "limit": int(req_limit),
                     },
                     timeout=12,
                 )
@@ -232,6 +248,8 @@ class BingXGoldAPI:
                 if not rows:
                     break
                 all_rows.extend(rows)
+                if single_page:
+                    break
                 min_t = min(int(r["time"]) for r in rows)
                 if len(rows) < 200 or len(all_rows) >= target_bars + 200:
                     break
@@ -253,6 +271,55 @@ class BingXGoldAPI:
         except Exception as exc:
             print(f"[BingX API] 15m klines error ({self.symbol}): {exc}")
             return pd.DataFrame()
+
+    def fetch_market_snapshot(self) -> Dict[str, Optional[float]]:
+        """本番公開 API から bookTicker / premiumIndex / openInterest を軽量取得する."""
+        bid, ask, spread = self.fetch_book_ticker()
+        mid = (0.5 * (bid + ask)) if (bid and ask and bid > 0 and ask > 0) else None
+        spread_bps = ((spread / mid) * 10_000.0) if (mid and mid > 0) else None
+        snap: Dict[str, Optional[float]] = {
+            "bid": bid,
+            "ask": ask,
+            "spread_abs": spread if (bid and ask) else None,
+            "spread_bps": round(spread_bps, 4) if spread_bps is not None else None,
+            "mark_price": None,
+            "index_price": None,
+            "funding_rate": None,
+            "open_interest": None,
+        }
+        try:
+            r_prem = requests.get(
+                f"{self.public_url}/openApi/swap/v2/quote/premiumIndex",
+                params={"symbol": self.symbol},
+                timeout=6,
+            ).json()
+            if isinstance(r_prem, dict) and r_prem.get("code") == 0:
+                d = r_prem.get("data") or {}
+                if isinstance(d, list) and d:
+                    d = d[0]
+                if isinstance(d, dict):
+                    if d.get("markPrice") is not None:
+                        snap["mark_price"] = float(d["markPrice"])
+                    if d.get("indexPrice") is not None:
+                        snap["index_price"] = float(d["indexPrice"])
+                    if d.get("lastFundingRate") is not None:
+                        snap["funding_rate"] = float(d["lastFundingRate"])
+        except Exception as exc:
+            print(f"[BingX API] premiumIndex error ({self.symbol}): {exc}")
+
+        try:
+            r_oi = requests.get(
+                f"{self.public_url}/openApi/swap/v2/quote/openInterest",
+                params={"symbol": self.symbol},
+                timeout=6,
+            ).json()
+            if isinstance(r_oi, dict) and r_oi.get("code") == 0:
+                d = r_oi.get("data") or {}
+                if isinstance(d, dict) and d.get("openInterest") is not None:
+                    snap["open_interest"] = float(d["openInterest"])
+        except Exception as exc:
+            print(f"[BingX API] openInterest error ({self.symbol}): {exc}")
+        return snap
 
     # -------------------- Private Account / Execution (VST Demo or Live) --------------------
 
