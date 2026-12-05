@@ -149,7 +149,16 @@ def fetch_bingx_demo_balance(api_key: str, secret_key: str) -> Optional[Dict[str
 def _hb_status(hb: Optional[Dict[str, Any]], now_ts: float) -> Tuple[bool, str]:
     if not isinstance(hb, dict):
         return False, "🔴 停止/未検出"
-    ts = float(hb.get("timestamp", 0.0) or 0.0)
+    raw_ts = hb.get("timestamp", 0.0)
+    ts = 0.0
+    if isinstance(raw_ts, (int, float)):
+        ts = float(raw_ts)
+    elif isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            ts = float(raw_ts)
+        except ValueError:
+            dt = _parse_ts_utc(raw_ts)
+            ts = dt.timestamp() if dt is not None else 0.0
     age = now_ts - ts if ts > 0 else 1e9
     if age <= STALE_HEARTBEAT_SEC:
         return True, "🟢 稼働中"
