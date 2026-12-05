@@ -15,7 +15,7 @@ import hashlib
 import hmac
 import time
 import urllib.parse
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -36,6 +36,21 @@ def quantize_decimal(value: float, precision: int) -> float:
     return float(Decimal(str(value)).quantize(step, rounding=ROUND_HALF_UP))
 
 
+def quantize_decimal_ceil(value: float, precision: int) -> float:
+    if precision <= 0:
+        return float(int(Decimal(str(value)).to_integral_value(rounding=ROUND_CEILING)))
+    step = Decimal("1").scaleb(-int(precision))
+    return float(Decimal(str(value)).quantize(step, rounding=ROUND_CEILING))
+
+
+def _calc_slippage_bps(fill_price: float, ref_price: float, order_side: str) -> float:
+    """Execution cost vs reference price in bps (positive = adverse slippage, negative = price improvement)."""
+    if fill_price <= 0.0 or ref_price <= 0.0:
+        return 0.0
+    raw = ((float(fill_price) - float(ref_price)) / float(ref_price)) * 10000.0
+    return round(raw if str(order_side).upper() == "BUY" else -raw, 2)
+
+
 def compute_qty_for_notional(
     price: float,
     notional_usdt: float,
@@ -50,9 +65,15 @@ def compute_qty_for_notional(
     eff_notional = max(float(notional_usdt), min_usdt)
     qty = quantize_decimal(eff_notional / float(price), qty_prec)
     if qty <= 0.0:
+        qty = quantize_decimal_ceil(eff_notional / float(price), qty_prec)
+    if qty <= 0.0:
         return 0.0
     if min_qty > 0.0 and qty < min_qty:
-        qty = quantize_decimal(min_qty, qty_prec)
+        qty = quantize_decimal_ceil(min_qty, qty_prec)
+    # Invariant: quantized qty * price must never dip below exchange min_usdt
+    if min_usdt > 0.0 and (qty * float(price)) < (min_usdt - 1e-9):
+        exact_min = float(Decimal(str(min_usdt)) / Decimal(str(float(price))))
+        qty = quantize_decimal_ceil(exact_min, qty_prec)
     return float(qty)
 
 
@@ -180,15 +201,15 @@ class BingXLSAPI:
             )
         self._leverage_configured.add(su)
 
-    async def get_all_positions(self) -> Optional[Dict[str, Dict[str, Any]]]:
-        """Return {SYMBOL: {side, qty, entry_price (avgPrice), unrealized_pnl}} or None on error."""
+    async def get_all_positions_by_leg(self) -> Optional[Dict[Tuple[str, str], Dict[str, Any]]]:
+        """Return {(SYMBOL, SIDE): {symbol, side, qty, entry_price (avgPrice), unrealized_pnl}} or None on error."""
         if self.is_air:
             return {}
         res = await self._request("GET", "/openApi/swap/v2/user/positions", signed=True)
         if res.get("code") != 0:
             print(f"[BingX LS API] get_all_positions error: {res.get('msg')}")
             return None
-        out: Dict[str, Dict[str, Any]] = {}
+        out: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for p in res.get("data", []) or []:
             amt = float(p.get("positionAmt", 0.0) or 0.0)
             if abs(amt) <= 0.0:
@@ -198,7 +219,7 @@ class BingXLSAPI:
             side = pside if pside in ("LONG", "SHORT") else ("LONG" if amt > 0 else "SHORT")
             avg_px = float(p.get("avgPrice") or p.get("entryPrice") or 0.0)
             upnl = float(p.get("unrealizedProfit", 0.0) or 0.0)
-            out[sym] = {
+            out[(sym, side)] = {
                 "symbol": sym,
                 "side": side,
                 "qty": abs(amt),
@@ -206,6 +227,13 @@ class BingXLSAPI:
                 "unrealized_pnl": upnl,
             }
         return out
+
+    async def get_all_positions(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Return {SYMBOL: {side, qty, entry_price (avgPrice), unrealized_pnl}} or None on error."""
+        by_leg = await self.get_all_positions_by_leg()
+        if by_leg is None:
+            return None
+        return {sym: info for (sym, _side), info in by_leg.items()}
 
     async def cancel_all_orders(self, symbol: str) -> bool:
         if self.is_air:
@@ -256,15 +284,18 @@ class BingXLSAPI:
             return {"ok": False, "msg": "QTY_ZERO"}
 
         if self.is_air:
-            return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_MAKER"}
+            return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_MAKER", "slippage_bps": 0.0}
 
         await self.ensure_leverage(su)
         await self.cancel_all_orders(su)
         tick = 10.0 ** (-p_prec)
 
         placed_oid = ""
+        mid_px = float(ref_price)
         for attempt in range(cfg.POSTONLY_MAX_RETRIES):
             bid, ask = self.fetch_book_ticker(su)
+            if attempt == 0 and bid and ask and bid > 0.0 and ask > 0.0:
+                mid_px = 0.5 * (bid + ask)
             base_px = (bid if pside == "LONG" else ask) or float(ref_price)
             if ref_price > 0.0 and abs(base_px - ref_price) / ref_price > 0.01:
                 base_px = float(ref_price)
@@ -294,26 +325,75 @@ class BingXLSAPI:
                     break
             await asyncio.sleep(0.3)
 
+        exec_qty = 0.0
+        exec_avg = 0.0
         if placed_oid:
             deadline = time.time() + float(cfg.POSTONLY_WAIT_SECONDS)
             while time.time() < deadline:
                 st_info = await self.get_order_status(su, placed_oid)
-                if st_info.get("status") == "FILLED":
+                st_str = st_info.get("status", "")
+                if st_str == "FILLED":
+                    fpx = float(st_info.get("avg_price") or ref_price)
+                    fqty = float(st_info.get("executed_qty") or q_val)
                     return {
                         "ok": True,
-                        "fill_price": float(st_info.get("avg_price") or ref_price),
-                        "qty": float(st_info.get("executed_qty") or q_val),
+                        "fill_price": fpx,
+                        "qty": fqty,
                         "order_type": "MAKER",
+                        "slippage_bps": _calc_slippage_bps(fpx, mid_px, order_side),
                     }
-                if st_info.get("status") in ("CANCELLED", "CANCELED", "REJECTED"):
+                if st_str in ("CANCELLED", "CANCELED", "REJECTED"):
+                    exec_qty = float(st_info.get("executed_qty") or 0.0)
+                    exec_avg = float(st_info.get("avg_price") or ref_price)
                     break
                 await asyncio.sleep(1.5)
-            await self.cancel_all_orders(su)
+            else:
+                await self.cancel_all_orders(su)
+                st_final = await self.get_order_status(su, placed_oid)
+                exec_qty = float(st_final.get("executed_qty") or 0.0)
+                exec_avg = float(st_final.get("avg_price") or ref_price)
+
+        tol = 0.5 * (10.0 ** (-q_prec))
+        if exec_qty > 0.0 and exec_qty >= (q_val - tol):
+            fpx = exec_avg or float(ref_price)
+            return {
+                "ok": True,
+                "fill_price": fpx,
+                "qty": exec_qty,
+                "order_type": "MAKER",
+                "slippage_bps": _calc_slippage_bps(fpx, mid_px, order_side),
+            }
+
+        rem_qty = quantize_decimal(max(0.0, q_val - exec_qty), q_prec)
+        min_usdt = float(spec.get("min_usdt", 5.0))
+        min_qty = float(spec.get("min_qty", 0.0))
+        eff_exec_px = exec_avg or float(ref_price)
+        if exec_qty > 0.0 and (
+            rem_qty <= 0.0
+            or (min_qty > 0.0 and rem_qty < min_qty)
+            or (eff_exec_px > 0.0 and (rem_qty * eff_exec_px) < min_usdt)
+        ):
+            return {
+                "ok": True,
+                "fill_price": eff_exec_px,
+                "qty": exec_qty,
+                "order_type": "MAKER_PARTIAL",
+                "slippage_bps": _calc_slippage_bps(eff_exec_px, mid_px, order_side),
+            }
 
         if not market_fallback:
+            if exec_qty > 0.0:
+                return {
+                    "ok": True,
+                    "fill_price": eff_exec_px,
+                    "qty": exec_qty,
+                    "order_type": "MAKER_PARTIAL",
+                    "slippage_bps": _calc_slippage_bps(eff_exec_px, mid_px, order_side),
+                    "partial_fallback_failed": True,
+                }
             return {"ok": False, "msg": "POSTONLY_UNFILLED"}
 
-        # Check partial fill before fallback
+        fallback_qty = rem_qty if exec_qty > 0.0 else q_val
         res_m = await self._request(
             "POST",
             "/openApi/swap/v2/trade/order",
@@ -322,14 +402,40 @@ class BingXLSAPI:
                 "side": order_side,
                 "positionSide": pside,
                 "type": "MARKET",
-                "quantity": q_val,
+                "quantity": fallback_qty,
             },
             signed=True,
         )
         if res_m.get("code") == 0:
             od = (res_m.get("data") or {}).get("order") or res_m.get("data") or {}
-            avg_px = float(od.get("avgPrice") or ref_price)
-            return {"ok": True, "fill_price": avg_px, "qty": q_val, "order_type": "MARKET_FALLBACK"}
+            m_px = float(od.get("avgPrice") or ref_price)
+            m_qty = float(od.get("executedQty") or fallback_qty)
+            if exec_qty > 0.0:
+                total_qty = quantize_decimal(exec_qty + m_qty, q_prec)
+                comb_px = ((eff_exec_px * exec_qty) + (m_px * m_qty)) / (exec_qty + m_qty)
+                return {
+                    "ok": True,
+                    "fill_price": comb_px,
+                    "qty": total_qty,
+                    "order_type": "PARTIAL_PLUS_MARKET",
+                    "slippage_bps": _calc_slippage_bps(comb_px, mid_px, order_side),
+                }
+            return {
+                "ok": True,
+                "fill_price": m_px,
+                "qty": m_qty,
+                "order_type": "MARKET_FALLBACK",
+                "slippage_bps": _calc_slippage_bps(m_px, mid_px, order_side),
+            }
+        if exec_qty > 0.0:
+            return {
+                "ok": True,
+                "fill_price": eff_exec_px,
+                "qty": exec_qty,
+                "order_type": "MAKER_PARTIAL",
+                "slippage_bps": _calc_slippage_bps(eff_exec_px, mid_px, order_side),
+                "partial_fallback_failed": True,
+            }
         return {"ok": False, "msg": str(res_m.get("msg", "MARKET_ORDER_FAILED"))}
 
     async def close_position_market(
@@ -347,10 +453,10 @@ class BingXLSAPI:
         q_prec = int(spec.get("qty_precision", 2))
         q_val = quantize_decimal(qty, q_prec)
         if q_val <= 0.0:
-            return {"ok": True, "fill_price": float(ref_price), "qty": 0.0}
+            return {"ok": True, "fill_price": float(ref_price), "qty": 0.0, "slippage_bps": 0.0}
 
         if self.is_air:
-            return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_CLOSE"}
+            return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_CLOSE", "slippage_bps": 0.0}
 
         await self.cancel_all_orders(su)
         res = await self._request(
@@ -368,5 +474,11 @@ class BingXLSAPI:
         if res.get("code") == 0:
             od = (res.get("data") or {}).get("order") or res.get("data") or {}
             avg_px = float(od.get("avgPrice") or ref_price)
-            return {"ok": True, "fill_price": avg_px, "qty": q_val, "order_type": "MARKET_CLOSE"}
+            return {
+                "ok": True,
+                "fill_price": avg_px,
+                "qty": q_val,
+                "order_type": "MARKET_CLOSE",
+                "slippage_bps": _calc_slippage_bps(avg_px, float(ref_price), order_side),
+            }
         return {"ok": False, "msg": str(res.get("msg", "CLOSE_FAILED"))}

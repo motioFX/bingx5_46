@@ -165,6 +165,39 @@ def _hb_status(hb: Optional[Dict[str, Any]], now_ts: float) -> Tuple[bool, str]:
     return False, f"🔴 停止({int(age // 60)}分前)"
 
 
+def _calc_bot4_exposure(pos_map: Dict[str, Any]) -> Dict[str, float]:
+    l_not, s_not, l_upnl, s_upnl = 0.0, 0.0, 0.0, 0.0
+    for p in (pos_map or {}).values():
+        if not isinstance(p, dict):
+            continue
+        side = str(p.get("side", "LONG")).upper()
+        qty = float(p.get("qty", 0.0) or 0.0)
+        epx = float(p.get("entry_price", 0.0) or 0.0)
+        lpx = float(p.get("last_price") or epx or 0.0)
+        notional = float(p.get("notional_usdt") or (qty * lpx))
+        upnl_raw = p.get("unrealized_pnl_usdt")
+        if upnl_raw is not None:
+            upnl = float(upnl_raw)
+        elif qty > 0.0 and epx > 0.0 and lpx > 0.0:
+            upnl = ((lpx - epx) * qty) if side == "LONG" else ((epx - lpx) * qty)
+        else:
+            upnl = 0.0
+        if side == "LONG":
+            l_not += notional
+            l_upnl += upnl
+        else:
+            s_not += notional
+            s_upnl += upnl
+    return {
+        "long_notional": round(l_not, 2),
+        "short_notional": round(s_not, 2),
+        "net_exposure": round(l_not - s_not, 2),
+        "long_upnl": round(l_upnl, 4),
+        "short_upnl": round(s_upnl, 4),
+        "total_upnl": round(l_upnl + s_upnl, 4),
+    }
+
+
 def collect_bingx_portfolio_snapshot(
     base_dir: Path = BASE_DIR,
     now_utc: Optional[datetime] = None,
@@ -241,6 +274,7 @@ def collect_bingx_portfolio_snapshot(
     b4_l = sorted([s.replace("-USDT", "") for s, p in b4_pos_map.items() if str(p.get("side", "")).upper() == "LONG"])
     b4_s = sorted([s.replace("-USDT", "") for s, p in b4_pos_map.items() if str(p.get("side", "")).upper() == "SHORT"])
     b4_pos_text = f"L:{len(b4_l)}({','.join(b4_l)}) / S:{len(b4_s)}({','.join(b4_s)})" if (b4_l or b4_s) else "ノーポジ"
+    b4_exp = _calc_bot4_exposure(b4_pos_map)
 
     comb_list_7d = [b1_7d, b2_7d, b3_7d] + ([b4_7d] if has_bot4 else [])
     comb_list_30d = [b1_30d, b2_30d, b3_30d] + ([b4_30d] if has_bot4 else [])
@@ -274,7 +308,7 @@ def collect_bingx_portfolio_snapshot(
     if has_bot4:
         out_snap["bot4"] = {
             "ok": ok4, "status": lbl4, "mode": str((hb4 or {}).get("mode", "DEMO")),
-            "pos_text": b4_pos_text, "d7": b4_7d, "d30": b4_30d,
+            "pos_text": b4_pos_text, "exposure": b4_exp, "d7": b4_7d, "d30": b4_30d,
         }
     return out_snap
 
@@ -304,6 +338,13 @@ def format_summary_message(snap: Dict[str, Any], weekly: bool = False) -> str:
     if snap.get("has_bot4") and "bot4" in snap:
         b4 = snap["bot4"]
         lines.append(f"4️⃣ **4号機 (アルトL/S/{b4['mode']})**: {b4['status']} | {b4['pos_text']}")
+        exp = b4.get("exposure") or {}
+        if (exp.get("long_notional", 0.0) > 0.0) or (exp.get("short_notional", 0.0) > 0.0):
+            lines.append(
+                f"   └ 建玉: L `${exp['long_notional']:.1f}` / S `${exp['short_notional']:.1f}` "
+                f"(純差 `{exp['net_exposure']:+.1f}`) | 含み: `{exp['total_upnl']:+.2f}` "
+                f"(L `{exp['long_upnl']:+.2f}` / S `{exp['short_upnl']:+.2f}`)"
+            )
         lines.append(f"   └ 7日: `{b4['d7']['net_pnl']:+.2f}` ({b4['d7']['count']}回) | 30日: `{b4['d30']['net_pnl']:+.2f}` ({b4['d30']['count']}回)")
     lines.append("")
 

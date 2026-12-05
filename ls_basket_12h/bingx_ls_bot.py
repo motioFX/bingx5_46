@@ -54,6 +54,27 @@ def _load_json(path: Path, default: Any) -> Any:
         return default
 
 
+def _is_hb_fresh(hb: Dict[str, Any], max_age_sec: float = 1800.0) -> bool:
+    raw_ts = hb.get("timestamp")
+    if raw_ts is None or raw_ts == "":
+        return True
+    ts_val: Optional[float] = None
+    if isinstance(raw_ts, (int, float)):
+        ts_val = float(raw_ts)
+    elif isinstance(raw_ts, str):
+        try:
+            ts_val = float(raw_ts)
+        except ValueError:
+            try:
+                dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                ts_val = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+            except Exception:
+                return False
+    if ts_val is None or ts_val <= 0.0:
+        return False
+    return (time.time() - ts_val) <= max_age_sec
+
+
 def collect_bot1_locked_symbols(
     bot1_state_path: Path = cfg.BOT1_STATE_PATH,
     bot1_hb_path: Path = cfg.BOT1_HEARTBEAT_PATH,
@@ -71,7 +92,7 @@ def collect_bot1_locked_symbols(
                     locked.add(str(s).strip().upper())
 
     hb1 = _load_json(bot1_hb_path, {})
-    if isinstance(hb1, dict):
+    if isinstance(hb1, dict) and _is_hb_fresh(hb1):
         for s in (hb1.get("active_symbols") or []):
             locked.add(str(s).strip().upper())
 
@@ -128,6 +149,9 @@ class BingXLSBot:
             "mode": self.mode_tag,
             "last_rebalance_slot": "",
             "last_rebalance_utc": "",
+            "slot_retry_slot": "",
+            "slot_retry_count": 0,
+            "slot_last_retry_ts": 0.0,
             "daily_cb_day": "",
             "daily_realized_pnl": 0.0,
             "positions": {},  # {SYMBOL: {side, qty, entry_price, notional_usdt, opened_at_jst, score}}
@@ -159,6 +183,23 @@ class BingXLSBot:
         pos = self.state.get("positions") or {}
         longs = sorted([s for s, p in pos.items() if str(p.get("side", "")).upper() == "LONG"])
         shorts = sorted([s for s, p in pos.items() if str(p.get("side", "")).upper() == "SHORT"])
+        l_notional = 0.0
+        s_notional = 0.0
+        upnl_sum = 0.0
+        for p in pos.values():
+            side = str(p.get("side", "LONG")).upper()
+            qty = float(p.get("qty", 0.0) or 0.0)
+            epx = float(p.get("entry_price", 0.0) or 0.0)
+            lpx = float(p.get("last_price") or epx or 0.0)
+            notional = float(p.get("notional_usdt") or (qty * lpx))
+            upnl = p.get("unrealized_pnl_usdt")
+            if upnl is None and qty > 0.0 and epx > 0.0 and lpx > 0.0:
+                upnl = ((lpx - epx) * qty) if side == "LONG" else ((epx - lpx) * qty)
+            if side == "LONG":
+                l_notional += notional
+            else:
+                s_notional += notional
+            upnl_sum += float(upnl or 0.0)
         payload = {
             "timestamp": time.time(),
             "updated_at_jst": datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"),
@@ -167,6 +208,9 @@ class BingXLSBot:
             "mode": self.mode_tag,
             "long_count": len(longs),
             "short_count": len(shorts),
+            "long_notional_usdt": round(l_notional, 2),
+            "short_notional_usdt": round(s_notional, 2),
+            "unrealized_pnl_usdt": round(upnl_sum, 4),
             "long_symbols": longs,
             "short_symbols": shorts,
             "active_symbols": sorted(pos.keys()),
@@ -189,6 +233,7 @@ class BingXLSBot:
         exit_price: float,
         reason: str,
         now_utc: datetime,
+        exit_slippage_bps: float = 0.0,
     ) -> float:
         side = str(pos.get("side", "LONG")).upper()
         qty = float(pos.get("qty", 0.0) or 0.0)
@@ -210,6 +255,9 @@ class BingXLSBot:
             "exit_price": round(exit_price, 6),
             "gross_pnl_usdt": round(gross, 4),
             "est_net_pnl_usdt": round(net, 4),
+            "entry_order_type": pos.get("entry_order_type", ""),
+            "entry_slippage_bps": round(float(pos.get("entry_slippage_bps", 0.0) or 0.0), 2),
+            "exit_slippage_bps": round(float(exit_slippage_bps or 0.0), 2),
             "reason": reason,
             "opened_at_jst": pos.get("opened_at_jst", ""),
             "closed_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
@@ -219,35 +267,56 @@ class BingXLSBot:
         return net
 
     async def sync_positions_with_exchange(self) -> Dict[str, Dict[str, Any]]:
-        """Reconcile Bot #4 owned positions with live VST/Live exchange positions."""
-        ex_pos = await self.api.get_all_positions()
-        if ex_pos is None:
-            return {}
+        """Reconcile Bot #4 owned positions with live VST/Live exchange positions by (symbol, side)."""
+        if hasattr(self.api, "get_all_positions_by_leg"):
+            ex_legs = await self.api.get_all_positions_by_leg()
+            if ex_legs is None:
+                return {}
+            ex_pos = {sym: info for (sym, _side), info in ex_legs.items()}
+        else:
+            ex_pos = await self.api.get_all_positions()
+            if ex_pos is None:
+                return {}
+            ex_legs = {(sym, str(info.get("side", "")).upper()): info for sym, info in ex_pos.items()}
+
         if self.is_air or self.dry_run:
             return ex_pos
 
         owned = self.state.get("positions") or {}
+        now_utc = datetime.now(timezone.utc)
+        ext_notes: List[str] = []
         for sym in list(owned.keys()):
-            ep = ex_pos.get(sym)
+            pos = owned[sym]
+            owned_side = str(pos.get("side", "LONG")).upper()
+            ep = ex_legs.get((sym, owned_side))
             if ep is None:
-                # Position already closed externally / via SL
+                bid, ask = self.api.fetch_book_ticker(sym)
+                est_px = (bid if owned_side == "LONG" else ask) or float(pos.get("last_price") or pos.get("entry_price") or 0.0)
+                net = self._record_closed_leg(sym, pos, est_px, "EXTERNAL_CLOSE", now_utc)
                 owned.pop(sym, None)
+                ext_notes.append(f"{sym.replace('-USDT','')}({owned_side[:1]}:Est {net:+.2f})")
             else:
                 owned[sym]["qty"] = float(ep["qty"])
                 if float(ep.get("entry_price", 0.0)) > 0.0:
                     owned[sym]["entry_price"] = float(ep["entry_price"])
                 owned[sym]["side"] = str(ep["side"]).upper()
+                if "unrealized_pnl" in ep:
+                    owned[sym]["unrealized_pnl_usdt"] = round(float(ep["unrealized_pnl"]), 4)
         self.state["positions"] = owned
         self._save_state()
+        if ext_notes:
+            self._save_trades()
+            self.notifier.send(f"⚠️ 取引所側で既に決済済みのレッグを同期・記録: {', '.join(ext_notes)}", force_send=True)
         return ex_pos
 
     async def check_emergency_stops(self) -> None:
-        """Close any single leg exceeding -15% adverse move between 12h rebalances."""
+        """Refresh live mark-to-market notional/uPnL and close any single leg exceeding -15% adverse move."""
         pos_map = self.state.get("positions") or {}
         if not pos_map:
             return
         now_utc = datetime.now(timezone.utc)
         triggered: List[str] = []
+        marked_any = False
         for sym, pos in list(pos_map.items()):
             epx = float(pos.get("entry_price", 0.0) or 0.0)
             if epx <= 0.0:
@@ -257,18 +326,28 @@ class BingXLSBot:
             cur_px = (bid if side == "LONG" else ask) or 0.0
             if cur_px <= 0.0:
                 continue
+            qty = float(pos.get("qty", 0.0) or 0.0)
+            pos["last_price"] = round(cur_px, 6)
+            pos["notional_usdt"] = round(qty * cur_px, 2)
+            pos["unrealized_pnl_usdt"] = round(((cur_px - epx) * qty) if side == "LONG" else ((epx - cur_px) * qty), 4)
+            marked_any = True
+
             ret = ((cur_px - epx) / epx) if side == "LONG" else ((epx - cur_px) / epx)
             if ret <= -abs(cfg.EMERGENCY_SINGLE_LEG_SL_PCT):
-                qty = float(pos.get("qty", 0.0) or 0.0)
                 res = await self.api.close_position_market(sym, side, qty, cur_px)
                 if res.get("ok"):
                     fill_px = float(res.get("fill_price") or cur_px)
-                    net = self._record_closed_leg(sym, pos, fill_px, "EMERGENCY_SL_15PCT", now_utc)
+                    net = self._record_closed_leg(
+                        sym, pos, fill_px, "EMERGENCY_SL_15PCT", now_utc,
+                        exit_slippage_bps=float(res.get("slippage_bps", 0.0) or 0.0),
+                    )
                     pos_map.pop(sym, None)
                     triggered.append(f"{sym}({side}, {ret*100:+.1f}%, Net {net:+.2f})")
-        if triggered:
+        if triggered or marked_any:
             self.state["positions"] = pos_map
             self._save_state()
+            self._write_heartbeat("EMERGENCY_SL" if triggered else "RUNNING")
+        if triggered:
             self._save_trades()
             self.notifier.send(f"🚨 異常損切り発動 (-15%): {', '.join(triggered)}", force_send=True)
 
@@ -284,6 +363,12 @@ class BingXLSBot:
             if self.state.get("last_rebalance_slot") == slot_id:
                 self._write_heartbeat("SLOT_ALREADY_DONE")
                 return {"executed": False, "reason": "SLOT_ALREADY_DONE"}
+            if self.state.get("slot_retry_slot") == slot_id:
+                retry_cnt = int(self.state.get("slot_retry_count", 0) or 0)
+                last_try = float(self.state.get("slot_last_retry_ts", 0.0) or 0.0)
+                if retry_cnt > 0 and (time.time() - last_try) < 180.0:
+                    self._write_heartbeat("RETRY_COOLDOWN")
+                    return {"executed": False, "reason": "RETRY_COOLDOWN"}
 
         # Daily CB check
         daily_pnl = float(self.state.get("daily_realized_pnl", 0.0) or 0.0)
@@ -352,6 +437,9 @@ class BingXLSBot:
         # 3) Execute Phase 1: CLOSE removed/flipped legs first
         realized_sum = 0.0
         closed_notes: List[str] = []
+        close_failed_syms: Set[str] = set()
+        exec_order_types: List[str] = []
+        slippages_bps: List[float] = []
         for act in plan["closes"]:
             sym = act["symbol"]
             pos = owned_pos.get(sym)
@@ -361,22 +449,40 @@ class BingXLSBot:
             res = await self.api.close_position_market(sym, pos["side"], float(pos["qty"]), ref_px)
             if res.get("ok"):
                 fill_px = float(res.get("fill_price") or ref_px)
-                net = self._record_closed_leg(sym, pos, fill_px, act["reason"], now_utc)
+                slip_bps = float(res.get("slippage_bps", 0.0) or 0.0)
+                slippages_bps.append(slip_bps)
+                net = self._record_closed_leg(
+                    sym, pos, fill_px, act["reason"], now_utc, exit_slippage_bps=slip_bps,
+                )
                 realized_sum += net
                 owned_pos.pop(sym, None)
                 closed_notes.append(f"{sym.replace('-USDT','')}({pos['side'][:1]}:{net:+.2f})")
             else:
+                close_failed_syms.add(sym)
                 self.notifier.send(f"⚠️ クローズ失敗 {sym}: {res.get('msg')}", force_send=True)
 
         # Save state immediately after closes so Bot #1 sees freed symbols cleanly
         self.state["positions"] = owned_pos
         self._save_state()
 
-        # 4) Execute Phase 2: OPEN new legs
+        # 4) Execute Phase 2: OPEN new legs (skip close-failed SIDE_FLIP legs & re-check Bot #1 lock against TOCTOU)
         opened_notes: List[str] = []
+        open_failed_syms: Set[str] = set()
         for act in plan["opens"]:
             sym = act["symbol"]
             side = act["side"]
+            if sym in close_failed_syms:
+                open_failed_syms.add(sym)
+                self.notifier.send(f"⚠️ クローズ未完了のため {sym}({side}) の新規発注をスキップ", force_send=True)
+                continue
+            if cfg.DYNAMIC_F7_LOCK:
+                fresh_locked = collect_bot1_locked_symbols(
+                    exchange_positions=ex_pos,
+                    bot4_owned_symbols=set(owned_pos.keys()),
+                )
+                if sym in fresh_locked:
+                    self.notifier.send(f"🔒 [{sym}] リバランス中の1号機(F7)新規取得を検知したため発注回避", force_send=True)
+                    continue
             ref_px = float(act["close"])
             spec = self.api.get_spec(sym)
             qty = compute_qty_for_notional(ref_px, float(act["notional_usdt"]), spec)
@@ -386,17 +492,26 @@ class BingXLSBot:
             if res.get("ok"):
                 fpx = float(res.get("fill_price") or ref_px)
                 fqty = float(res.get("qty") or qty)
+                otype = str(res.get("order_type") or "")
+                oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                if otype:
+                    exec_order_types.append(otype)
+                slippages_bps.append(oslip)
                 owned_pos[sym] = {
                     "side": side,
                     "qty": fqty,
                     "entry_price": fpx,
                     "last_price": fpx,
                     "notional_usdt": round(fpx * fqty, 2),
+                    "unrealized_pnl_usdt": 0.0,
                     "score": act["score"],
+                    "entry_order_type": otype,
+                    "entry_slippage_bps": round(oslip, 2),
                     "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
             else:
+                open_failed_syms.add(sym)
                 self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
 
         # 5) Execute Phase 3: RESIZE held legs if weight drifted >= threshold
@@ -417,6 +532,11 @@ class BingXLSBot:
                     if res.get("ok"):
                         fpx = float(res.get("fill_price") or ref_px)
                         fqty = float(res.get("qty") or add_qty)
+                        otype = str(res.get("order_type") or "")
+                        oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                        if otype:
+                            exec_order_types.append(otype)
+                        slippages_bps.append(oslip)
                         old_qty = float(pos["qty"])
                         old_epx = float(pos["entry_price"])
                         new_qty = old_qty + fqty
@@ -432,29 +552,68 @@ class BingXLSBot:
                     res = await self.api.close_position_market(sym, side, red_qty, ref_px)
                     if res.get("ok"):
                         fpx = float(res.get("fill_price") or ref_px)
+                        oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                        slippages_bps.append(oslip)
                         partial_pos = dict(pos, qty=red_qty)
-                        net = self._record_closed_leg(sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc)
+                        net = self._record_closed_leg(
+                            sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc, exit_slippage_bps=oslip,
+                        )
                         realized_sum += net
                         pos["qty"] = cur_qty - red_qty
                         pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
                         resized_notes.append(f"{sym.replace('-USDT','')}(-${red_qty*fpx:.1f})")
 
+        has_failures = bool(close_failed_syms or open_failed_syms)
         self.state["positions"] = owned_pos
-        self.state["last_rebalance_slot"] = slot_id
-        self.state["last_rebalance_utc"] = now_utc.isoformat()
+        if has_failures:
+            prev_slot = self.state.get("slot_retry_slot")
+            retry_cnt = (int(self.state.get("slot_retry_count", 0) or 0) + 1) if prev_slot == slot_id else 1
+            self.state["slot_retry_slot"] = slot_id
+            self.state["slot_retry_count"] = retry_cnt
+            self.state["slot_last_retry_ts"] = time.time()
+            if retry_cnt >= 3:
+                self.state["last_rebalance_slot"] = slot_id
+                self.state["last_rebalance_utc"] = now_utc.isoformat()
+                failed_str = ", ".join(sorted(close_failed_syms | open_failed_syms))
+                self.notifier.send(
+                    f"🚨 リバランス3回リトライ上限到達 (`{slot_id} UTC`) | 未完了銘柄: {failed_str}",
+                    force_send=True,
+                )
+        else:
+            self.state["last_rebalance_slot"] = slot_id
+            self.state["last_rebalance_utc"] = now_utc.isoformat()
+            self.state["slot_retry_slot"] = ""
+            self.state["slot_retry_count"] = 0
+            self.state["slot_last_retry_ts"] = 0.0
+
         self._save_state()
         self._save_trades()
-        self._write_heartbeat("REBALANCED")
+        self._write_heartbeat("REBALANCE_PARTIAL_RETRY" if has_failures and int(self.state.get("slot_retry_count", 0)) < 3 else "REBALANCED")
 
+        maker_n = sum(1 for t in exec_order_types if t in ("MAKER", "MAKER_PARTIAL", "AIR_MAKER"))
+        total_n = len(exec_order_types)
+        avg_slip = round(sum(slippages_bps) / len(slippages_bps), 2) if slippages_bps else 0.0
         msg_lines = [
-            f"🔄 **12h リバランス完了** (`{slot_id} UTC` | 対象 {sel['valid_symbols']}/21 銘柄 | F7排他: {lock_str})",
+            f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 {sel['valid_symbols']}/21 銘柄 | F7排他: {lock_str})",
             f"- **LONG (4枠)**: {l_str}",
             f"- **SHORT (4枠)**: {s_str}",
             f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
-            f"- **今回確定損益**: `{realized_sum:+.2f} USDT` | **当日累計**: `{self.state['daily_realized_pnl']:+.2f} USDT`",
         ]
+        if total_n > 0:
+            maker_pct = (maker_n / total_n) * 100.0
+            msg_lines.append(f"- **執行品質**: Maker {maker_n}/{total_n} ({maker_pct:.0f}%) | 平均スリッページ `{avg_slip:+.2f} bps`")
+        msg_lines.append(f"- **今回確定損益**: `{realized_sum:+.2f} USDT` | **当日累計**: `{self.state['daily_realized_pnl']:+.2f} USDT`")
         self.notifier.send("\n".join(msg_lines), force_send=True)
-        return {"executed": True, "slot": slot_id, "closed": len(closed_notes), "opened": len(opened_notes), "realized_pnl": realized_sum}
+        return {
+            "executed": True,
+            "partial_failure": has_failures,
+            "slot": slot_id,
+            "closed": len(closed_notes),
+            "opened": len(opened_notes),
+            "realized_pnl": realized_sum,
+            "maker_rate_pct": round((maker_n / total_n) * 100.0, 1) if total_n > 0 else 100.0,
+            "avg_slippage_bps": avg_slip,
+        }
 
     async def run_forever(self) -> None:
         self.notifier.send(

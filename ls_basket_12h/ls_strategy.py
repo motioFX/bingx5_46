@@ -115,18 +115,19 @@ def _normalize_side_weights(
     alloc = w * float(side_notional)
 
     eff_min = min(float(min_leg_notional), float(side_notional) / float(k))
-    # Iterative water-filling floor clamp so sum(alloc) == side_notional exactly
+    # Iterative monotone water-filling floor clamp so sum(alloc) == side_notional and all legs >= eff_min
+    locked = np.zeros(k, dtype=bool)
     for _ in range(k + 2):
-        below = alloc < eff_min - 1e-9
-        if not np.any(below):
+        newly_below = (~locked) & (alloc < eff_min - 1e-9)
+        if not np.any(newly_below):
             break
-        fixed_sum = float(below.sum()) * eff_min
-        rem = max(0.0, float(side_notional) - fixed_sum)
-        above = ~below
-        alloc[below] = eff_min
-        if np.any(above):
-            rem_w = inv_vols[above]
-            alloc[above] = rem * (rem_w / float(rem_w.sum()))
+        locked |= newly_below
+        alloc[locked] = eff_min
+        rem = max(0.0, float(side_notional) - float(locked.sum()) * eff_min)
+        free = ~locked
+        if np.any(free):
+            rem_w = inv_vols[free]
+            alloc[free] = rem * (rem_w / float(rem_w.sum()))
 
     return {s: round(float(alloc[i]), 2) for i, s in enumerate(syms)}
 

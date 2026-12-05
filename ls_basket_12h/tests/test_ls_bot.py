@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ for p in (str(LS_DIR), str(PARENT_DIR)):
         sys.path.insert(0, p)
 
 import ls_config as cfg
-from bingx_ls_api import compute_qty_for_notional
+from bingx_ls_api import BingXLSAPI, compute_qty_for_notional
 from bingx_ls_bot import BingXLSBot, collect_bot1_locked_symbols
 from ls_strategy import (
     compute_symbol_features,
@@ -28,6 +29,7 @@ from ls_strategy import (
     select_rebalance_targets,
 )
 from symbol_universe import is_ls_basket_active_symbol
+from unified_portfolio_summary import collect_bingx_portfolio_snapshot, format_summary_message
 
 
 def _make_synthetic_universe(n_syms: int = 16, n_bars: int = 200) -> dict[str, pd.DataFrame]:
@@ -144,6 +146,253 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertFalse(cfg.BINGX_IS_LIVE)
         q = compute_qty_for_notional(10.0, 7.5, {"qty_precision": 2, "min_qty": 0.1, "min_usdt": 5.0})
         self.assertAlmostEqual(q, 0.75, places=6)
+
+    def test_property_quantize_min_notional_invariant(self) -> None:
+        # Exact observed NEAR edge case + low-price integer rounding cases
+        q_near = compute_qty_for_notional(2.717, 6.2, {"qty_precision": 0, "min_qty": 1.0, "min_usdt": 5.5})
+        self.assertGreaterEqual(q_near * 2.717, 5.5)
+        q_int = compute_qty_for_notional(3.40, 5.0, {"qty_precision": 0, "min_qty": 1.0, "min_usdt": 5.0})
+        self.assertEqual(q_int, 2.0)
+        self.assertGreaterEqual(q_int * 3.40, 5.0)
+
+        rng = np.random.default_rng(123)
+        for _ in range(100):
+            prec = int(rng.choice([0, 1, 2, 3, 4]))
+            price = float(np.exp(rng.uniform(np.log(0.02), np.log(250.0))))
+            min_usdt = float(rng.choice([5.0, 5.5]))
+            notional = float(rng.uniform(5.0, 18.0))
+            min_qty = float(10.0 ** (-prec))
+            q = compute_qty_for_notional(price, notional, {"qty_precision": prec, "min_qty": min_qty, "min_usdt": min_usdt})
+            self.assertGreater(q, 0.0)
+            self.assertGreaterEqual(q, min_qty - 1e-12)
+            self.assertGreaterEqual(q * price, min_usdt - 1e-6)
+
+    def test_postonly_partial_fill_handling(self) -> None:
+        async def _run_cases() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api.api_key = "k"
+            api.secret_key = "s"
+            api._specs_cache = {"XRP-USDT": {"qty_precision": 1.0, "price_precision": 4.0, "min_qty": 1.0, "min_usdt": 5.0}}
+            api._specs_cache_ts = 1e18
+            api._leverage_configured.add("XRP-USDT")
+            api.fetch_book_ticker = lambda _s: (10.0, 10.02)  # type: ignore[method-assign]
+
+            # Case A: 70% partial fill -> Market fallback MUST only request remaining 3.0
+            reqs_a: list[dict] = []
+
+            async def _req_a(method: str, endpoint: str, params=None, **kwargs):
+                if method == "POST" and endpoint == "/openApi/swap/v2/trade/order":
+                    reqs_a.append(dict(params or {}))
+                    if (params or {}).get("type") == "LIMIT":
+                        return {"code": 0, "data": {"order": {"orderId": "ORD1", "status": "NEW"}}}
+                    return {"code": 0, "data": {"order": {"avgPrice": 10.02, "executedQty": (params or {}).get("quantity")}}}
+                return {"code": 0, "data": {}}
+
+            api._request = _req_a  # type: ignore[method-assign]
+
+            async def _st_a(_s: str, _oid: str):
+                return {"status": "PARTIALLY_FILLED", "executed_qty": 7.0, "avg_price": 10.0}
+
+            api.get_order_status = _st_a  # type: ignore[method-assign]
+            with patch.object(cfg, "POSTONLY_WAIT_SECONDS", 0.01):
+                res_a = await api.place_entry_order("XRP-USDT", "LONG", 10.0, 10.0, market_fallback=True)
+            self.assertTrue(res_a["ok"])
+            self.assertEqual(res_a["order_type"], "PARTIAL_PLUS_MARKET")
+            self.assertAlmostEqual(res_a["qty"], 10.0, places=4)
+            mkt_calls = [r for r in reqs_a if r.get("type") == "MARKET"]
+            self.assertEqual(len(mkt_calls), 1)
+            self.assertAlmostEqual(float(mkt_calls[0]["quantity"]), 3.0, places=4)
+
+            # Case B: 95% partial fill where remaining 0.5 * $5 = $2.5 < $5 min_usdt -> skip Market fallback
+            reqs_b: list[dict] = []
+
+            async def _req_b(method: str, endpoint: str, params=None, **kwargs):
+                if method == "POST" and endpoint == "/openApi/swap/v2/trade/order":
+                    reqs_b.append(dict(params or {}))
+                    return {"code": 0, "data": {"order": {"orderId": "ORD2", "status": "NEW"}}}
+                return {"code": 0, "data": {}}
+
+            api._request = _req_b  # type: ignore[method-assign]
+
+            async def _st_b(_s: str, _oid: str):
+                return {"status": "PARTIALLY_FILLED", "executed_qty": 9.5, "avg_price": 5.0}
+
+            api.get_order_status = _st_b  # type: ignore[method-assign]
+            with patch.object(cfg, "POSTONLY_WAIT_SECONDS", 0.01):
+                res_b = await api.place_entry_order("XRP-USDT", "LONG", 10.0, 5.0, market_fallback=True)
+            self.assertTrue(res_b["ok"])
+            self.assertEqual(res_b["order_type"], "MAKER_PARTIAL")
+            self.assertAlmostEqual(res_b["qty"], 9.5, places=4)
+            self.assertEqual([r for r in reqs_b if r.get("type") == "MARKET"], [])
+
+            # Case C: 50% partial fill + Market failure -> preserves partial fill instead of orphaning
+            async def _req_c(method: str, endpoint: str, params=None, **kwargs):
+                if method == "POST" and endpoint == "/openApi/swap/v2/trade/order":
+                    if (params or {}).get("type") == "LIMIT":
+                        return {"code": 0, "data": {"order": {"orderId": "ORD3", "status": "NEW"}}}
+                    return {"code": -1, "msg": "RATE_LIMIT"}
+                return {"code": 0, "data": {}}
+
+            api._request = _req_c  # type: ignore[method-assign]
+
+            async def _st_c(_s: str, _oid: str):
+                return {"status": "PARTIALLY_FILLED", "executed_qty": 5.0, "avg_price": 10.0}
+
+            api.get_order_status = _st_c  # type: ignore[method-assign]
+            with patch.object(cfg, "POSTONLY_WAIT_SECONDS", 0.01):
+                res_c = await api.place_entry_order("XRP-USDT", "LONG", 10.0, 10.0, market_fallback=True)
+            self.assertTrue(res_c["ok"])
+            self.assertTrue(res_c.get("partial_fallback_failed"))
+            self.assertAlmostEqual(res_c["qty"], 5.0, places=4)
+
+        asyncio.run(_run_cases())
+
+    def test_side_flip_close_failure_blocks_open_and_retries(self) -> None:
+        syn = _make_synthetic_universe(12, 200)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
+            # Pre-seed ALT00-USDT as LONG so LS3 (where ALT00 is worst score -> SHORT) triggers SIDE_FLIP
+            st_path.write_text(json.dumps({
+                "strategy": cfg.STRATEGY_NAME,
+                "mode": "DEMO",
+                "last_rebalance_slot": "",
+                "positions": {
+                    "ALT00-USDT": {"side": "LONG", "qty": 1.0, "entry_price": 90.0, "last_price": 90.0, "notional_usdt": 90.0}
+                },
+            }), encoding="utf-8")
+
+            bot = BingXLSBot(mode="demo", is_air=True, dry_run=False, state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
+            bot.notifier.enabled = False
+            open_calls: list[str] = []
+            fail_close = {"flag": True}
+
+            async def _mock_close(sym: str, pside: str, qty: float, ref_px: float):
+                if fail_close["flag"] and sym == "ALT00-USDT":
+                    return {"ok": False, "msg": "TEMP_EXCHANGE_ERR"}
+                return {"ok": True, "fill_price": ref_px, "qty": qty, "order_type": "MARKET_CLOSE", "slippage_bps": 1.0}
+
+            async def _mock_open(sym: str, pside: str, qty: float, ref_px: float, market_fallback: bool = True):
+                open_calls.append(sym)
+                return {"ok": True, "fill_price": ref_px, "qty": qty, "order_type": "MAKER", "slippage_bps": -0.5}
+
+            bot.api.close_position_market = _mock_close  # type: ignore[method-assign]
+            bot.api.place_entry_order = _mock_open  # type: ignore[method-assign]
+
+            with patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res1 = asyncio.run(bot.run_rebalance_cycle(force=False))
+                if res1.get("reason") == "BEFORE_REBALANCE_MINUTE":
+                    res1 = asyncio.run(bot.run_rebalance_cycle(force=True))
+                self.assertTrue(res1["partial_failure"])
+                self.assertNotIn("ALT00-USDT", open_calls)
+                self.assertEqual(bot.state["positions"]["ALT00-USDT"]["side"], "LONG")
+                self.assertEqual(bot.state["last_rebalance_slot"], "")
+                self.assertEqual(bot.state["slot_retry_count"], 1)
+
+                # Retry after cooldown succeeds cleanly
+                bot.state["slot_last_retry_ts"] = 0.0
+                fail_close["flag"] = False
+                open_calls.clear()
+                res2 = asyncio.run(bot.run_rebalance_cycle(force=True))
+                self.assertFalse(res2["partial_failure"])
+                self.assertIn("ALT00-USDT", open_calls)
+                self.assertEqual(bot.state["positions"]["ALT00-USDT"]["side"], "SHORT")
+                self.assertNotEqual(bot.state["last_rebalance_slot"], "")
+                self.assertEqual(bot.state["slot_retry_count"], 0)
+
+    def test_toctou_bot1_lock_recheck_and_selection_invariants_100(self) -> None:
+        syn = _make_synthetic_universe(16, 200)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st, tr, hb = root / "ls_state.json", root / "trades.json", root / "hb.json"
+            calls = {"n": 0}
+
+            def _lock_side_effect(**kwargs):
+                calls["n"] += 1
+                # Bot #1 grabs ALT15-USDT right after ranking before Phase 2 open
+                return set() if calls["n"] == 1 else {"ALT15-USDT"}
+
+            with patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", side_effect=_lock_side_effect):
+                bot = BingXLSBot(mode="demo", is_air=True, dry_run=False, state_path=st, trades_path=tr, heartbeat_path=hb)
+                bot.notifier.enabled = False
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+                self.assertTrue(res["executed"])
+                self.assertNotIn("ALT15-USDT", bot.state["positions"])
+
+        # Explicit 2-step water-filling cascade check (previously oscillated below min_leg_notional)
+        cascade_feats = {
+            f"C{i}-USDT": {"score": float(i), "inv_vol": iv, "ret_168h_pct": 0.0, "of_dr": 0.0, "close": 10.0}
+            for i, iv in enumerate([10.0, 15.0, 200.0, 200.0])
+        }
+        from ls_strategy import _normalize_side_weights
+        w_map = _normalize_side_weights(list(cascade_feats.keys()), cascade_feats, 30.0, 5.5)
+        self.assertAlmostEqual(sum(w_map.values()), 30.0, delta=0.05)
+        for nv in w_map.values():
+            self.assertGreaterEqual(nv, 5.5)
+
+        # Property-based 100-trial check on ranking & allocation invariants
+        rng = np.random.default_rng(999)
+        all_syms = [f"S{i:02d}-USDT" for i in range(21)]
+        for _ in range(100):
+            n_sub = int(rng.integers(12, 22))
+            sub_syms = list(rng.choice(all_syms, size=n_sub, replace=False))
+            feats = {
+                s: {
+                    "score": float(rng.uniform(-1.0, 1.0)),
+                    "inv_vol": float(rng.uniform(50.0, 300.0)),
+                    "ret_168h_pct": float(rng.uniform(-30.0, 30.0)),
+                    "of_dr": float(rng.uniform(-0.3, 0.3)),
+                    "close": float(rng.uniform(0.1, 200.0)),
+                }
+                for s in sub_syms
+            }
+            cur_l = list(rng.choice(sub_syms, size=4, replace=False))
+            rem = [s for s in sub_syms if s not in cur_l]
+            cur_s = list(rng.choice(rem, size=min(4, len(rem)), replace=False))
+            sel = select_rebalance_targets(feats, current_long_syms=cur_l, current_short_syms=cur_s)
+            self.assertTrue(sel["ready"])
+            l_set = set(sel["long_targets"].keys())
+            s_set = set(sel["short_targets"].keys())
+            self.assertEqual(len(l_set), 4)
+            self.assertEqual(len(s_set), 4)
+            self.assertTrue(l_set.isdisjoint(s_set))
+            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["long_targets"].values()), 30.0, delta=0.08)
+            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["short_targets"].values()), 30.0, delta=0.08)
+            for v in list(sel["long_targets"].values()) + list(sel["short_targets"].values()):
+                self.assertGreaterEqual(v["notional_usdt"], 5.49)
+
+    def test_unified_summary_bot4_exposure_and_upnl(self) -> None:
+        now_utc = datetime(2026, 12, 5, 0, 10, 0, tzinfo=timezone.utc)
+        now_ts = now_utc.timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sub in ("Data", "gold_1h/Data", "sp500_1d/Data", "ls_basket_12h/Data"):
+                (root / sub).mkdir(parents=True)
+            for hb in (
+                root / "Data" / "bot_heartbeat.json",
+                root / "gold_1h" / "Data" / "bot_heartbeat.json",
+                root / "sp500_1d" / "Data" / "bot_heartbeat.json",
+                root / "ls_basket_12h" / "Data" / "bot_heartbeat.json",
+            ):
+                hb.write_text(json.dumps({"timestamp": now_ts - 10, "mode": "DEMO"}), encoding="utf-8")
+            (root / "ls_basket_12h" / "Data" / "ls_state.json").write_text(json.dumps({
+                "positions": {
+                    "HYPE-USDT": {"side": "LONG", "qty": 1.0, "entry_price": 10.0, "last_price": 11.0, "notional_usdt": 11.0, "unrealized_pnl_usdt": 1.0},
+                    "TAO-USDT": {"side": "SHORT", "qty": 1.0, "entry_price": 10.0, "last_price": 9.5, "notional_usdt": 9.5, "unrealized_pnl_usdt": 0.5},
+                }
+            }), encoding="utf-8")
+
+            snap = collect_bingx_portfolio_snapshot(root, now_utc=now_utc, balance_override={"equity": 100.0, "available": 90.0})
+            exp = snap["bot4"]["exposure"]
+            self.assertAlmostEqual(exp["long_notional"], 11.0, places=2)
+            self.assertAlmostEqual(exp["short_notional"], 9.5, places=2)
+            self.assertAlmostEqual(exp["net_exposure"], 1.5, places=2)
+            self.assertAlmostEqual(exp["total_upnl"], 1.5, places=4)
+            msg = format_summary_message(snap)
+            self.assertIn("建玉: L `$11.0` / S `$9.5` (純差 `+1.5`)", msg)
+            self.assertIn("含み: `+1.50`", msg)
 
 
 if __name__ == "__main__":
