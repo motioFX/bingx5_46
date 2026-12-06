@@ -61,8 +61,8 @@ DYNAMIC_F7_LOCK: bool = True
 REBALANCE_UTC_HOURS: Tuple[int, ...] = (0, 12)
 REBALANCE_UTC_MINUTE: int = 5
 LOOP_POLL_SECONDS: int = 60
-HOURLY_REPORT_ENABLED: bool = True
-HOURLY_REPORT_JST_MINUTE: int = 1  # 毎時 :01 JST にポジション状況を Discord 通知
+HOURLY_REPORT_ENABLED: bool = False  # 毎時通知は unified_portfolio_summary.py --hourly へ一本化（--hourly-report で単発可）
+HOURLY_REPORT_JST_MINUTE: int = 1  # 単発・有効化時の送信分 (JST)
 
 # ---------------------------------------------------------------------------
 # Position Sizing, Costs & Safety Guards

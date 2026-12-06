@@ -122,6 +122,113 @@ class TestBingXUnifiedSummary(unittest.TestCase):
             self.assertIn("GOLD/DATA_ONLY", msg)
             self.assertIn("データ収集専用 (15m:3840本 / OF:1005h)", msg)
 
+    def test_hourly_4bot_with_live_reconcile_missing_and_orderflow_health(self) -> None:
+        import os
+
+        now_utc = datetime(2026, 12, 6, 10, 2, 0, tzinfo=timezone.utc)
+        now_ts = now_utc.timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Data" / "lake").mkdir(parents=True)
+            (root / "gold_1h" / "Data").mkdir(parents=True)
+            (root / "sp500_1d" / "Data").mkdir(parents=True)
+            (root / "ls_basket_12h" / "Data").mkdir(parents=True)
+
+            # Orderflow DB fresh (30s old)
+            of_db = root / "Data" / "lake" / "orderflow_lake.db"
+            of_db.write_bytes(b"sqlite")
+            os.utime(of_db, (now_ts - 30, now_ts - 30))
+
+            (root / "Data" / "bot_heartbeat.json").write_text(
+                json.dumps({"timestamp": now_ts - 10, "active_positions_count": 0, "pending_entry_count": 0}),
+                encoding="utf-8",
+            )
+            (root / "Data" / "market_state.json").write_text(
+                json.dumps({"overall_regime": "SELL", "regime_strength": {"score_pct": "-88.4%"}}),
+                encoding="utf-8",
+            )
+            (root / "Data" / "real_trades_history.json").write_text("[]", encoding="utf-8")
+
+            (root / "gold_1h" / "Data" / "bot_heartbeat.json").write_text(
+                json.dumps({"timestamp": now_ts - 15, "mode": "DEMO", "trend_dir": "long", "last_close": 3796.13, "atr_1d": 100.93}),
+                encoding="utf-8",
+            )
+            (root / "gold_1h" / "Data" / "state_gold.json").write_text(json.dumps({"position": None}), encoding="utf-8")
+            (root / "gold_1h" / "Data" / "trades_history.json").write_text("[]", encoding="utf-8")
+
+            (root / "sp500_1d" / "Data" / "bot_heartbeat.json").write_text(
+                json.dumps({"timestamp": now_ts - 20, "mode": "DEMO", "loss_streak": 0, "close": 7250.3, "ema100": 7504.1, "rsi2": 14.2}),
+                encoding="utf-8",
+            )
+            (root / "sp500_1d" / "Data" / "state_sp500.json").write_text(json.dumps({"position": None}), encoding="utf-8")
+            (root / "sp500_1d" / "Data" / "trades_history.json").write_text("[]", encoding="utf-8")
+
+            (root / "ls_basket_12h" / "Data" / "bot_heartbeat.json").write_text(
+                json.dumps({"timestamp": now_ts - 25, "mode": "DEMO"}),
+                encoding="utf-8",
+            )
+            (root / "ls_basket_12h" / "Data" / "ls_state.json").write_text(
+                json.dumps({
+                    "positions": {
+                        "HYPE-USDT": {"side": "LONG", "qty": 0.15, "entry_price": 58.63, "notional_usdt": 8.8},
+                        "TAO-USDT": {"side": "SHORT", "qty": 0.05, "entry_price": 138.28, "notional_usdt": 6.9},
+                        "TIA-USDT": {"side": "SHORT", "qty": 24.0, "entry_price": 0.2307, "notional_usdt": 5.5},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            (root / "ls_basket_12h" / "Data" / "trades_history.json").write_text("[]", encoding="utf-8")
+
+            # Live exchange has HYPE & TIA only (TAO disappeared / liquidated) + GOLD noise
+            live_pos = {
+                ("HYPE-USDT", "LONG"): {
+                    "symbol": "HYPE-USDT", "side": "LONG", "qty": 0.15,
+                    "entry_price": 58.63, "mark_price": 61.50, "unrealized_pnl": 0.4305, "isolated": True,
+                },
+                ("TIA-USDT", "SHORT"): {
+                    "symbol": "TIA-USDT", "side": "SHORT", "qty": 24.0,
+                    "entry_price": 0.2307, "mark_price": 0.2426, "unrealized_pnl": -0.2856, "isolated": False,
+                },
+                ("NCCOGOLD2USD-USDT", "LONG"): {
+                    "symbol": "NCCOGOLD2USD-USDT", "side": "LONG", "qty": 0.004,
+                    "entry_price": 3800.0, "mark_price": 3810.0, "unrealized_pnl": 0.04, "isolated": False,
+                },
+            }
+
+            snap = collect_bingx_portfolio_snapshot(
+                root,
+                now_utc=now_utc,
+                balance_override={"equity": 99991.37, "available": 99985.83},
+                positions_override=live_pos,
+            )
+            self.assertEqual(snap["alerts"], [])
+            self.assertTrue(snap["orderflow_collector"]["ok"])
+            self.assertEqual(snap["bot4"]["missing_legs"], ["TAO(S)"])
+            self.assertEqual(len(snap["bot4"]["rows"]), 2)
+
+            msg = format_summary_message(snap, hourly=True)
+            self.assertLess(len(msg), 1950)
+            self.assertIn("毎時 全4ボット統合ステータス", msg)
+            self.assertIn("地合い:SELL(-88.4%)", msg)
+            self.assertIn("傾向:long | 終値:$3796.13 | ATR1d:$100.9", msg)
+            self.assertIn("終値:$7250.3 | EMA100:$7504.1 | RSI2:14.2", msg)
+            self.assertIn("取引所側消滅検知: `TAO(S)`", msg)
+            self.assertIn("4号機銘柄", msg)
+            self.assertIn("CROSS", msg)
+            self.assertIn("ISO", msg)
+            self.assertNotIn("NCCOGOLD", msg)
+            self.assertIn("Orderflow コレクター", msg)
+
+            # Stale orderflow DB (20 min old) triggers alert
+            os.utime(of_db, (now_ts - 1200, now_ts - 1200))
+            snap_stale = collect_bingx_portfolio_snapshot(
+                root,
+                now_utc=now_utc,
+                balance_override={"equity": 99991.37, "available": 99985.83},
+                positions_override=live_pos,
+            )
+            self.assertIn("Orderflowコレクター", snap_stale["alerts"])
+
 
 if __name__ == "__main__":
     unittest.main()

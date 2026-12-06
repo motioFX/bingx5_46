@@ -355,7 +355,7 @@ Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11�
 - **安全ガード ＆ 死活監視・毎時通知**:
   - `ALLOW_LIVE_TRADING = False` / `BINGX_IS_LIVE = False` 二重物理ロック（VST デモ実 API 標準）。
   - 単銘柄 `-15%` 異常損切り（5 分間隔監視）・日次確定損失 CB `-$3.00 USDT`。
-  - **毎時ポジション状況 Discord 通知**: 毎時 `:01 JST` に実取引所ポジション（`GET /openApi/swap/v2/user/positions`）を Read-Only 照合し、L/S 保有銘柄一覧（建値・現在値・元本・含み損益・マージン方式）、合計含み損益、および取引所側消滅レッグ警告を 1 時間 1 回（重複抑止付き）で自動配信する（`--hourly-report` で即時単発配信可）。
+  - **全 4 ボット＋コレクター毎時統合 Discord 通知**: `unified_portfolio_summary.py --hourly --send`（Cron 毎時 `:02 JST`）により、1〜4 号機の稼働状態・最新指標・保有ポジション（4 号機は実取引所ポジション直接照合による明細テーブルおよび消滅レッグ警告付き）・Orderflow コレクター鮮度・7日/30日損益を 1 通の統合レポートとして毎時自動配信する（4 号機単体 `--hourly-report` は手動単発用）。
   - `ls_basket_12h/check_and_restart.sh`（5 分間隔 Cron）＋ `unified_portfolio_summary.py` 4 ボット合算通知。
 
 ---
