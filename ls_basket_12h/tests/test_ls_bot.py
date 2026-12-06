@@ -425,6 +425,96 @@ class TestBingXLSBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_hourly_position_report_dedup_missing_detection_and_isolation(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bot = BingXLSBot(
+                    mode="demo",
+                    is_air=False,
+                    dry_run=False,
+                    state_path=root / "ls_state.json",
+                    trades_path=root / "trades.json",
+                    heartbeat_path=root / "hb.json",
+                )
+                bot.state["positions"] = {
+                    "HYPE-USDT": {"side": "LONG", "qty": 0.15, "entry_price": 58.63, "notional_usdt": 8.8},
+                    "ZEC-USDT": {"side": "LONG", "qty": 0.007, "entry_price": 834.96, "notional_usdt": 5.8},
+                    "TAO-USDT": {"side": "SHORT", "qty": 0.05, "entry_price": 138.28, "notional_usdt": 6.9},
+                    "TIA-USDT": {"side": "SHORT", "qty": 24.0, "entry_price": 0.2307, "notional_usdt": 5.5},
+                }
+                bot.state["daily_realized_pnl"] = -0.23
+
+                sent_msgs: list[str] = []
+
+                def _fake_send(text: str, force_send: bool = False) -> bool:
+                    if force_send:
+                        sent_msgs.append(text)
+                        return True
+                    return False
+
+                bot.notifier.send = _fake_send  # type: ignore[method-assign]
+
+                async def _fake_legs():
+                    return {
+                        ("HYPE-USDT", "LONG"): {
+                            "symbol": "HYPE-USDT", "side": "LONG", "qty": 0.15,
+                            "entry_price": 58.63, "mark_price": 61.50, "unrealized_pnl": 0.4305, "isolated": True,
+                        },
+                        ("ZEC-USDT", "LONG"): {
+                            "symbol": "ZEC-USDT", "side": "LONG", "qty": 0.007,
+                            "entry_price": 834.96, "mark_price": 800.00, "unrealized_pnl": -0.2447, "isolated": False,
+                        },
+                        ("TIA-USDT", "SHORT"): {
+                            "symbol": "TIA-USDT", "side": "SHORT", "qty": 24.0,
+                            "entry_price": 0.2307, "mark_price": 0.2426, "unrealized_pnl": -0.2856, "isolated": False,
+                        },
+                        # External bot symbol must NEVER leak into Bot #4 report
+                        ("NCCOGOLD2USD-USDT", "LONG"): {
+                            "symbol": "NCCOGOLD2USD-USDT", "side": "LONG", "qty": 0.004,
+                            "entry_price": 3800.0, "mark_price": 3810.0, "unrealized_pnl": 0.04, "isolated": False,
+                        },
+                    }
+
+                bot.api.get_all_positions_by_leg = _fake_legs  # type: ignore[method-assign]
+
+                # 1) 19:00 JST (10:00 UTC) -> before minute 01, skipped
+                t_1900 = datetime(2026, 12, 6, 10, 0, 30, tzinfo=timezone.utc)
+                r0 = await bot.maybe_send_hourly_status_report(now_utc=t_1900)
+                self.assertFalse(r0["sent"])
+                self.assertEqual(r0["reason"], "before_minute")
+                self.assertEqual(len(sent_msgs), 0)
+
+                # 2) 19:01 JST (10:01 UTC) -> sent once with live table + TAO missing alert + GOLD excluded
+                t_1901 = datetime(2026, 12, 6, 10, 1, 5, tzinfo=timezone.utc)
+                r1 = await bot.maybe_send_hourly_status_report(now_utc=t_1901)
+                self.assertTrue(r1["sent"])
+                self.assertEqual(len(sent_msgs), 1)
+                msg = sent_msgs[0]
+                self.assertIn("19:01 JST", msg)
+                self.assertIn("L:2", msg)
+                self.assertIn("S:1", msg)
+                self.assertIn("取引所側消滅検知: `TAO(S)`", msg)
+                self.assertIn("ISO", msg)
+                self.assertIn("CROSS", msg)
+                self.assertNotIn("NCCOGOLD", msg)
+                self.assertIn("21:05 JST", msg)
+
+                # 3) Same hour 19:35 JST -> deduplicated
+                t_1935 = datetime(2026, 12, 6, 10, 35, 0, tzinfo=timezone.utc)
+                r2 = await bot.maybe_send_hourly_status_report(now_utc=t_1935)
+                self.assertFalse(r2["sent"])
+                self.assertEqual(r2["reason"], "already_sent")
+                self.assertEqual(len(sent_msgs), 1)
+
+                # 4) Next hour 20:01 JST -> sent again
+                t_2001 = datetime(2026, 12, 6, 11, 1, 10, tzinfo=timezone.utc)
+                r3 = await bot.maybe_send_hourly_status_report(now_utc=t_2001)
+                self.assertTrue(r3["sent"])
+                self.assertEqual(len(sent_msgs), 2)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

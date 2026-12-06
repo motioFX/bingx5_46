@@ -114,6 +114,29 @@ def current_rebalance_slot_id(now_utc: datetime) -> Optional[str]:
     return f"{now_utc.strftime('%Y-%m-%d')}T{slot_hr:02d}"
 
 
+def _fmt_px(px: float) -> str:
+    v = float(px or 0.0)
+    if v <= 0.0:
+        return "-"
+    if v >= 100.0:
+        return f"{v:.2f}"
+    if v >= 10.0:
+        return f"{v:.3f}"
+    if v >= 0.5:
+        return f"{v:.4f}"
+    return f"{v:.5f}"
+
+
+def _next_rebalance_jst_label(now_jst: datetime) -> str:
+    """Return next 12h rebalance time label in JST (09:05 or 21:05 JST)."""
+    mins = now_jst.hour * 60 + now_jst.minute
+    if mins < (9 * 60 + cfg.REBALANCE_UTC_MINUTE):
+        return f"09:{cfg.REBALANCE_UTC_MINUTE:02d} JST"
+    if mins < (21 * 60 + cfg.REBALANCE_UTC_MINUTE):
+        return f"21:{cfg.REBALANCE_UTC_MINUTE:02d} JST"
+    return f"翌09:{cfg.REBALANCE_UTC_MINUTE:02d} JST"
+
+
 class BingXLSBot:
     """Independent 4th Bot: 12h Cross-Sectional Altcoin L/S Basket."""
 
@@ -154,6 +177,7 @@ class BingXLSBot:
             "slot_last_retry_ts": 0.0,
             "daily_cb_day": "",
             "daily_realized_pnl": 0.0,
+            "last_hourly_report_hour_jst": "",
             "positions": {},  # {SYMBOL: {side, qty, entry_price, notional_usdt, opened_at_jst, score}}
             "active_symbols": [],
         }
@@ -621,6 +645,143 @@ class BingXLSBot:
             "avg_slippage_bps": avg_slip,
         }
 
+    def format_hourly_position_report(
+        self,
+        now_utc: datetime,
+        ex_legs: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
+    ) -> str:
+        """Format 1-hour Discord position status report using live exchange legs (with safe cache fallback)."""
+        now_jst = now_utc.astimezone(JST)
+        owned_pos = self.state.get("positions") or {}
+        use_live = (not self.is_air) and (ex_legs is not None)
+
+        rows: List[Dict[str, Any]] = []
+        missing_legs: List[str] = []
+        l_cnt, s_cnt = 0, 0
+        l_not, s_not = 0.0, 0.0
+        l_upnl, s_upnl = 0.0, 0.0
+
+        for sym, pos in sorted(owned_pos.items()):
+            su = str(sym).upper()
+            side = str(pos.get("side", "LONG")).upper()
+            if use_live:
+                ex = (ex_legs or {}).get((su, side))
+                if not ex:
+                    missing_legs.append(f"{su.replace('-USDT', '')}({side[0]})")
+                    continue
+                qty = float(ex.get("qty", 0.0) or 0.0)
+                epx = float(ex.get("entry_price") or pos.get("entry_price") or 0.0)
+                mpx = float(ex.get("mark_price") or pos.get("last_price") or epx or 0.0)
+                upnl = float(ex.get("unrealized_pnl", 0.0) or 0.0)
+                notional = qty * mpx if (qty > 0.0 and mpx > 0.0) else float(pos.get("notional_usdt", 0.0) or 0.0)
+                iso = ex.get("isolated")
+                margin_lbl = "ISO" if iso is True else ("CROSS" if iso is False else "-")
+            else:
+                qty = float(pos.get("qty", 0.0) or 0.0)
+                epx = float(pos.get("entry_price", 0.0) or 0.0)
+                mpx = float(pos.get("last_price") or epx or 0.0)
+                notional = float(pos.get("notional_usdt") or (qty * mpx))
+                raw_u = pos.get("unrealized_pnl_usdt")
+                if raw_u is not None:
+                    upnl = float(raw_u)
+                elif qty > 0.0 and epx > 0.0 and mpx > 0.0:
+                    upnl = ((mpx - epx) * qty) if side == "LONG" else ((epx - mpx) * qty)
+                else:
+                    upnl = 0.0
+                margin_lbl = "AIR" if self.is_air else "-"
+
+            if side == "LONG":
+                l_cnt += 1
+                l_not += notional
+                l_upnl += upnl
+            else:
+                s_cnt += 1
+                s_not += notional
+                s_upnl += upnl
+
+            rows.append({
+                "ticker": su.replace("-USDT", ""),
+                "side": side,
+                "entry": epx,
+                "mark": mpx,
+                "notional": notional,
+                "upnl": upnl,
+                "margin": margin_lbl,
+            })
+
+        rows.sort(key=lambda r: (0 if r["side"] == "LONG" else 1, r["ticker"]))
+        tot_upnl = l_upnl + s_upnl
+        net_not = l_not - s_not
+        daily_real = float(self.state.get("daily_realized_pnl", 0.0) or 0.0)
+        next_reb = _next_rebalance_jst_label(now_jst)
+        src_tag = "" if (use_live or self.is_air) else " (キャッシュ参照)"
+
+        lines = [
+            f"⏰ **【4号機 L/S 毎時ポジション状況 ({now_jst.strftime('%H:%M')} JST)】**{src_tag}",
+        ]
+        if rows:
+            lines.append(
+                f"📊 実保有: `L:{l_cnt} (${l_not:.1f} / {l_upnl:+.2f})` / "
+                f"`S:{s_cnt} (${s_not:.1f} / {s_upnl:+.2f})` | 純差: `${net_not:+.1f}`"
+            )
+            lines.append(
+                f"💰 含み損益: **`{tot_upnl:+.2f} USDT`** | 当日確定(UTC): `{daily_real:+.2f} USDT` | 次回リバランス: `{next_reb}`"
+            )
+        else:
+            lines.append(
+                f"📊 実保有: **ノーポジ** (`0L / 0S`) | 当日確定(UTC): `{daily_real:+.2f} USDT` | 次回リバランス: `{next_reb}`"
+            )
+
+        if missing_legs:
+            lines.append(f"⚠️ 取引所側消滅検知: `{', '.join(missing_legs)}` (次回リバランスで自動同期)")
+
+        if rows:
+            lines.append("```text")
+            lines.append(f"{'銘柄':<8} {'方向':<5} {'建値':>8} {'現在値':>8} {'元本':>6} {'含み':>7} {'方式':<5}")
+            lines.append("─" * 54)
+            for r in rows:
+                lines.append(
+                    f"{r['ticker']:<8} {r['side']:<5} {_fmt_px(r['entry']):>8} {_fmt_px(r['mark']):>8} "
+                    f"${r['notional']:>5.1f} {r['upnl']:>+7.3f} {r['margin']:<5}"
+                )
+            lines.append("```")
+
+        return "\n".join(lines)
+
+    async def maybe_send_hourly_status_report(
+        self,
+        now_utc: Optional[datetime] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Send 1-hour Discord position status report at HH:01 JST (once per JST hour)."""
+        if (not force) and (not bool(getattr(cfg, "HOURLY_REPORT_ENABLED", True))):
+            return {"sent": False, "reason": "disabled"}
+
+        now = now_utc or datetime.now(timezone.utc)
+        now_jst = now.astimezone(JST)
+        hour_key = now_jst.strftime("%Y-%m-%d %H")
+        target_min = int(getattr(cfg, "HOURLY_REPORT_JST_MINUTE", 1))
+
+        if not force:
+            if now_jst.minute < target_min:
+                return {"sent": False, "reason": "before_minute"}
+            if str(self.state.get("last_hourly_report_hour_jst", "")) == hour_key:
+                return {"sent": False, "reason": "already_sent"}
+
+        ex_legs: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None
+        if not self.is_air:
+            try:
+                ex_legs = await self.api.get_all_positions_by_leg()
+            except Exception as exc:
+                print(f"[BingX LS Hourly Report Warning] position fetch failed: {exc}")
+                ex_legs = None
+
+        msg = self.format_hourly_position_report(now, ex_legs=ex_legs)
+        sent = self.notifier.send(msg, force_send=True)
+        self.state["last_hourly_report_hour_jst"] = hour_key
+        self._save_state()
+        return {"sent": bool(sent), "hour_key": hour_key, "message": msg}
+
     async def run_forever(self) -> None:
         cross_note = "AIR"
         if (not self.is_air) and (not self.dry_run):
@@ -644,6 +805,7 @@ class BingXLSBot:
                     await self.check_emergency_stops()
                     last_emg_ts = now_ts
                 await self.run_rebalance_cycle(force=False)
+                await self.maybe_send_hourly_status_report()
                 self._write_heartbeat("RUNNING")
             except Exception as exc:
                 print(f"[BingX LS Bot Loop Error] {exc}")
@@ -657,9 +819,12 @@ async def _async_main() -> None:
     mode = "live" if ("--live" in sys.argv and cfg.ALLOW_LIVE_TRADING) else "demo"
     once = ("--once" in sys.argv) or dry_run
     force = "--force-rebalance" in sys.argv
+    hourly_only = "--hourly-report" in sys.argv
 
     bot = BingXLSBot(mode=mode, is_air=is_air, dry_run=dry_run)
-    if once:
+    if hourly_only:
+        await bot.maybe_send_hourly_status_report(force=True)
+    elif once:
         await bot.run_rebalance_cycle(force=(force or dry_run or is_air))
     else:
         await bot.run_forever()

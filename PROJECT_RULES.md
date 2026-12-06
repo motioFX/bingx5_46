@@ -352,9 +352,10 @@ Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11�
 - **1 号機 (F7) との双方向「動的排他ロック」規約**:
   - 4 号機はリバランス直前に 1 号機保有・待機銘柄を動的除外 (`DYNAMIC_F7_LOCK = True`) し、残余銘柄から 4L/4S を選定する。
   - 1 号機は `symbol_universe.is_ls_basket_active_symbol()` により 4 号機保有銘柄（`ls_basket_12h/Data/ls_state.json`）を口座監査・一括決済・新規エントリーから完全非干渉除外する（方向性 2 枠共有カウントには算入しない）。
-- **安全ガード ＆ 死活監視**:
+- **安全ガード ＆ 死活監視・毎時通知**:
   - `ALLOW_LIVE_TRADING = False` / `BINGX_IS_LIVE = False` 二重物理ロック（VST デモ実 API 標準）。
   - 単銘柄 `-15%` 異常損切り（5 分間隔監視）・日次確定損失 CB `-$3.00 USDT`。
+  - **毎時ポジション状況 Discord 通知**: 毎時 `:01 JST` に実取引所ポジション（`GET /openApi/swap/v2/user/positions`）を Read-Only 照合し、L/S 保有銘柄一覧（建値・現在値・元本・含み損益・マージン方式）、合計含み損益、および取引所側消滅レッグ警告を 1 時間 1 回（重複抑止付き）で自動配信する（`--hourly-report` で即時単発配信可）。
   - `ls_basket_12h/check_and_restart.sh`（5 分間隔 Cron）＋ `unified_portfolio_summary.py` 4 ボット合算通知。
 
 ---

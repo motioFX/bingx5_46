@@ -294,13 +294,20 @@ class BingXLSAPI:
             pside = str(p.get("positionSide", "")).upper()
             side = pside if pside in ("LONG", "SHORT") else ("LONG" if amt > 0 else "SHORT")
             avg_px = float(p.get("avgPrice") or p.get("entryPrice") or 0.0)
+            mark_px = float(p.get("markPrice") or 0.0)
             upnl = float(p.get("unrealizedProfit", 0.0) or 0.0)
+            liq_px = float(p.get("liquidationPrice") or 0.0)
+            iso_val = p.get("isolated")
+            isolated = bool(iso_val) if iso_val is not None else None
             out[(sym, side)] = {
                 "symbol": sym,
                 "side": side,
                 "qty": abs(amt),
                 "entry_price": avg_px,
+                "mark_price": mark_px,
                 "unrealized_pnl": upnl,
+                "liquidation_price": liq_px,
+                "isolated": isolated,
             }
         return out
 
