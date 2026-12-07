@@ -12,6 +12,7 @@ bingx5_46 統一銘柄ユニバース定義 (Single Source of Truth)
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set
 
@@ -97,8 +98,11 @@ def is_external_bot_symbol(symbol: str) -> bool:
     return norm in EXTERNAL_BOT_SYMBOLS
 
 
-def get_ls_basket_active_symbols(state_path: Optional[Path] = None) -> Set[str]:
-    """4号機 (ls_basket_12h) が現在保有中のアルト銘柄集合を読み取り専用で返す（動的排他ロック）。"""
+def get_ls_basket_active_symbols(
+    state_path: Optional[Path] = None,
+    pending_ttl_sec: float = 600.0,
+) -> Set[str]:
+    """4号機 (ls_basket_12h) が現在保有中または新規発注予約中のアルト銘柄集合を読み取り専用で返す（動的排他ロック）。"""
     path = state_path or (Path(__file__).resolve().parent / "ls_basket_12h" / "Data" / "ls_state.json")
     if not path.exists():
         return set()
@@ -117,6 +121,16 @@ def get_ls_basket_active_symbols(state_path: Optional[Path] = None) -> Set[str]:
                 ns = normalize_symbol(str(s))
                 if ns:
                     out.add(ns)
+        # 4号機が新規エントリー発注前に書き込む予約ロック（TOCTOU 防止）。
+        # 万一の異常終了による永久ロックを防ぐため、pending_ttl_sec を超えた古い予約は無視する。
+        pending_syms = data.get("pending_symbols") or []
+        if pending_syms:
+            upd_ts = float(data.get("pending_symbols_updated_at") or 0.0)
+            if upd_ts <= 0.0 or (time.time() - upd_ts) <= float(pending_ttl_sec):
+                for s in pending_syms:
+                    ns = normalize_symbol(str(s))
+                    if ns:
+                        out.add(ns)
         return out
     except Exception:
         return set()

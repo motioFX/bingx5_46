@@ -3219,6 +3219,21 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
 
         for sym, api in list(symbol_apis.items()):
             try:
+                # 4号機 (ls_basket_12h) が保有中・発注予約中の銘柄には一切干渉しない（注文取消・SL誤配置・外部決済誤認の完全遮断）
+                if is_ls_basket_active_symbol(sym):
+                    if sym in tracked_active_positions or sym in missing_position_counts:
+                        tracked_active_positions.discard(sym)
+                        missing_position_counts.pop(sym, None)
+                        scale_in_states.pop(sym, None)
+                        save_scale_in_states(scale_in_states)
+                        trailing_tp_states.pop(sym, None)
+                        save_trailing_tp_states(trailing_tp_states)
+                        discord.print_log(
+                            f"🔒 [{sym}] 4号機(L/S)所有銘柄のため1号機の内部追跡のみ静かに解除しました（取引所注文・建玉へは非干渉）。",
+                            level="debug",
+                        )
+                    continue
+
                 pos = cached_positions_map.get(sym, {
                     'buy': 0.0, 'sell': 0.0, 'buy_pos': 0.0, 'sell_pos': 0.0, 'profit': 0.0, 'pos_count': 0.0
                 })
@@ -3449,7 +3464,11 @@ async def start(mode: str = 'demo', max_lot: float = 10.0, interval: str = '60')
                             cur_ins_px = float(scale_state_cur.get("protective_sl_price", 0.0) or 0.0)
                             cur_ins_oid = scale_state_cur.get("protective_sl_order_id")
                             fail_ts = float(scale_state_cur.get("protective_sl_fail_ts", 0.0) or 0.0)
-                            if should_update_insurance_stop(side_str_ins, cur_ins_px, ins_cand_px) and (time.time() - fail_ts) >= 120.0:
+                            if (
+                                not is_ls_basket_active_symbol(sym)
+                                and should_update_insurance_stop(side_str_ins, cur_ins_px, ins_cand_px)
+                                and (time.time() - fail_ts) >= 120.0
+                            ):
                                 new_oid = await api.sync_protective_stop_order(
                                     side_str_ins, pos_qty, ins_cand_px, prev_order_id=cur_ins_oid
                                 )

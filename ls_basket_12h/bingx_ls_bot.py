@@ -180,6 +180,8 @@ class BingXLSBot:
             "last_hourly_report_hour_jst": "",
             "positions": {},  # {SYMBOL: {side, qty, entry_price, notional_usdt, opened_at_jst, score}}
             "active_symbols": [],
+            "pending_symbols": [],
+            "pending_symbols_updated_at": 0.0,
         }
         loaded = _load_json(self.state_path, default_state)
         if not isinstance(loaded, dict):
@@ -326,10 +328,11 @@ class BingXLSBot:
                 owned[sym]["side"] = str(ep["side"]).upper()
                 if "unrealized_pnl" in ep:
                     owned[sym]["unrealized_pnl_usdt"] = round(float(ep["unrealized_pnl"]), 4)
+        if ext_notes:
+            self._save_trades()
         self.state["positions"] = owned
         self._save_state()
         if ext_notes:
-            self._save_trades()
             self.notifier.send(f"⚠️ 取引所側で既に決済済みのレッグを同期・記録: {', '.join(ext_notes)}", force_send=True)
         return ex_pos
 
@@ -367,12 +370,13 @@ class BingXLSBot:
                     )
                     pos_map.pop(sym, None)
                     triggered.append(f"{sym}({side}, {ret*100:+.1f}%, Net {net:+.2f})")
+        if triggered:
+            self._save_trades()
         if triggered or marked_any:
             self.state["positions"] = pos_map
             self._save_state()
             self._write_heartbeat("EMERGENCY_SL" if triggered else "RUNNING")
         if triggered:
-            self._save_trades()
             self.notifier.send(f"🚨 異常損切り発動 (-15%): {', '.join(triggered)}", force_send=True)
 
     async def run_rebalance_cycle(self, force: bool = False) -> Dict[str, Any]:
@@ -487,111 +491,141 @@ class BingXLSBot:
             if not self.is_air:
                 await asyncio.sleep(0.4)
 
-        # Save state immediately after closes so Bot #1 sees freed symbols cleanly
+        # Save trades BEFORE saving state (Write-Before-Release invariant so Bot #1 income sync sees Bot #4 closes first)
+        self._save_trades()
         self.state["positions"] = owned_pos
+
+        # Reserve all planned OPEN symbols BEFORE sending any exchange order to prevent Bot #1 TOCTOU hijacking
+        pending_open_syms: Set[str] = {
+            str(act["symbol"]).upper()
+            for act in plan["opens"]
+            if str(act["symbol"]).upper() not in close_failed_syms
+        }
+        self.state["pending_symbols"] = sorted(pending_open_syms)
+        self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
         self._save_state()
 
         # 4) Execute Phase 2: OPEN new legs (skip close-failed SIDE_FLIP legs & re-check Bot #1 lock against TOCTOU)
         opened_notes: List[str] = []
         open_failed_syms: Set[str] = set()
-        for act in plan["opens"]:
-            sym = act["symbol"]
-            side = act["side"]
-            if sym in close_failed_syms:
-                open_failed_syms.add(sym)
-                self.notifier.send(f"⚠️ クローズ未完了のため {sym}({side}) の新規発注をスキップ", force_send=True)
-                continue
-            if cfg.DYNAMIC_F7_LOCK:
-                fresh_locked = collect_bot1_locked_symbols(
-                    exchange_positions=ex_pos,
-                    bot4_owned_symbols=set(owned_pos.keys()),
-                )
-                if sym in fresh_locked:
-                    self.notifier.send(f"🔒 [{sym}] リバランス中の1号機(F7)新規取得を検知したため発注回避", force_send=True)
-                    continue
-            ref_px = float(act["close"])
-            spec = self.api.get_spec(sym)
-            qty = compute_qty_for_notional(ref_px, float(act["notional_usdt"]), spec)
-            if qty <= 0.0:
-                continue
-            res = await self.api.place_entry_order(sym, side, qty, ref_px, market_fallback=True)
-            if res.get("ok"):
-                fpx = float(res.get("fill_price") or ref_px)
-                fqty = float(res.get("qty") or qty)
-                otype = str(res.get("order_type") or "")
-                oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                if otype:
-                    exec_order_types.append(otype)
-                slippages_bps.append(oslip)
-                owned_pos[sym] = {
-                    "side": side,
-                    "qty": fqty,
-                    "entry_price": fpx,
-                    "last_price": fpx,
-                    "notional_usdt": round(fpx * fqty, 2),
-                    "unrealized_pnl_usdt": 0.0,
-                    "score": act["score"],
-                    "entry_order_type": otype,
-                    "entry_slippage_bps": round(oslip, 2),
-                    "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
-                }
-                opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
-            else:
-                open_failed_syms.add(sym)
-                self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
-            if not self.is_air:
-                await asyncio.sleep(0.4)
-
-        # 5) Execute Phase 3: RESIZE held legs if weight drifted >= threshold
         resized_notes: List[str] = []
-        for act in plan["resizes"]:
-            sym = act["symbol"]
-            pos = owned_pos.get(sym)
-            if not pos:
-                continue
-            side = act["side"]
-            delta = float(act["delta_notional"])
-            ref_px = float(act["close"])
-            spec = self.api.get_spec(sym)
-            if delta > 0.0:
-                add_qty = compute_qty_for_notional(ref_px, delta, spec)
-                if add_qty > 0.0 and (add_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
-                    res = await self.api.place_entry_order(sym, side, add_qty, ref_px, market_fallback=True)
-                    if res.get("ok"):
-                        fpx = float(res.get("fill_price") or ref_px)
-                        fqty = float(res.get("qty") or add_qty)
-                        otype = str(res.get("order_type") or "")
-                        oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                        if otype:
-                            exec_order_types.append(otype)
-                        slippages_bps.append(oslip)
-                        old_qty = float(pos["qty"])
-                        old_epx = float(pos["entry_price"])
-                        new_qty = old_qty + fqty
-                        pos["entry_price"] = (old_epx * old_qty + fpx * fqty) / new_qty if new_qty > 0 else fpx
-                        pos["qty"] = new_qty
-                        pos["notional_usdt"] = round(new_qty * ref_px, 2)
-                        resized_notes.append(f"{sym.replace('-USDT','')}(+${fqty*fpx:.1f})")
-            elif delta < 0.0:
-                red_usdt = abs(delta)
-                red_qty = compute_qty_for_notional(ref_px, red_usdt, spec)
-                cur_qty = float(pos["qty"])
-                if 0.0 < red_qty < cur_qty * 0.85 and (red_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
-                    res = await self.api.close_position_market(sym, side, red_qty, ref_px)
-                    if res.get("ok"):
-                        fpx = float(res.get("fill_price") or ref_px)
-                        oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                        slippages_bps.append(oslip)
-                        partial_pos = dict(pos, qty=red_qty)
-                        net = self._record_closed_leg(
-                            sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc, exit_slippage_bps=oslip,
-                        )
-                        realized_sum += net
-                        pos["qty"] = cur_qty - red_qty
-                        pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
-                        resized_notes.append(f"{sym.replace('-USDT','')}(-${red_qty*fpx:.1f})")
-            if not self.is_air:
-                await asyncio.sleep(0.4)
+        try:
+            for act in plan["opens"]:
+                sym = act["symbol"]
+                side = act["side"]
+                if sym in close_failed_syms:
+                    open_failed_syms.add(sym)
+                    self.notifier.send(f"⚠️ クローズ未完了のため {sym}({side}) の新規発注をスキップ", force_send=True)
+                    continue
+                if cfg.DYNAMIC_F7_LOCK:
+                    fresh_locked = collect_bot1_locked_symbols(
+                        exchange_positions=ex_pos,
+                        bot4_owned_symbols=set(owned_pos.keys()),
+                    )
+                    if sym in fresh_locked:
+                        pending_open_syms.discard(sym.upper())
+                        self.state["pending_symbols"] = sorted(pending_open_syms)
+                        self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
+                        self._save_state()
+                        self.notifier.send(f"🔒 [{sym}] リバランス中の1号機(F7)新規取得を検知したため発注回避", force_send=True)
+                        continue
+                ref_px = float(act["close"])
+                spec = self.api.get_spec(sym)
+                qty = compute_qty_for_notional(ref_px, float(act["notional_usdt"]), spec)
+                if qty <= 0.0:
+                    pending_open_syms.discard(sym.upper())
+                    self.state["pending_symbols"] = sorted(pending_open_syms)
+                    self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
+                    self._save_state()
+                    continue
+                res = await self.api.place_entry_order(sym, side, qty, ref_px, market_fallback=True)
+                if res.get("ok"):
+                    fpx = float(res.get("fill_price") or ref_px)
+                    fqty = float(res.get("qty") or qty)
+                    otype = str(res.get("order_type") or "")
+                    oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                    if otype:
+                        exec_order_types.append(otype)
+                    slippages_bps.append(oslip)
+                    owned_pos[sym] = {
+                        "side": side,
+                        "qty": fqty,
+                        "entry_price": fpx,
+                        "last_price": fpx,
+                        "notional_usdt": round(fpx * fqty, 2),
+                        "unrealized_pnl_usdt": 0.0,
+                        "score": act["score"],
+                        "entry_order_type": otype,
+                        "entry_slippage_bps": round(oslip, 2),
+                        "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
+                else:
+                    open_failed_syms.add(sym)
+                    self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
+                pending_open_syms.discard(sym.upper())
+                self.state["positions"] = owned_pos
+                self.state["pending_symbols"] = sorted(pending_open_syms)
+                self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
+                self._save_state()
+                if not self.is_air:
+                    await asyncio.sleep(0.4)
+
+            # 5) Execute Phase 3: RESIZE held legs if weight drifted >= threshold
+            for act in plan["resizes"]:
+                sym = act["symbol"]
+                pos = owned_pos.get(sym)
+                if not pos:
+                    continue
+                side = act["side"]
+                delta = float(act["delta_notional"])
+                ref_px = float(act["close"])
+                spec = self.api.get_spec(sym)
+                if delta > 0.0:
+                    add_qty = compute_qty_for_notional(ref_px, delta, spec)
+                    if add_qty > 0.0 and (add_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
+                        res = await self.api.place_entry_order(sym, side, add_qty, ref_px, market_fallback=True)
+                        if res.get("ok"):
+                            fpx = float(res.get("fill_price") or ref_px)
+                            fqty = float(res.get("qty") or add_qty)
+                            otype = str(res.get("order_type") or "")
+                            oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                            if otype:
+                                exec_order_types.append(otype)
+                            slippages_bps.append(oslip)
+                            old_qty = float(pos["qty"])
+                            old_epx = float(pos["entry_price"])
+                            new_qty = old_qty + fqty
+                            pos["entry_price"] = (old_epx * old_qty + fpx * fqty) / new_qty if new_qty > 0 else fpx
+                            pos["qty"] = new_qty
+                            pos["notional_usdt"] = round(new_qty * ref_px, 2)
+                            resized_notes.append(f"{sym.replace('-USDT','')}(+${fqty*fpx:.1f})")
+                elif delta < 0.0:
+                    red_usdt = abs(delta)
+                    red_qty = compute_qty_for_notional(ref_px, red_usdt, spec)
+                    cur_qty = float(pos["qty"])
+                    if 0.0 < red_qty < cur_qty * 0.85 and (red_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
+                        res = await self.api.close_position_market(sym, side, red_qty, ref_px)
+                        if res.get("ok"):
+                            fpx = float(res.get("fill_price") or ref_px)
+                            oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                            slippages_bps.append(oslip)
+                            partial_pos = dict(pos, qty=red_qty)
+                            net = self._record_closed_leg(
+                                sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc, exit_slippage_bps=oslip,
+                            )
+                            realized_sum += net
+                            pos["qty"] = cur_qty - red_qty
+                            pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
+                            resized_notes.append(f"{sym.replace('-USDT','')}(-${red_qty*fpx:.1f})")
+                            self._save_trades()
+                if not self.is_air:
+                    await asyncio.sleep(0.4)
+        finally:
+            self.state["pending_symbols"] = []
+            self.state["pending_symbols_updated_at"] = 0.0
+            self.state["positions"] = owned_pos
+            self._save_state()
 
         has_failures = bool(close_failed_syms or open_failed_syms)
         self.state["positions"] = owned_pos

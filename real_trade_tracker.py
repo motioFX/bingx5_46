@@ -10,7 +10,7 @@ import os
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
-from symbol_universe import is_external_bot_symbol
+from symbol_universe import is_external_bot_symbol, is_ls_basket_active_symbol, normalize_symbol
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -45,6 +45,98 @@ MONTHLY_STATE_FILE = DATA_DIR / "last_monthly_report_sent.json"
 DAILY_14D_REPORT_STATE_FILE = DATA_DIR / "last_daily_14d_report_sent.json"
 DAILY_14D_CHART_FILE = DATA_DIR / "daily_14d_bt_vs_live.png"
 CHARTS_DIR = DATA_DIR / "charts"
+LS_BASKET_TRADES_FILE = BASE_DIR / "ls_basket_12h" / "Data" / "trades_history.json"
+_JST_TZ = timezone(timedelta(hours=9))
+
+
+def _parse_jst_timestamp_sec(raw: Any) -> Optional[float]:
+    """4号機の JST 日時文字列 (例: '2026-12-06 21:05:01') または ISO 文字列を UTC 秒に変換する。"""
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_JST_TZ)
+        return dt.astimezone(timezone.utc).timestamp()
+    except Exception:
+        ts = _parse_utc_timestamp(s)
+        return ts.timestamp() if ts is not None else None
+
+
+def load_ls_basket_trades(ls_trades_file: Optional[Path] = None) -> list:
+    """4号機 (ls_basket_12h) の確定決済履歴を読み取り専用で返す（1号機履歴への二重計上防止用）。"""
+    path = ls_trades_file or LS_BASKET_TRADES_FILE
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def is_ls_basket_trade_match(
+    symbol: str,
+    side: str,
+    ts_sec: float,
+    gross_pnl: float,
+    net_pnl: float,
+    ls_trades: list,
+    max_time_diff_sec: float = 900.0,
+    max_pnl_diff_usd: float = 0.50,
+) -> bool:
+    """取引所 income / API自動同期行が 4号機 (ls_basket_12h) の決済に該当するか判定する。"""
+    if not ls_trades:
+        return False
+    norm_sym = normalize_symbol(symbol)
+    side_u = str(side or "").strip().upper()
+    if not norm_sym:
+        return False
+    for rec in ls_trades:
+        if not isinstance(rec, dict):
+            continue
+        if normalize_symbol(str(rec.get("symbol", ""))) != norm_sym:
+            continue
+        rec_side = str(rec.get("side", "")).strip().upper()
+        if side_u and rec_side and rec_side != side_u:
+            continue
+        closed_sec = _parse_jst_timestamp_sec(rec.get("closed_at_jst"))
+        opened_sec = _parse_jst_timestamp_sec(rec.get("opened_at_jst"))
+        if closed_sec is None:
+            continue
+        rec_gross = float(rec.get("gross_pnl_usdt", 0.0) or 0.0)
+        rec_net = float(rec.get("est_net_pnl_usdt", rec_gross) or 0.0)
+        pnl_diff = min(
+            abs(float(gross_pnl) - rec_gross),
+            abs(float(net_pnl) - rec_net),
+            abs(float(net_pnl) - rec_gross),
+            abs(float(gross_pnl) - rec_net),
+        )
+        if pnl_diff > max_pnl_diff_usd:
+            continue
+        reason_u = str(rec.get("reason", "")).strip().upper()
+        if abs(float(ts_sec) - closed_sec) <= max_time_diff_sec:
+            return True
+        # 4号機の EXTERNAL_CLOSE は次回の 12h リバランス時に遅延記録されるため、保有区間全体で照合する
+        if reason_u == "EXTERNAL_CLOSE" and opened_sec is not None:
+            if (opened_sec - 60.0) <= float(ts_sec) <= (closed_sec + max_time_diff_sec):
+                return True
+    return False
+
+
+def _is_api_synced_external_close_record(rec: Dict[str, Any]) -> bool:
+    """1号機自身の正規決済ではなく、取引所APIから外部決済として自動追記された行か判定する。"""
+    if not isinstance(rec, dict):
+        return False
+    if str(rec.get("action", "")).upper() != "CLOSE":
+        return False
+    note = str(rec.get("note", ""))
+    return ("取引所API直接取得決済" in note) or (
+        float(rec.get("price", 0.0) or 0.0) == 0.0 and float(rec.get("qty", 0.0) or 0.0) == 0.0
+    )
 
 
 def load_real_trades(include_external_bots: bool = False):
@@ -812,19 +904,49 @@ async def sync_real_trades_from_bingx_api(mode: str = 'demo') -> int:
         if not raw_data:
             return 0
 
-        enriched_pnls = [
-            item for item in attach_bingx_income_fees(raw_data)
-            if not is_external_bot_symbol(str(item.get("symbol", "")))
-        ]
+        ls_trades = load_ls_basket_trades()
+
+        enriched_pnls = []
+        ls_income_skipped = 0
+        for item in attach_bingx_income_fees(raw_data):
+            sym_i = str(item.get("symbol", ""))
+            if is_external_bot_symbol(sym_i):
+                continue
+            info_i = str(item.get("info", "")).lower()
+            side_i = "SHORT" if "short" in info_i else ("LONG" if "long" in info_i else "")
+            t_sec_i = float(item.get("time", 0) or 0) / 1000.0
+            g_i = float(item.get("gross_pnl", item.get("income", 0.0)) or 0.0)
+            n_i = float(item.get("net_pnl", g_i) or 0.0) if has_fee_feed else g_i
+            if is_ls_basket_trade_match(sym_i, side_i, t_sec_i, g_i, n_i, ls_trades):
+                ls_income_skipped += 1
+                continue
+            enriched_pnls.append(item)
 
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         raw_trades = load_real_trades(include_external_bots=True)
-        trades = [
-            t for t in raw_trades
-            if not is_external_bot_symbol(str((t or {}).get("symbol", "")))
-        ]
+        trades = []
+        for t in raw_trades:
+            if is_external_bot_symbol(str((t or {}).get("symbol", ""))):
+                continue
+            if _is_api_synced_external_close_record(t):
+                t_dt = _parse_utc_timestamp(t.get("timestamp"))
+                t_sec_ex = t_dt.timestamp() if t_dt is not None else 0.0
+                g_ex = float(t.get("gross_pnl") if t.get("gross_pnl") is not None else t.get("pnl", 0.0) or 0.0)
+                n_ex = float(t.get("pnl", 0.0) or 0.0)
+                if t_sec_ex > 0.0 and is_ls_basket_trade_match(
+                    str(t.get("symbol", "")),
+                    str(t.get("side", "")),
+                    t_sec_ex,
+                    g_ex,
+                    n_ex,
+                    ls_trades,
+                ):
+                    continue
+            trades.append(t)
         ext_removed_count = len(raw_trades) - len(trades)
         if not enriched_pnls and ext_removed_count == 0:
+            if ls_income_skipped > 0:
+                print(f"[PnL Sync] 取引所API同期: 4号機(L/S)由来決済 {ls_income_skipped}件を除外済み。")
             return 0
         trades, dedup_count = deduplicate_api_synced_closes(
             trades, max_time_diff_sec=900.0, max_pnl_diff_usd=0.50
@@ -915,6 +1037,9 @@ async def sync_real_trades_from_bingx_api(mode: str = 'demo') -> int:
                     tran_id_to_idx[str(tran_id)] = matched_idx
                 updated_count += 1
             else:
+                if is_ls_basket_active_symbol(str(sym or "")):
+                    ls_income_skipped += 1
+                    continue
                 new_side = side_detected or "LONG"
                 new_entry: Dict[str, Any] = {
                     "timestamp": dt_iso,

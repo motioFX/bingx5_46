@@ -221,6 +221,152 @@ class TestExternalBotIsolation(unittest.TestCase):
                 persisted = json.loads(trades_file.read_text(encoding="utf-8"))
                 self.assertEqual([t["symbol"] for t in persisted], ["ENA-USDT"])
 
+    def test_ls_basket_pending_symbols_lock_and_ttl(self):
+        import time as _time
+        from symbol_universe import get_ls_basket_active_symbols, is_ls_basket_active_symbol
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            st = Path(tmpdir) / "ls_state.json"
+            now = _time.time()
+            st.write_text(
+                json.dumps({
+                    "active_symbols": ["HYPE-USDT"],
+                    "positions": {"NEAR-USDT": {"side": "LONG", "qty": 2.0}},
+                    "pending_symbols": ["LINK-USDT", "XRP-USDT"],
+                    "pending_symbols_updated_at": now,
+                }),
+                encoding="utf-8",
+            )
+            active = get_ls_basket_active_symbols(state_path=st, pending_ttl_sec=600.0)
+            self.assertEqual(active, {"HYPE-USDT", "NEAR-USDT", "LINK-USDT", "XRP-USDT"})
+            self.assertTrue(is_ls_basket_active_symbol("LINK-USDT", state_path=st))
+
+            # Expired pending_symbols must NOT deadlock Bot #1
+            st.write_text(
+                json.dumps({
+                    "active_symbols": ["HYPE-USDT"],
+                    "positions": {},
+                    "pending_symbols": ["LINK-USDT"],
+                    "pending_symbols_updated_at": now - 900.0,
+                }),
+                encoding="utf-8",
+            )
+            active_exp = get_ls_basket_active_symbols(state_path=st, pending_ttl_sec=600.0)
+            self.assertEqual(active_exp, {"HYPE-USDT"})
+            self.assertFalse(is_ls_basket_active_symbol("LINK-USDT", state_path=st))
+
+    def test_real_trade_tracker_excludes_and_purges_bot4_ls_basket_closes(self):
+        """Regression for 2026-12-06 OP-USDT double-counting incident:
+        Bot #1 income sync must exclude Bot #4 closes (both normal RANK_EXIT and delayed EXTERNAL_CLOSE)
+        and purge any previously mis-synced API-external Bot #4 rows while preserving genuine Bot #1 trades."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            trades_file = tmp_path / "real_trades_history.json"
+            trades_csv = tmp_path / "trades_history.csv"
+            daily_csv = tmp_path / "daily_performance.csv"
+            ls_trades_file = tmp_path / "ls_trades_history.json"
+
+            # Actual Bot #4 trades_history records (OP RANK_EXIT + XRP delayed EXTERNAL_CLOSE)
+            ls_trades_file.write_text(
+                json.dumps([
+                    {
+                        "symbol": "OP-USDT",
+                        "side": "LONG",
+                        "qty": 146.0,
+                        "entry_price": 0.05984,
+                        "exit_price": 0.06546,
+                        "gross_pnl_usdt": 0.8205,
+                        "est_net_pnl_usdt": 0.813,
+                        "reason": "RANK_EXIT",
+                        "opened_at_jst": "2026-12-05 10:52:18",
+                        "closed_at_jst": "2026-12-06 21:05:01",
+                    },
+                    {
+                        "symbol": "XRP-USDT",
+                        "side": "SHORT",
+                        "qty": 14.0,
+                        "entry_price": 0.7113,
+                        "exit_price": 0.769,
+                        "gross_pnl_usdt": -0.8078,
+                        "est_net_pnl_usdt": -0.8163,
+                        "reason": "EXTERNAL_CLOSE",
+                        "opened_at_jst": "2026-12-05 10:52:18",
+                        "closed_at_jst": "2026-12-07 09:05:07",
+                    },
+                ], ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            # Seed Bot #1 history: 1 genuine Bot #1 close + 1 mis-synced Bot #4 OP-USDT close
+            seed_trades = [
+                {
+                    "timestamp": "2026-11-24T05:35:31+00:00",
+                    "symbol": "ENA-USDT",
+                    "side": "SHORT",
+                    "action": "CLOSE",
+                    "price": 0.10279,
+                    "qty": 146.64,
+                    "pnl": -0.0809,
+                    "note": "実運用決済",
+                },
+                {
+                    "timestamp": "2026-12-06T12:05:04+00:00",
+                    "symbol": "OP-USDT",
+                    "side": "LONG",
+                    "action": "CLOSE",
+                    "price": 0.0,
+                    "qty": 0.0,
+                    "pnl": 0.8078685,
+                    "gross_pnl": 0.82052,
+                    "fee": -0.0126515,
+                    "tranId": "777001",
+                    "note": "取引所API直接取得決済 (Close Long: 手動損切り/外部決済自動同期)",
+                },
+            ]
+            trades_file.write_text(json.dumps(seed_trades, ensure_ascii=False), encoding="utf-8")
+
+            # Incoming BingX income contains:
+            # 1) Bot #4 OP-USDT RANK_EXIT (2026-12-06 12:05:04 UTC = 21:05:04 JST) -> MUST SKIP
+            # 2) Bot #4 XRP-USDT EXTERNAL_CLOSE occurred 5h before rebalance (2026-12-06 19:00 UTC) -> MUST SKIP
+            # 3) Genuine Bot #1 SUI-USDT manual close -> MUST KEEP
+            from datetime import datetime, timezone
+            op_ms = int(datetime(2026, 12, 6, 12, 5, 4, tzinfo=timezone.utc).timestamp() * 1000)
+            xrp_ms = int(datetime(2026, 12, 6, 19, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            sui_ms = int(datetime(2026, 12, 7, 2, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+            mock_income = {
+                "code": 0,
+                "data": [
+                    {"symbol": "OP-USDT", "incomeType": "REALIZED_PNL", "income": "0.82052", "time": op_ms, "tranId": "777001", "tradeId": "101", "info": "Close Long"},
+                    {"symbol": "XRP-USDT", "incomeType": "REALIZED_PNL", "income": "-0.81", "time": xrp_ms, "tranId": "777002", "tradeId": "102", "info": "Close Short"},
+                    {"symbol": "SUI-USDT", "incomeType": "REALIZED_PNL", "income": "0.42", "time": sui_ms, "tranId": "777003", "tradeId": "103", "info": "Close Short"},
+                ],
+            }
+            fake_creds = {"bingx_demo": {"api_key": "test_key", "secret_key": "test_secret"}}
+
+            with (
+                patch.object(tracker, "DATA_DIR", tmp_path),
+                patch.object(tracker, "TRADES_FILE", trades_file),
+                patch.object(tracker, "TRADES_CSV", trades_csv),
+                patch.object(tracker, "DAILY_PERF_CSV", daily_csv),
+                patch.object(tracker, "LS_BASKET_TRADES_FILE", ls_trades_file),
+                patch.object(tracker, "plot_real_trading_performance", return_value=(None, None)),
+                patch.object(bingx_api, "apis_bingx", fake_creds),
+                patch.object(bingx_api, "is_air", False),
+                patch.object(bingx_api, "_async_bingx_request", new=AsyncMock(return_value=mock_income)),
+            ):
+                changed = asyncio.run(tracker.sync_real_trades_from_bingx_api(mode="demo"))
+                self.assertGreaterEqual(changed, 2)  # 1 purged (OP) + 1 added (SUI)
+                after = tracker.load_real_trades()
+                syms_after = [t["symbol"] for t in after]
+                self.assertIn("ENA-USDT", syms_after)
+                self.assertIn("SUI-USDT", syms_after)
+                self.assertNotIn("OP-USDT", syms_after)
+                self.assertNotIn("XRP-USDT", syms_after)
+
+                persisted = json.loads(trades_file.read_text(encoding="utf-8"))
+                self.assertEqual([t["symbol"] for t in persisted], ["ENA-USDT", "SUI-USDT"])
+
 
 if __name__ == "__main__":
     unittest.main()

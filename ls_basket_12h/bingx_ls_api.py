@@ -373,6 +373,13 @@ class BingXLSAPI:
         await self.cancel_all_orders(su)
         tick = 10.0 ** (-p_prec)
 
+        # Capture pre-order leg quantity for double-fill guard before market fallback
+        pre_qty: Optional[float] = None
+        pre_legs = await self.get_all_positions_by_leg()
+        if pre_legs is not None:
+            pre_info = pre_legs.get((su, pside))
+            pre_qty = float(pre_info.get("qty", 0.0)) if pre_info else 0.0
+
         placed_oid = ""
         mid_px = float(ref_price)
         for attempt in range(cfg.POSTONLY_MAX_RETRIES):
@@ -403,6 +410,16 @@ class BingXLSAPI:
                 od = (res.get("data") or {}).get("order") or res.get("data") or {}
                 oid = str(od.get("orderId", ""))
                 st = str(od.get("status", "")).upper()
+                if st == "FILLED":
+                    fpx = float(od.get("avgPrice") or od.get("price") or ref_price)
+                    fqty = float(od.get("executedQty") or q_val)
+                    return {
+                        "ok": True,
+                        "fill_price": fpx,
+                        "qty": fqty,
+                        "order_type": "MAKER",
+                        "slippage_bps": _calc_slippage_bps(fpx, mid_px, order_side),
+                    }
                 if oid and st not in ("CANCELLED", "CANCELED", "REJECTED"):
                     placed_oid = oid
                     break
@@ -410,11 +427,13 @@ class BingXLSAPI:
 
         exec_qty = 0.0
         exec_avg = 0.0
+        final_status = "NONE"
         if placed_oid:
             deadline = time.time() + float(cfg.POSTONLY_WAIT_SECONDS)
             while time.time() < deadline:
                 st_info = await self.get_order_status(su, placed_oid)
                 st_str = st_info.get("status", "")
+                final_status = st_str
                 if st_str == "FILLED":
                     fpx = float(st_info.get("avg_price") or ref_price)
                     fqty = float(st_info.get("executed_qty") or q_val)
@@ -432,9 +451,30 @@ class BingXLSAPI:
                 await asyncio.sleep(1.5)
             else:
                 await self.cancel_all_orders(su)
-                st_final = await self.get_order_status(su, placed_oid)
+                st_final = {"status": "UNKNOWN"}
+                for _ in range(3):
+                    st_final = await self.get_order_status(su, placed_oid)
+                    final_status = str(st_final.get("status", "UNKNOWN")).upper()
+                    if final_status != "UNKNOWN":
+                        break
+                    await asyncio.sleep(0.5)
                 exec_qty = float(st_final.get("executed_qty") or 0.0)
                 exec_avg = float(st_final.get("avg_price") or ref_price)
+
+        # Invariant guard: verify actual exchange position delta before any market fallback
+        # to eliminate duplicate fills even if get_order_status lagged or returned UNKNOWN.
+        pos_verified = False
+        if placed_oid:
+            post_legs = await self.get_all_positions_by_leg()
+            if post_legs is not None and pre_qty is not None:
+                pos_verified = True
+                post_info = post_legs.get((su, pside))
+                post_qty = float(post_info.get("qty", 0.0)) if post_info else 0.0
+                pos_added = max(0.0, post_qty - pre_qty)
+                if pos_added > exec_qty:
+                    exec_qty = quantize_decimal(pos_added, q_prec)
+                    if post_info and float(post_info.get("entry_price") or 0.0) > 0.0:
+                        exec_avg = float(post_info["entry_price"])
 
         tol = 0.5 * (10.0 ** (-q_prec))
         if exec_qty > 0.0 and exec_qty >= (q_val - tol):
@@ -446,6 +486,10 @@ class BingXLSAPI:
                 "order_type": "MAKER",
                 "slippage_bps": _calc_slippage_bps(fpx, mid_px, order_side),
             }
+
+        # Fail closed (never double-order) when both order status and exchange position are unknown
+        if placed_oid and final_status == "UNKNOWN" and not pos_verified:
+            return {"ok": False, "msg": "ORDER_STATUS_AND_POS_UNKNOWN"}
 
         rem_qty = quantize_decimal(max(0.0, q_val - exec_qty), q_prec)
         min_usdt = float(spec.get("min_usdt", 5.0))

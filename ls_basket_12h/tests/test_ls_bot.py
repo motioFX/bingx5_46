@@ -6,10 +6,11 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pandas as pd
@@ -525,6 +526,108 @@ class TestBingXLSBot(unittest.TestCase):
                     cfg.HOURLY_REPORT_ENABLED = prev_enabled
 
         asyncio.run(_run())
+
+    def test_place_entry_order_prevents_duplicate_market_fallback_on_lagged_fill(self) -> None:
+        """Regression for 2026-12-07 LINK-USDT double-fill incident:
+        If LIMIT filled on exchange but get_order_status returns UNKNOWN/0, position delta guard
+        must block MARKET fallback and return MAKER."""
+        async def _run() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api._specs_cache = {"LINK-USDT": {"qty_precision": 1.0, "price_precision": 3.0, "min_qty": 0.1, "min_usdt": 5.0}}
+            api._specs_cache_ts = time.time()
+            api.ensure_leverage = AsyncMock(return_value=None)  # type: ignore[method-assign]
+            api.cancel_all_orders = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            api.fetch_book_ticker = lambda _s: (7.519, 7.520)  # type: ignore[method-assign]
+
+            market_calls: list[dict] = []
+
+            async def _fake_request(method: str, endpoint: str, params=None, **kwargs):
+                if endpoint == "/openApi/swap/v2/trade/order" and method == "POST":
+                    if (params or {}).get("type") == "LIMIT":
+                        return {"code": 0, "data": {"order": {"orderId": "2129728896652808192", "status": "NEW"}}}
+                    market_calls.append(dict(params or {}))
+                    return {"code": 0, "data": {"order": {"avgPrice": "7.527", "executedQty": str((params or {}).get("quantity", 0))}}}
+                return {"code": 0, "data": {}}
+
+            # Case 1: LIMIT already filled on exchange (pos grew 0 -> 1.1), status API returns UNKNOWN
+            pos_seq = [
+                {},  # pre_legs
+                {("LINK-USDT", "SHORT"): {"symbol": "LINK-USDT", "side": "SHORT", "qty": 1.1, "entry_price": 7.520}},  # post_legs
+            ]
+
+            async def _fake_pos_seq():
+                return pos_seq.pop(0)
+
+            api._request = _fake_request  # type: ignore[method-assign]
+            api.get_order_status = AsyncMock(return_value={"status": "UNKNOWN"})  # type: ignore[method-assign]
+            api.get_all_positions_by_leg = _fake_pos_seq  # type: ignore[method-assign]
+
+            prev_wait = cfg.POSTONLY_WAIT_SECONDS
+            cfg.POSTONLY_WAIT_SECONDS = 0.01
+            try:
+                res1 = await api.place_entry_order("LINK-USDT", "SHORT", 1.1, 7.520, market_fallback=True)
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["order_type"], "MAKER")
+                self.assertAlmostEqual(res1["qty"], 1.1, places=6)
+                self.assertAlmostEqual(res1["fill_price"], 7.520, places=6)
+                self.assertEqual(len(market_calls), 0, "MARKET fallback must NEVER fire when position delta shows filled")
+
+                # Case 2: Both order status UNKNOWN and position API failed (None) -> fail closed (never double-order)
+                api.get_all_positions_by_leg = AsyncMock(return_value=None)  # type: ignore[method-assign]
+                res2 = await api.place_entry_order("LINK-USDT", "SHORT", 1.1, 7.520, market_fallback=True)
+                self.assertFalse(res2["ok"])
+                self.assertEqual(res2["msg"], "ORDER_STATUS_AND_POS_UNKNOWN")
+                self.assertEqual(len(market_calls), 0)
+
+                # Case 3: Immediate FILLED returned directly by POST /trade/order
+                async def _fake_immediate_fill(method: str, endpoint: str, params=None, **kwargs):
+                    return {"code": 0, "data": {"order": {"orderId": "999", "status": "FILLED", "avgPrice": "7.520", "executedQty": "1.1"}}}
+
+                api._request = _fake_immediate_fill  # type: ignore[method-assign]
+                api.get_all_positions_by_leg = AsyncMock(return_value={})  # type: ignore[method-assign]
+                res3 = await api.place_entry_order("LINK-USDT", "SHORT", 1.1, 7.520, market_fallback=True)
+                self.assertTrue(res3["ok"])
+                self.assertEqual(res3["order_type"], "MAKER")
+                self.assertAlmostEqual(res3["qty"], 1.1, places=6)
+            finally:
+                cfg.POSTONLY_WAIT_SECONDS = prev_wait
+
+        asyncio.run(_run())
+
+    def test_rebalance_persists_pending_symbols_before_exchange_open_order(self) -> None:
+        """Regression for Bot #1 vs Bot #4 TOCTOU hijacking:
+        Bot #4 must write pending_symbols to ls_state.json BEFORE invoking place_entry_order,
+        and clear pending_symbols once rebalance finishes."""
+        from symbol_universe import get_ls_basket_active_symbols
+
+        syn = _make_synthetic_universe(14, 200)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
+            bot = BingXLSBot(mode="demo", is_air=True, dry_run=False, state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
+            bot.notifier.enabled = False
+
+            observed_locked_at_open: list[tuple[str, bool]] = []
+
+            async def _spy_open(sym: str, pside: str, qty: float, ref_px: float, market_fallback: bool = True):
+                # At the exact instant place_entry_order executes, Bot #1 reading ls_state.json MUST see sym locked
+                bot1_seen = get_ls_basket_active_symbols(state_path=st_path)
+                observed_locked_at_open.append((sym, sym in bot1_seen))
+                return {"ok": True, "fill_price": ref_px, "qty": qty, "order_type": "MAKER", "slippage_bps": 0.0}
+
+            bot.api.place_entry_order = _spy_open  # type: ignore[method-assign]
+            with patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            self.assertGreaterEqual(len(observed_locked_at_open), 8)
+            for sym, is_locked in observed_locked_at_open:
+                self.assertTrue(is_locked, f"{sym} was NOT reserved in ls_state.json before place_entry_order!")
+
+            # After completion, pending_symbols must be cleared cleanly
+            final_state = json.loads(st_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_state.get("pending_symbols"), [])
 
 
 if __name__ == "__main__":
