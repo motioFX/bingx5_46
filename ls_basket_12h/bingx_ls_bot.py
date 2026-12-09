@@ -414,10 +414,29 @@ class BingXLSBot:
                     self._write_heartbeat("RETRY_COOLDOWN")
                     return {"executed": False, "reason": "RETRY_COOLDOWN"}
 
-        # Daily CB check (relative to virtual equity or fixed cap)
+        # Fetch live exchange equity ONLY when running in LIVE real-money mode (never in VST Demo/AIR)
+        live_equity: Optional[float] = None
+        if (
+            self.mode == "live"
+            and (not self.is_air)
+            and (not self.dry_run)
+            and bool(getattr(cfg, "LIVE_SYNC_EXCHANGE_EQUITY", True))
+            and hasattr(self.api, "get_account_balance")
+        ):
+            bal_info = await self.api.get_account_balance()
+            if isinstance(bal_info, dict) and float(bal_info.get("equity", 0.0) or 0.0) > 0.0:
+                live_equity = float(bal_info["equity"])
+                cap = float(getattr(cfg, "LIVE_EQUITY_CAP_USDT", 0.0) or 0.0)
+                if cap > 0.0:
+                    live_equity = min(live_equity, cap)
+
+        # Daily CB check (relative to effective equity: live exchange equity in LIVE mode, virtual equity in DEMO/AIR)
         daily_pnl = float(self.state.get("daily_realized_pnl", 0.0) or 0.0)
         base_veq = float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT)
-        cb_limit = max(float(cfg.DAILY_CB_LOSS_USDT), base_veq * float(getattr(cfg, "DAILY_CB_LOSS_PCT", 0.10)))
+        cb_ref_eq = live_equity if (live_equity is not None and live_equity > 0.0) else base_veq
+        cb_limit = max(1.0, cb_ref_eq * float(getattr(cfg, "DAILY_CB_LOSS_PCT", 0.10)))
+        if live_equity is None:
+            cb_limit = max(float(cfg.DAILY_CB_LOSS_USDT), cb_limit)
         if (not force) and daily_pnl <= -abs(cb_limit):
             self._write_heartbeat("DAILY_CB_PAUSED")
             self.notifier.send(f"🛑 日次損失CB発動中 (当日 {daily_pnl:+.2f} <= -{cb_limit:.2f} USDT) のためリバランス見送り", force_send=True)
@@ -462,9 +481,16 @@ class BingXLSBot:
                 pos["unrealized_pnl_usdt"] = round(upnl_p, 4)
                 upnl_now += upnl_p
 
-        mtm_equity = max(10.0, float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT)) + upnl_now)
-        slot_hist: List[float] = list(self.state.get("slot_base_returns") or [])
+        # Bootstrap virtual equity from live exchange balance on brand-new LIVE launch (clean state)
         prev_slot_id = str(self.state.get("last_rebalance_slot", "") or "")
+        if live_equity is not None and (not prev_slot_id) and (not owned_pos):
+            self.state["virtual_equity_usdt"] = round(live_equity, 4)
+            self.state["last_slot_equity_usdt"] = round(live_equity, 4)
+
+        mtm_equity = max(10.0, float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT)) + upnl_now)
+        # In LIVE mode, size positions strictly from actual exchange equity while preserving pure Bot #4 VT25 return tracking
+        sizing_equity = max(10.0, live_equity) if (live_equity is not None and live_equity > 0.0) else mtm_equity
+        slot_hist: List[float] = list(self.state.get("slot_base_returns") or [])
         if prev_slot_id and prev_slot_id != slot_id and (not self.dry_run):
             prev_eq = max(10.0, float(self.state.get("last_slot_equity_usdt", mtm_equity) or mtm_equity))
             prev_lev = max(0.25, float(self.state.get("last_slot_side_lev", cfg.DEFAULT_SIDE_LEVERAGE) or cfg.DEFAULT_SIDE_LEVERAGE))
@@ -474,7 +500,7 @@ class BingXLSBot:
 
         side_lev, realized_vol = compute_vol_target_side_leverage(slot_hist)
         sizing = compute_effective_basket_sizing(
-            equity_usdt=mtm_equity,
+            equity_usdt=sizing_equity,
             side_leverage=side_lev,
             max_top_k=cfg.TOP_K,
             hyst_exit_k=cfg.HYST_EXIT_K,
@@ -727,7 +753,7 @@ class BingXLSBot:
         avg_slip = round(sum(slippages_bps) / len(slippages_bps), 2) if slippages_bps else 0.0
         msg_lines = [
             f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | F7排他: {lock_str})",
-            f"- **資金/VT25**: 基準残高 `${mtm_equity:.2f}` | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S`)",
+            f"- **資金/VT25**: 基準残高 `${sizing_equity:.2f}`{'(実口座連動)' if live_equity is not None else ''} | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S`)",
             f"- **LONG ({len(sel['long_targets'])}枠)**: {l_str}",
             f"- **SHORT ({len(sel['short_targets'])}枠)**: {s_str}",
             f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
@@ -744,6 +770,9 @@ class BingXLSBot:
             "closed": len(closed_notes),
             "opened": len(opened_notes),
             "realized_pnl": realized_sum,
+            "sizing_equity": round(sizing_equity, 2),
+            "side_notional": eff_side_notional,
+            "top_k": eff_top_k,
             "maker_rate_pct": round((maker_n / total_n) * 100.0, 1) if total_n > 0 else 100.0,
             "avg_slippage_bps": avg_slip,
         }

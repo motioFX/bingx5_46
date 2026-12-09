@@ -729,6 +729,81 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual(len(res["selection"]["long_targets"]), 8)
             self.assertEqual(len(res["selection"]["short_targets"]), 8)
 
+    def test_live_mode_syncs_exchange_equity_and_isolates_vt25_returns(self) -> None:
+        """LIVE mode must auto-size from live exchange equity ($89) and absorb deposits without distorting VT25 returns."""
+        syn = _make_synthetic_universe(30, 360)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
+            with patch.object(cfg, "ALLOW_LIVE_TRADING", True):
+                bot = BingXLSBot(mode="live", is_air=False, dry_run=False, state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
+            bot.notifier.enabled = False
+            bot.api.fetch_tradable_symbols = lambda force=False: set(syn.keys())  # type: ignore[method-assign]
+            bot.api.get_all_positions_by_leg = AsyncMock(return_value={})  # type: ignore[method-assign]
+            bot.api.get_account_balance = AsyncMock(return_value={"equity": 89.0, "available_margin": 89.0})  # type: ignore[method-assign]
+            bot.api.get_spec = lambda _s: {"qty_precision": 3.0, "price_precision": 4.0, "min_qty": 0.001, "min_usdt": 5.0}  # type: ignore[method-assign]
+
+            async def _fake_open(sym: str, pside: str, qty: float, ref_px: float, market_fallback: bool = True):
+                return {"ok": True, "fill_price": ref_px, "qty": qty, "order_type": "MAKER", "slippage_bps": 0.0}
+
+            bot.api.place_entry_order = _fake_open  # type: ignore[method-assign]
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res1 = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res1["executed"])
+            self.assertAlmostEqual(res1["sizing_equity"], 89.0, places=2)
+            self.assertAlmostEqual(res1["side_notional"], 80.1, places=1)
+            self.assertEqual(res1["top_k"], 8)
+            self.assertAlmostEqual(bot.state["virtual_equity_usdt"], 89.0, places=2)
+
+            # Simulate user depositing +$51 later -> live equity becomes $140, but Bot #4's own PnL is flat (~0%)
+            bot.state["last_rebalance_slot"] = "2026-12-08T00"
+            bot.api.get_account_balance = AsyncMock(return_value={"equity": 140.0, "available_margin": 120.0})  # type: ignore[method-assign]
+            ex_legs = {
+                (s, p["side"]): {"symbol": s, "side": p["side"], "qty": p["qty"], "entry_price": p["entry_price"], "unrealized_pnl": 0.0}
+                for s, p in bot.state["positions"].items()
+            }
+            bot.api.get_all_positions_by_leg = AsyncMock(return_value=ex_legs)  # type: ignore[method-assign]
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res2 = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res2["executed"])
+            self.assertAlmostEqual(res2["sizing_equity"], 140.0, places=2)
+            self.assertAlmostEqual(res2["side_notional"], 126.0, places=1)
+            # VT25 slot_base_returns must NOT contain a fake +57% deposit jump
+            self.assertEqual(len(bot.state["slot_base_returns"]), 1)
+            self.assertLess(abs(bot.state["slot_base_returns"][0]), 0.05)
+
+    def test_demo_mode_never_sizes_from_vst_exchange_balance(self) -> None:
+        """Safety invariant: VST Demo holds ~$100,000 virtual funds; Bot #4 MUST stay on $100 virtual_equity in DEMO."""
+        syn = _make_synthetic_universe(30, 360)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bot = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "ls_state.json", trades_path=root / "trades.json", heartbeat_path=root / "hb.json",
+            )
+            bot.notifier.enabled = False
+            bot.api.fetch_tradable_symbols = lambda force=False: set(syn.keys())  # type: ignore[method-assign]
+            bot.api.get_all_positions_by_leg = AsyncMock(return_value={})  # type: ignore[method-assign]
+            bot.api.get_account_balance = AsyncMock(return_value={"equity": 99989.0, "available_margin": 99980.0})  # type: ignore[method-assign]
+            bot.api.get_spec = lambda _s: {"qty_precision": 3.0, "price_precision": 4.0, "min_qty": 0.001, "min_usdt": 5.0}  # type: ignore[method-assign]
+            bot.api.place_entry_order = AsyncMock(return_value={"ok": True, "fill_price": 10.0, "qty": 1.0, "order_type": "MAKER", "slippage_bps": 0.0})  # type: ignore[method-assign]
+
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            bot.api.get_account_balance.assert_not_called()
+            self.assertAlmostEqual(res["sizing_equity"], 100.0, places=2)
+            self.assertAlmostEqual(res["side_notional"], 90.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -305,6 +305,26 @@ class BingXLSAPI:
         if all_ok:
             self._leverage_configured.add(su)
 
+    async def get_account_balance(self) -> Optional[Dict[str, float]]:
+        """Return {'equity': float, 'available_margin': float} from execution account (None in AIR or on error)."""
+        if self.is_air:
+            return None
+        res = await self._request("GET", "/openApi/swap/v2/user/balance", signed=True)
+        if res.get("code") != 0:
+            print(f"[BingX LS API] get_account_balance error: {res.get('msg')}")
+            return None
+        bal = (res.get("data") or {}).get("balance") or {}
+        if not isinstance(bal, dict):
+            return None
+        try:
+            equity = float(bal.get("equity") or bal.get("balance") or 0.0)
+            avail = float(bal.get("availableMargin") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if equity <= 0.0:
+            return None
+        return {"equity": equity, "available_margin": avail}
+
     async def get_all_positions_by_leg(self) -> Optional[Dict[Tuple[str, str], Dict[str, Any]]]:
         """Return {(SYMBOL, SIDE): {symbol, side, qty, entry_price (avgPrice), unrealized_pnl}} or None on error."""
         if self.is_air:

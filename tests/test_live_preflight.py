@@ -15,9 +15,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from live_preflight_check import (
+    ALL_TARGET_SYMBOLS,
+    DEMO_STATE_REL_PATHS,
     archive_demo_state_files,
+    format_preflight_report,
     inspect_bot_locks,
     parse_dual_side_flag,
+    simulate_equity_capacity,
 )
 from unified_portfolio_summary import (
     _load_bingx_credentials,
@@ -91,12 +95,57 @@ class TestLivePreflightAndSummaryMode(unittest.TestCase):
         self.assertEqual(parse_dual_side_flag({"code": 0, "data": {"dualSidePosition": "false"}}), (True, False, "OK"))
         self.assertEqual(parse_dual_side_flag({"code": -1, "msg": "AUTH_ERR"})[0], False)
 
-        # Verify all 4 real bot configs still have physical locks intact!
+        # Verify all 4 real bot configs (including Bot #1 2api mirror) still have physical locks intact!
         locks = inspect_bot_locks(ROOT_DIR)
         self.assertEqual(len(locks), 4)
         for row in locks:
             self.assertFalse(row["allow_live_trading"], f"{row['bot']} must stay physically locked")
             self.assertFalse(row["bingx_is_live"], f"{row['bot']} must stay demo by default")
+            self.assertFalse(row["lock_mismatch"], f"{row['bot']} dual-file lock mismatch")
+        self.assertFalse(locks[0]["extra_allow_live_trading"], "bingx5_46_2api.py must stay physically locked")
+
+    def test_preflight_covers_61_symbols_full_demo_cleanup_and_89_capacity_sim(self) -> None:
+        # 59 Bot #4 alts + GOLD + SP500 = 61 symbols
+        self.assertEqual(len(ALL_TARGET_SYMBOLS), 61)
+        self.assertIn("NCCOGOLD2USD-USDT", ALL_TARGET_SYMBOLS)
+        self.assertIn("NCSISP5002USD-USDT", ALL_TARGET_SYMBOLS)
+        self.assertIn("1000BONK-USDT", ALL_TARGET_SYMBOLS)
+
+        # Critical Bot #1 demo state/CB files must be archived on cutover
+        for must_archive in (
+            "Data/scale_in_state.json",
+            "Data/daily_trade_state.json",
+            "Data/active_positions_meta.json",
+            "ls_basket_12h/Data/ls_state.json",
+        ):
+            self.assertIn(must_archive, DEMO_STATE_REL_PATHS)
+
+        # $89 capacity simulation
+        cap89 = simulate_equity_capacity(89.0)
+        self.assertTrue(cap89["operational_ok"])
+        self.assertFalse(cap89["recommended_ok"])
+        self.assertAlmostEqual(cap89["daily_cb_bot4_usdt"], 8.9, places=2)
+        self.assertAlmostEqual(cap89["scenarios"]["vt_init_0.90x"]["side_notional_usdt"], 80.1, places=1)
+        self.assertEqual(cap89["scenarios"]["vt_init_0.90x"]["top_k"], 8)
+        self.assertEqual(cap89["scenarios"]["vt_min_0.45x"]["top_k"], 6)
+
+        # Dual-file mismatch detection on Bot #1
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bingx5_46_1futures_limit.py").write_text("ALLOW_LIVE_TRADING = True\nBINGX_IS_LIVE = True\n", encoding="utf-8")
+            (root / "bingx5_46_2api.py").write_text("ALLOW_LIVE_TRADING = False\n", encoding="utf-8")
+            (root / "check_and_restart.sh").write_text("python3 bot.py --live\n", encoding="utf-8")
+            rows = inspect_bot_locks(root)
+            self.assertTrue(rows[0]["lock_mismatch"])
+            rep = format_preflight_report({
+                "mode": "LIVE", "balance_ok": True, "balance_msg": "", "equity_usdt": 89.0, "available_usdt": 89.0,
+                "equity_operational": True, "equity_sufficient": False, "dual_ok": True, "is_hedge_mode": True,
+                "dual_msg": "OK", "active_positions": [], "open_orders_count": 0, "total_target_symbols": 61,
+                "missing_symbols": [], "above_5_5_min_symbols": ["AAVE-USDT($8.84)"], "locks": rows,
+                "capacity_sim": cap89, "demo_state_files_count": 5,
+            })
+            self.assertIn("[MISMATCH!]", rep)
+            self.assertIn("Capacity Sim ($89.00 USDT", rep)
 
     def test_archive_demo_state_dry_run_and_confirm(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

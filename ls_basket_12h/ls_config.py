@@ -67,6 +67,8 @@ HOURLY_REPORT_JST_MINUTE: int = 1
 # Position Sizing ($100 基準残高連動 + VT25 動的ボラターゲット), Costs & Safety Guards
 # ---------------------------------------------------------------------------
 BASE_EQUITY_USDT: float = 100.0           # スタート基準資金 $100 (VSTデモ/AIR複利追跡の初期残高)
+LIVE_SYNC_EXCHANGE_EQUITY: bool = True    # 本番(LIVE)稼働時のみ口座実残高(USDT)へ建玉サイズ・CB基準を自動連動 (DEMO/AIRでは無効)
+LIVE_EQUITY_CAP_USDT: float = 0.0         # 本番サイズ計算の上限キャップ(0.0=上限なし・実残高そのまま使用)
 DEFAULT_SIDE_LEVERAGE: float = 0.90       # VT25 ウォームアップ中の標準片側レバ (片側 $90 = 8L平均 $11.25)
 SIDE_NOTIONAL_USDT: float = 90.0          # 後方互換デフォルト基準値
 MIN_LEG_NOTIONAL_USDT: float = 5.5        # BingX 全59銘柄最小注文額($2-$5)クリア保証
