@@ -274,6 +274,7 @@ class BingXLSBot:
         reason: str,
         now_utc: datetime,
         exit_slippage_bps: float = 0.0,
+        exit_order_type: str = "",
     ) -> float:
         side = str(pos.get("side", "LONG")).upper()
         qty = float(pos.get("qty", 0.0) or 0.0)
@@ -281,7 +282,11 @@ class BingXLSBot:
         if qty <= 0.0 or epx <= 0.0 or exit_price <= 0.0:
             return 0.0
         gross = (exit_price - epx) * qty if side == "LONG" else (epx - exit_price) * qty
-        fee_est = (epx * qty * cfg.MAKER_FEE_RATE) + (exit_price * qty * cfg.TAKER_FEE_RATE)
+        entry_otype = str(pos.get("entry_order_type", "") or "").upper()
+        entry_fee_r = cfg.MAKER_FEE_RATE if (not entry_otype or "MAKER" in entry_otype) else cfg.TAKER_FEE_RATE
+        exit_otype_u = str(exit_order_type or "").upper()
+        exit_fee_r = cfg.MAKER_FEE_RATE if ("MAKER" in exit_otype_u and "PARTIAL" not in exit_otype_u) else cfg.TAKER_FEE_RATE
+        fee_est = (epx * qty * entry_fee_r) + (exit_price * qty * exit_fee_r)
         net = gross - fee_est
 
         self._reset_daily_cb_if_needed(now_utc)
@@ -553,34 +558,81 @@ class BingXLSBot:
             print(f"  Actions: close={len(plan['closes'])}, open={len(plan['opens'])}, resize={len(plan['resizes'])}, hold={len(plan['holds'])}")
             return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms), "sizing": sizing}
 
-        # 3) Execute Phase 1: CLOSE removed/flipped legs first
+        # 3) Execute Phase 1: CLOSE removed/flipped legs first (Parallel PostOnly Maker Chase -> Market fallback)
+        exec_started_ts = time.time()
         realized_sum = 0.0
         closed_notes: List[str] = []
         close_failed_syms: Set[str] = set()
         exec_order_types: List[str] = []
         slippages_bps: List[float] = []
+
+        def _refresh_rebal_heartbeat(note_lbl: str = "REBALANCING_MAKER") -> None:
+            if self.state.get("pending_symbols"):
+                self.state["pending_symbols_updated_at"] = time.time()
+                self._save_state()
+            self._write_heartbeat(note_lbl)
+
+        close_tasks: List[Dict[str, Any]] = []
+        close_meta: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], float]] = {}
         for act in plan["closes"]:
             sym = act["symbol"]
             pos = owned_pos.get(sym)
             if not pos:
                 continue
             ref_px = float((features.get(sym) or {}).get("close") or pos.get("last_price") or pos.get("entry_price") or 0.0)
-            res = await self.api.close_position_market(sym, pos["side"], float(pos["qty"]), ref_px)
-            if res.get("ok"):
-                fill_px = float(res.get("fill_price") or ref_px)
-                slip_bps = float(res.get("slippage_bps", 0.0) or 0.0)
-                slippages_bps.append(slip_bps)
-                net = self._record_closed_leg(
-                    sym, pos, fill_px, act["reason"], now_utc, exit_slippage_bps=slip_bps,
+            close_tasks.append({
+                "symbol": sym,
+                "position_side": pos["side"],
+                "action": "CLOSE",
+                "qty": float(pos["qty"]),
+                "ref_price": ref_px,
+            })
+            close_meta[sym] = (act, pos, ref_px)
+
+        use_parallel_close = (
+            (not self.is_air)
+            and bool(getattr(cfg, "POSTONLY_PARALLEL_MAKER_CLOSE", True))
+            and hasattr(self.api, "execute_parallel_maker_batch")
+            and ("close_position_market" not in getattr(self.api, "__dict__", {}))
+        )
+        if close_tasks:
+            if use_parallel_close:
+                close_results = await self.api.execute_parallel_maker_batch(
+                    close_tasks,
+                    max_wait_seconds=float(getattr(cfg, "POSTONLY_CLOSE_MAX_WAIT_SECONDS", 1800.0)),
+                    chase_interval_seconds=float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0)),
+                    poll_interval_seconds=float(getattr(cfg, "POSTONLY_POLL_SECONDS", 10.0)),
+                    market_fallback=True,
+                    heartbeat_cb=lambda: _refresh_rebal_heartbeat("REBALANCING_CLOSE_MAKER"),
                 )
-                realized_sum += net
-                owned_pos.pop(sym, None)
-                closed_notes.append(f"{sym.replace('-USDT','')}({pos['side'][:1]}:{net:+.2f})")
             else:
-                close_failed_syms.add(sym)
-                self.notifier.send(f"⚠️ クローズ失敗 {sym}: {res.get('msg')}", force_send=True)
-            if not self.is_air:
-                await asyncio.sleep(0.4)
+                close_results = {}
+                for t in close_tasks:
+                    close_results[t["symbol"]] = await self.api.close_position_market(
+                        t["symbol"], t["position_side"], t["qty"], t["ref_price"],
+                    )
+                    if not self.is_air:
+                        await asyncio.sleep(0.4)
+
+            for sym, (act, pos, ref_px) in close_meta.items():
+                res = close_results.get(sym) or {"ok": False, "msg": "NO_CLOSE_RESULT"}
+                if res.get("ok"):
+                    fill_px = float(res.get("fill_price") or ref_px)
+                    otype = str(res.get("order_type") or "")
+                    slip_bps = float(res.get("slippage_bps", 0.0) or 0.0)
+                    if otype and otype != "ALREADY_FLAT":
+                        exec_order_types.append(otype)
+                    slippages_bps.append(slip_bps)
+                    net = self._record_closed_leg(
+                        sym, pos, fill_px, act["reason"], now_utc,
+                        exit_slippage_bps=slip_bps, exit_order_type=otype,
+                    )
+                    realized_sum += net
+                    owned_pos.pop(sym, None)
+                    closed_notes.append(f"{sym.replace('-USDT','')}({pos['side'][:1]}:{net:+.2f})")
+                else:
+                    close_failed_syms.add(sym)
+                    self.notifier.send(f"⚠️ クローズ失敗 {sym}: {res.get('msg')}", force_send=True)
 
         # Save trades BEFORE saving state (Write-Before-Release invariant so Bot #1 income sync sees Bot #4 closes first)
         self._save_trades()
@@ -596,11 +648,13 @@ class BingXLSBot:
         self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
         self._save_state()
 
-        # 4) Execute Phase 2: OPEN new legs (skip close-failed SIDE_FLIP legs & re-check Bot #1 lock against TOCTOU)
+        # 4) Execute Phase 2: OPEN new legs + RESIZE held legs (Parallel PostOnly Maker Chase -> Market fallback)
         opened_notes: List[str] = []
         open_failed_syms: Set[str] = set()
         resized_notes: List[str] = []
         try:
+            open_tasks: List[Dict[str, Any]] = []
+            open_meta: Dict[str, Tuple[Dict[str, Any], float, float]] = {}
             for act in plan["opens"]:
                 sym = act["symbol"]
                 side = act["side"]
@@ -629,44 +683,22 @@ class BingXLSBot:
                     self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
                     self._save_state()
                     continue
-                res = await self.api.place_entry_order(sym, side, qty, ref_px, market_fallback=True)
-                if res.get("ok"):
-                    fpx = float(res.get("fill_price") or ref_px)
-                    fqty = float(res.get("qty") or qty)
-                    otype = str(res.get("order_type") or "")
-                    oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                    if otype:
-                        exec_order_types.append(otype)
-                    slippages_bps.append(oslip)
-                    owned_pos[sym] = {
-                        "side": side,
-                        "qty": fqty,
-                        "entry_price": fpx,
-                        "last_price": fpx,
-                        "notional_usdt": round(fpx * fqty, 2),
-                        "unrealized_pnl_usdt": 0.0,
-                        "score": act["score"],
-                        "entry_order_type": otype,
-                        "entry_slippage_bps": round(oslip, 2),
-                        "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
-                else:
-                    open_failed_syms.add(sym)
-                    self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
-                pending_open_syms.discard(sym.upper())
-                self.state["positions"] = owned_pos
-                self.state["pending_symbols"] = sorted(pending_open_syms)
-                self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
-                self._save_state()
-                if not self.is_air:
-                    await asyncio.sleep(0.4)
+                open_tasks.append({
+                    "symbol": sym,
+                    "position_side": side,
+                    "action": "OPEN",
+                    "qty": qty,
+                    "ref_price": ref_px,
+                })
+                open_meta[sym] = (act, qty, ref_px)
 
-            # 5) Execute Phase 3: RESIZE held legs if weight drifted >= threshold
+            # Collect eligible RESIZE tasks into the same parallel Maker window (disjoint symbols from OPENs)
+            resize_tasks: List[Dict[str, Any]] = []
+            resize_meta: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], str, float, float]] = {}
             for act in plan["resizes"]:
                 sym = act["symbol"]
                 pos = owned_pos.get(sym)
-                if not pos:
+                if not pos or sym in open_meta:
                     continue
                 side = act["side"]
                 delta = float(act["delta_notional"])
@@ -675,43 +707,114 @@ class BingXLSBot:
                 if delta > 0.0:
                     add_qty = compute_qty_for_notional(ref_px, delta, spec)
                     if add_qty > 0.0 and (add_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
-                        res = await self.api.place_entry_order(sym, side, add_qty, ref_px, market_fallback=True)
-                        if res.get("ok"):
-                            fpx = float(res.get("fill_price") or ref_px)
-                            fqty = float(res.get("qty") or add_qty)
-                            otype = str(res.get("order_type") or "")
-                            oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                            if otype:
-                                exec_order_types.append(otype)
-                            slippages_bps.append(oslip)
-                            old_qty = float(pos["qty"])
-                            old_epx = float(pos["entry_price"])
-                            new_qty = old_qty + fqty
-                            pos["entry_price"] = (old_epx * old_qty + fpx * fqty) / new_qty if new_qty > 0 else fpx
-                            pos["qty"] = new_qty
-                            pos["notional_usdt"] = round(new_qty * ref_px, 2)
-                            resized_notes.append(f"{sym.replace('-USDT','')}(+${fqty*fpx:.1f})")
+                        resize_tasks.append({
+                            "symbol": sym, "position_side": side, "action": "OPEN", "qty": add_qty, "ref_price": ref_px,
+                        })
+                        resize_meta[sym] = (act, pos, "ADD", add_qty, ref_px)
                 elif delta < 0.0:
-                    red_usdt = abs(delta)
-                    red_qty = compute_qty_for_notional(ref_px, red_usdt, spec)
+                    red_qty = compute_qty_for_notional(ref_px, abs(delta), spec)
                     cur_qty = float(pos["qty"])
                     if 0.0 < red_qty < cur_qty * 0.85 and (red_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
-                        res = await self.api.close_position_market(sym, side, red_qty, ref_px)
-                        if res.get("ok"):
-                            fpx = float(res.get("fill_price") or ref_px)
-                            oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                            slippages_bps.append(oslip)
-                            partial_pos = dict(pos, qty=red_qty)
-                            net = self._record_closed_leg(
-                                sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc, exit_slippage_bps=oslip,
+                        resize_tasks.append({
+                            "symbol": sym, "position_side": side, "action": "CLOSE", "qty": red_qty, "ref_price": ref_px,
+                        })
+                        resize_meta[sym] = (act, pos, "TRIM", red_qty, ref_px)
+
+            use_parallel_open = (
+                (not self.is_air)
+                and hasattr(self.api, "execute_parallel_maker_batch")
+                and ("place_entry_order" not in getattr(self.api, "__dict__", {}))
+                and ("close_position_market" not in getattr(self.api, "__dict__", {}))
+            )
+
+            combined_tasks = open_tasks + resize_tasks
+            if combined_tasks:
+                if use_parallel_open:
+                    batch_results = await self.api.execute_parallel_maker_batch(
+                        combined_tasks,
+                        max_wait_seconds=float(getattr(cfg, "POSTONLY_WAIT_SECONDS", 3600.0)),
+                        chase_interval_seconds=float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0)),
+                        poll_interval_seconds=float(getattr(cfg, "POSTONLY_POLL_SECONDS", 10.0)),
+                        market_fallback=True,
+                        heartbeat_cb=lambda: _refresh_rebal_heartbeat("REBALANCING_OPEN_MAKER"),
+                    )
+                else:
+                    batch_results = {}
+                    for t in combined_tasks:
+                        su_t = t["symbol"]
+                        if t["action"] == "OPEN":
+                            batch_results[su_t] = await self.api.place_entry_order(
+                                su_t, t["position_side"], t["qty"], t["ref_price"], market_fallback=True,
                             )
-                            realized_sum += net
-                            pos["qty"] = cur_qty - red_qty
-                            pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
-                            resized_notes.append(f"{sym.replace('-USDT','')}(-${red_qty*fpx:.1f})")
-                            self._save_trades()
-                if not self.is_air:
-                    await asyncio.sleep(0.4)
+                        else:
+                            batch_results[su_t] = await self.api.close_position_market(
+                                su_t, t["position_side"], t["qty"], t["ref_price"],
+                            )
+                        if not self.is_air:
+                            await asyncio.sleep(0.4)
+
+                # Apply OPEN results
+                for sym, (act, qty, ref_px) in open_meta.items():
+                    side = act["side"]
+                    res = batch_results.get(sym) or {"ok": False, "msg": "NO_OPEN_RESULT"}
+                    if res.get("ok"):
+                        fpx = float(res.get("fill_price") or ref_px)
+                        fqty = float(res.get("qty") or qty)
+                        otype = str(res.get("order_type") or "")
+                        oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                        if otype:
+                            exec_order_types.append(otype)
+                        slippages_bps.append(oslip)
+                        owned_pos[sym] = {
+                            "side": side,
+                            "qty": fqty,
+                            "entry_price": fpx,
+                            "last_price": fpx,
+                            "notional_usdt": round(fpx * fqty, 2),
+                            "unrealized_pnl_usdt": 0.0,
+                            "score": act["score"],
+                            "entry_order_type": otype,
+                            "entry_slippage_bps": round(oslip, 2),
+                            "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                        opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
+                    else:
+                        open_failed_syms.add(sym)
+                        self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
+                    pending_open_syms.discard(sym.upper())
+
+                # Apply RESIZE results
+                for sym, (act, pos, rtype, rqty, ref_px) in resize_meta.items():
+                    res = batch_results.get(sym) or {"ok": False}
+                    if not res.get("ok"):
+                        continue
+                    fpx = float(res.get("fill_price") or ref_px)
+                    fqty = float(res.get("qty") or rqty)
+                    otype = str(res.get("order_type") or "")
+                    oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                    if otype:
+                        exec_order_types.append(otype)
+                    slippages_bps.append(oslip)
+                    if rtype == "ADD":
+                        old_qty = float(pos["qty"])
+                        old_epx = float(pos["entry_price"])
+                        new_qty = old_qty + fqty
+                        pos["entry_price"] = (old_epx * old_qty + fpx * fqty) / new_qty if new_qty > 0 else fpx
+                        pos["qty"] = new_qty
+                        pos["notional_usdt"] = round(new_qty * ref_px, 2)
+                        resized_notes.append(f"{sym.replace('-USDT','')}(+${fqty*fpx:.1f})")
+                    else:
+                        cur_qty = float(pos["qty"])
+                        partial_pos = dict(pos, qty=fqty)
+                        net = self._record_closed_leg(
+                            sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc,
+                            exit_slippage_bps=oslip, exit_order_type=otype,
+                        )
+                        realized_sum += net
+                        pos["qty"] = max(0.0, cur_qty - fqty)
+                        pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
+                        resized_notes.append(f"{sym.replace('-USDT','')}(-${fqty*fpx:.1f})")
+                        self._save_trades()
         finally:
             self.state["pending_symbols"] = []
             self.state["pending_symbols_updated_at"] = 0.0
@@ -748,9 +851,10 @@ class BingXLSBot:
         self._save_trades()
         self._write_heartbeat("REBALANCE_PARTIAL_RETRY" if has_failures and int(self.state.get("slot_retry_count", 0)) < 3 else "REBALANCED")
 
-        maker_n = sum(1 for t in exec_order_types if t in ("MAKER", "MAKER_PARTIAL", "AIR_MAKER"))
+        maker_n = sum(1 for t in exec_order_types if t in ("MAKER", "MAKER_PARTIAL", "MAKER_CLOSE", "AIR_MAKER", "AIR_MAKER_CLOSE"))
         total_n = len(exec_order_types)
         avg_slip = round(sum(slippages_bps) / len(slippages_bps), 2) if slippages_bps else 0.0
+        exec_elapsed_s = round(time.time() - exec_started_ts, 1)
         msg_lines = [
             f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | F7排他: {lock_str})",
             f"- **資金/VT25**: 基準残高 `${sizing_equity:.2f}`{'(実口座連動)' if live_equity is not None else ''} | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S`)",
@@ -760,7 +864,7 @@ class BingXLSBot:
         ]
         if total_n > 0:
             maker_pct = (maker_n / total_n) * 100.0
-            msg_lines.append(f"- **執行品質**: Maker {maker_n}/{total_n} ({maker_pct:.0f}%) | 平均スリッページ `{avg_slip:+.2f} bps`")
+            msg_lines.append(f"- **執行品質**: Maker {maker_n}/{total_n} ({maker_pct:.0f}%) | 平均スリッページ `{avg_slip:+.2f} bps` | 所要 `{exec_elapsed_s:.0f}秒`")
         msg_lines.append(f"- **今回確定損益**: `{realized_sum:+.2f} USDT` | **当日累計**: `{self.state['daily_realized_pnl']:+.2f} USDT`")
         self.notifier.send("\n".join(msg_lines), force_send=True)
         return {
@@ -918,7 +1022,7 @@ class BingXLSBot:
         cross_note = "AIR" if self.is_air else "ON_DEMAND_CROSSED"
         self.notifier.send(
             f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}` + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
-            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
+            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `並列PostOnly(60s追随/最大60m・決済&新規)` | リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )
         last_emg_ts = 0.0

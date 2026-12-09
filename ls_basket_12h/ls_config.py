@@ -87,7 +87,12 @@ VOL_TARGET_MAX_SIDE_LEV: float = 1.20
 MAKER_FEE_RATE: float = 0.0002
 TAKER_FEE_RATE: float = 0.0006
 POSTONLY_MAX_RETRIES: int = 3
-POSTONLY_WAIT_SECONDS: float = 8.0        # Maker 待機後未約定なら成行フォールバックしてドル中立を維持
+POSTONLY_WAIT_SECONDS: float = 3600.0             # 並列 PostOnly 追随の最大待機時間 (60分) ➔ 未約定分のみ成行フォールバック
+POSTONLY_CLOSE_MAX_WAIT_SECONDS: float = 1800.0   # 決済フェーズの並列 Maker 追随上限 (30分・大半は数分で完了)
+POSTONLY_CHASE_INTERVAL_SECONDS: float = 60.0     # 60秒ごとに最新最良気配 (best_bid/best_ask) へ自動追随
+POSTONLY_POLL_SECONDS: float = 10.0               # 10秒ごとに取引所実建玉差分で約定完了を一括監視
+POSTONLY_MAX_SPREAD_PCT: float = 0.02             # 板スプレッド 2% 超の異常気配ガード
+POSTONLY_PARALLEL_MAKER_CLOSE: bool = True        # 決済側にも並列 Maker 追随を適用 (往復 4bps 狙い)
 
 # リスク管理 (6年監査の反例に基づき単銘柄-15% SLは標準無効化、ポートフォリオ全体CB+VT25で制御)
 DAILY_CB_LOSS_PCT: float = 0.10           # 当日確定損失 <= -10% (基準$100なら -$10.0) でリバランス一時停止

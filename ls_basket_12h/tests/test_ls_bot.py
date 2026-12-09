@@ -804,6 +804,195 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertAlmostEqual(res["sizing_equity"], 100.0, places=2)
             self.assertAlmostEqual(res["side_notional"], 90.0, places=1)
 
+    def test_parallel_maker_batch_chases_moved_prices_skips_unchanged_and_supports_close(self) -> None:
+        """Parallel PostOnly batch chases moved quotes, preserves unchanged quotes, and executes Maker closes."""
+        async def _run() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api._specs_cache = {
+                "AAA-USDT": {"qty_precision": 1.0, "price_precision": 2.0, "min_qty": 0.1, "min_usdt": 5.0},
+                "BBB-USDT": {"qty_precision": 1.0, "price_precision": 2.0, "min_qty": 0.1, "min_usdt": 5.0},
+            }
+            api._specs_cache_ts = time.time()
+            api.ensure_leverage = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+            cancel_counts = {"AAA-USDT": 0, "BBB-USDT": 0}
+            async def _fake_cancel(sym: str) -> bool:
+                cancel_counts[sym] = cancel_counts.get(sym, 0) + 1
+                return True
+            api.cancel_all_orders = _fake_cancel  # type: ignore[method-assign]
+
+            # AAA price stays 10.00 (no chase cancel), BBB moves 20.00 -> 19.90 (triggers chase replace)
+            book_state = {"AAA-USDT": (10.00, 10.02), "BBB-USDT": (19.98, 20.00)}
+            api.fetch_book_ticker = lambda s: book_state[s]  # type: ignore[method-assign]
+
+            limit_orders: list[dict] = []
+            market_orders: list[dict] = []
+            async def _fake_req(method: str, endpoint: str, params=None, **kwargs):
+                if endpoint == "/openApi/swap/v2/trade/order" and method == "POST":
+                    p = dict(params or {})
+                    if p.get("type") == "LIMIT":
+                        limit_orders.append(p)
+                        return {"code": 0, "data": {"order": {"orderId": f"OID_{len(limit_orders)}", "status": "NEW"}}}
+                    market_orders.append(p)
+                    return {"code": 0, "data": {"order": {"avgPrice": "10.0", "executedQty": str(p.get("quantity", 0))}}}
+                return {"code": 0, "data": {}}
+            api._request = _fake_req  # type: ignore[method-assign]
+            api.get_order_status = AsyncMock(return_value={"status": "FILLED", "avg_price": 0.0, "executed_qty": 0.0})  # type: ignore[method-assign]
+
+            # Poll sequence: 0=pre(empty), 1=poll1(unfilled; BBB quote moves), 2=fresh after BBB cancel(still 0), 3=poll2(both filled!)
+            poll_idx = {"n": 0}
+            async def _fake_pos():
+                poll_idx["n"] += 1
+                n = poll_idx["n"]
+                if n == 1:
+                    return {}
+                if n == 2:
+                    book_state["BBB-USDT"] = (19.88, 19.90)
+                    return {}
+                if n == 3:
+                    return {}
+                return {
+                    ("AAA-USDT", "LONG"): {"symbol": "AAA-USDT", "side": "LONG", "qty": 2.0, "entry_price": 10.00},
+                    ("BBB-USDT", "SHORT"): {"symbol": "BBB-USDT", "side": "SHORT", "qty": 1.0, "entry_price": 19.90},
+                }
+            api.get_all_positions_by_leg = _fake_pos  # type: ignore[method-assign]
+
+            hb_calls = {"n": 0}
+            res = await api.execute_parallel_maker_batch(
+                [
+                    {"symbol": "AAA-USDT", "position_side": "LONG", "action": "OPEN", "qty": 2.0, "ref_price": 10.00},
+                    {"symbol": "BBB-USDT", "position_side": "SHORT", "action": "OPEN", "qty": 1.0, "ref_price": 20.00},
+                ],
+                max_wait_seconds=2.0,
+                chase_interval_seconds=0.06,
+                poll_interval_seconds=0.03,
+                heartbeat_cb=lambda: hb_calls.__setitem__("n", hb_calls["n"] + 1),
+            )
+            self.assertEqual(len(market_orders), 0)
+            self.assertTrue(res["AAA-USDT"]["ok"] and res["BBB-USDT"]["ok"])
+            self.assertEqual(res["AAA-USDT"]["order_type"], "MAKER")
+            self.assertEqual(res["BBB-USDT"]["order_type"], "MAKER")
+            # AAA had 1 initial LIMIT (never chase-replaced); BBB had 2 LIMITs (initial 20.00 + chased 19.90)
+            aaa_lims = [o for o in limit_orders if o["symbol"] == "AAA-USDT"]
+            bbb_lims = [o for o in limit_orders if o["symbol"] == "BBB-USDT"]
+            self.assertEqual(len(aaa_lims), 1)
+            self.assertGreaterEqual(len(bbb_lims), 2)
+            self.assertAlmostEqual(float(bbb_lims[-1]["price"]), 19.90, places=2)
+
+            # Now test parallel CLOSE Maker fill (position drops from 2.0 -> 0.0)
+            close_pos_seq = [
+                {("AAA-USDT", "LONG"): {"symbol": "AAA-USDT", "side": "LONG", "qty": 2.0, "entry_price": 10.00}},
+                {},
+            ]
+            api.get_all_positions_by_leg = AsyncMock(side_effect=close_pos_seq)  # type: ignore[method-assign]
+            res_c = await api.execute_parallel_maker_batch(
+                [{"symbol": "AAA-USDT", "position_side": "LONG", "action": "CLOSE", "qty": 2.0, "ref_price": 10.02}],
+                max_wait_seconds=1.0,
+                chase_interval_seconds=0.2,
+                poll_interval_seconds=0.02,
+            )
+            self.assertTrue(res_c["AAA-USDT"]["ok"])
+            self.assertEqual(res_c["AAA-USDT"]["order_type"], "MAKER_CLOSE")
+            self.assertAlmostEqual(res_c["AAA-USDT"]["qty"], 2.0, places=4)
+            self.assertEqual(len(market_orders), 0)
+
+        asyncio.run(_run())
+
+    def test_parallel_maker_batch_prevents_overfill_on_fill_just_before_chase_cancel(self) -> None:
+        """If order fills right before chase cancel, post-cancel position delta stops re-placement & market fallback."""
+        async def _run() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api._specs_cache = {"SOL-USDT": {"qty_precision": 1.0, "price_precision": 2.0, "min_qty": 0.1, "min_usdt": 5.0}}
+            api._specs_cache_ts = time.time()
+            api.ensure_leverage = AsyncMock(return_value=None)  # type: ignore[method-assign]
+            api.cancel_all_orders = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            px_seq = [(100.0, 100.1), (100.5, 100.6), (100.5, 100.6)]
+            api.fetch_book_ticker = lambda _s: px_seq.pop(0) if len(px_seq) > 1 else px_seq[0]  # type: ignore[method-assign]
+
+            order_calls: list[dict] = []
+            async def _fake_req(method: str, endpoint: str, params=None, **kwargs):
+                if endpoint == "/openApi/swap/v2/trade/order" and method == "POST":
+                    order_calls.append(dict(params or {}))
+                    return {"code": 0, "data": {"order": {"orderId": "OID1", "status": "NEW"}}}
+                return {"code": 0, "data": {}}
+            api._request = _fake_req  # type: ignore[method-assign]
+
+            # 1=pre(0), 2=poll(still 0 -> chase triggers cancel), 3=post-cancel fresh check(already filled 1.0!)
+            api.get_all_positions_by_leg = AsyncMock(side_effect=[
+                {},
+                {},
+                {("SOL-USDT", "LONG"): {"symbol": "SOL-USDT", "side": "LONG", "qty": 1.0, "entry_price": 100.0}},
+            ])  # type: ignore[method-assign]
+
+            res = await api.execute_parallel_maker_batch(
+                [{"symbol": "SOL-USDT", "position_side": "LONG", "action": "OPEN", "qty": 1.0, "ref_price": 100.0}],
+                max_wait_seconds=1.5,
+                chase_interval_seconds=0.05,
+                poll_interval_seconds=0.06,
+            )
+            self.assertTrue(res["SOL-USDT"]["ok"])
+            self.assertEqual(res["SOL-USDT"]["order_type"], "MAKER")
+            self.assertEqual(len(order_calls), 1, "Must NEVER place second LIMIT or MARKET after post-cancel fill detected")
+
+        asyncio.run(_run())
+
+    def test_parallel_maker_batch_timeout_residual_fallback_and_fail_closed(self) -> None:
+        """On deadline, settle ONLY exact unfilled residual via MARKET; fail closed if final position API fails."""
+        async def _run() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api._specs_cache = {"LINK-USDT": {"qty_precision": 1.0, "price_precision": 3.0, "min_qty": 0.1, "min_usdt": 5.0}}
+            api._specs_cache_ts = time.time()
+            api.ensure_leverage = AsyncMock(return_value=None)  # type: ignore[method-assign]
+            api.cancel_all_orders = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            api.fetch_book_ticker = lambda _s: (10.0, 10.02)  # type: ignore[method-assign]
+
+            market_qtys: list[float] = []
+            async def _fake_req(method: str, endpoint: str, params=None, **kwargs):
+                if endpoint == "/openApi/swap/v2/trade/order" and method == "POST":
+                    p = dict(params or {})
+                    if p.get("type") == "LIMIT":
+                        return {"code": 0, "data": {"order": {"orderId": "OID_P", "status": "NEW"}}}
+                    market_qtys.append(float(p["quantity"]))
+                    return {"code": 0, "data": {"order": {"avgPrice": "10.05", "executedQty": str(p["quantity"])}}}
+                return {"code": 0, "data": {}}
+            api._request = _fake_req  # type: ignore[method-assign]
+
+            # Partial fill 4.0 out of 10.0 before deadline -> fallback MUST order exactly 6.0 (not 10.0)
+            partial_leg = {("LINK-USDT", "LONG"): {"symbol": "LINK-USDT", "side": "LONG", "qty": 4.0, "entry_price": 10.0}}
+            pos_calls = {"n": 0}
+            async def _pos_partial():
+                pos_calls["n"] += 1
+                return {} if pos_calls["n"] == 1 else partial_leg
+            api.get_all_positions_by_leg = _pos_partial  # type: ignore[method-assign]
+            hb_ticks = {"n": 0}
+            res = await api.execute_parallel_maker_batch(
+                [{"symbol": "LINK-USDT", "position_side": "LONG", "action": "OPEN", "qty": 10.0, "ref_price": 10.0}],
+                max_wait_seconds=0.12,
+                chase_interval_seconds=0.05,
+                poll_interval_seconds=0.03,
+                heartbeat_cb=lambda: hb_ticks.__setitem__("n", hb_ticks["n"] + 1),
+            )
+            self.assertTrue(res["LINK-USDT"]["ok"])
+            self.assertEqual(res["LINK-USDT"]["order_type"], "PARTIAL_PLUS_MARKET")
+            self.assertEqual(market_qtys, [6.0])
+            self.assertAlmostEqual(res["LINK-USDT"]["qty"], 10.0, places=4)
+            self.assertGreaterEqual(hb_ticks["n"], 1)
+
+            # Fail-closed when final position snapshot returns None
+            market_qtys.clear()
+            api.get_all_positions_by_leg = AsyncMock(side_effect=[{}, None])  # type: ignore[method-assign]
+            res_fc = await api.execute_parallel_maker_batch(
+                [{"symbol": "LINK-USDT", "position_side": "LONG", "action": "OPEN", "qty": 10.0, "ref_price": 10.0}],
+                max_wait_seconds=0.0,
+                chase_interval_seconds=0.5,
+                poll_interval_seconds=0.02,
+            )
+            self.assertFalse(res_fc["LINK-USDT"]["ok"])
+            self.assertEqual(res_fc["LINK-USDT"]["msg"], "FINAL_POS_UNKNOWN_FAIL_CLOSED")
+            self.assertEqual(market_qtys, [])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ import hmac
 import time
 import urllib.parse
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 import requests
@@ -657,3 +657,413 @@ class BingXLSAPI:
                 "slippage_bps": _calc_slippage_bps(avg_px, float(ref_price), order_side),
             }
         return {"ok": False, "msg": str(res.get("msg", "CLOSE_FAILED"))}
+
+    def _safe_best_maker_price(
+        self,
+        symbol: str,
+        order_side: str,
+        fallback_px: float,
+    ) -> Tuple[float, float]:
+        """Fetch production best_bid (BUY) or best_ask (SELL) and mid price with spread sanity guard."""
+        bid, ask = self.fetch_book_ticker(symbol)
+        if bid and ask and bid > 0.0 and ask > 0.0 and bid <= ask:
+            mid = 0.5 * (bid + ask)
+            spread_pct = (ask - bid) / mid if mid > 0.0 else 1.0
+            if spread_pct <= float(getattr(cfg, "POSTONLY_MAX_SPREAD_PCT", 0.02)):
+                px = bid if order_side == "BUY" else ask
+                return float(px), float(mid)
+        return float(fallback_px), float(fallback_px)
+
+    async def _place_single_postonly_limit(
+        self,
+        symbol: str,
+        order_side: str,
+        position_side: str,
+        qty: float,
+        base_px: float,
+        spec: Dict[str, float],
+    ) -> Dict[str, Any]:
+        """Submit a PostOnly LIMIT order with up to POSTONLY_MAX_RETRIES tick-backoff attempts."""
+        p_prec = int(spec.get("price_precision", 4))
+        q_prec = int(spec.get("qty_precision", 2))
+        q_val = quantize_decimal(qty, q_prec)
+        if q_val <= 0.0:
+            return {"placed": False, "filled": False, "order_id": "", "price": 0.0, "msg": "QTY_ZERO"}
+        tick = 10.0 ** (-p_prec)
+        last_msg = "POSTONLY_REJECTED"
+        for attempt in range(max(1, int(cfg.POSTONLY_MAX_RETRIES))):
+            cur_base, _ = self._safe_best_maker_price(symbol, order_side, base_px) if attempt > 0 else (base_px, base_px)
+            raw_px = (cur_base - attempt * tick) if order_side == "BUY" else (cur_base + attempt * tick)
+            px = quantize_decimal(max(tick, raw_px), p_prec)
+            res = await self._request(
+                "POST",
+                "/openApi/swap/v2/trade/order",
+                params={
+                    "symbol": symbol,
+                    "side": order_side,
+                    "positionSide": position_side,
+                    "type": "LIMIT",
+                    "timeInForce": "PostOnly",
+                    "price": px,
+                    "quantity": q_val,
+                },
+                signed=True,
+            )
+            if res.get("code") == 0:
+                od = (res.get("data") or {}).get("order") or res.get("data") or {}
+                oid = str(od.get("orderId", ""))
+                st = str(od.get("status", "")).upper()
+                if st == "FILLED":
+                    fpx = float(od.get("avgPrice") or od.get("price") or px)
+                    fqty = float(od.get("executedQty") or q_val)
+                    return {"placed": True, "filled": True, "order_id": oid, "price": fpx, "exec_qty": fqty}
+                if oid and st not in ("CANCELLED", "CANCELED", "REJECTED"):
+                    return {"placed": True, "filled": False, "order_id": oid, "price": px, "exec_qty": 0.0}
+                last_msg = f"STATUS_{st}"
+            else:
+                last_msg = str(res.get("msg", f"CODE_{res.get('code')}"))
+            await asyncio.sleep(0.25)
+        return {"placed": False, "filled": False, "order_id": "", "price": 0.0, "msg": last_msg}
+
+    async def execute_parallel_maker_batch(
+        self,
+        tasks: List[Dict[str, Any]],
+        max_wait_seconds: Optional[float] = None,
+        chase_interval_seconds: Optional[float] = None,
+        poll_interval_seconds: Optional[float] = None,
+        market_fallback: bool = True,
+        heartbeat_cb: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Execute a batch of OPEN/CLOSE orders in parallel via PostOnly LIMIT with periodic top-of-book chase.
+
+        Guarantees:
+          - Position-delta truth (`get_all_positions_by_leg`) before every chase replace and market fallback (zero over-fill).
+          - Fail-closed if exchange position snapshot is unavailable.
+          - Skips cancel/replace when best_bid/best_ask is unchanged to preserve queue priority & avoid rate limits.
+          - Periodic `heartbeat_cb()` keeps watchdog heartbeat and Bot #1 TOCTOU pending_symbols TTL fresh.
+        """
+        if not tasks:
+            return {}
+
+        eff_max_wait = float(cfg.POSTONLY_WAIT_SECONDS if max_wait_seconds is None else max_wait_seconds)
+        eff_chase = max(0.05, float(cfg.POSTONLY_CHASE_INTERVAL_SECONDS if chase_interval_seconds is None else chase_interval_seconds))
+        eff_poll = max(0.01, min(eff_chase, float(cfg.POSTONLY_POLL_SECONDS if poll_interval_seconds is None else poll_interval_seconds)))
+
+        results: Dict[str, Dict[str, Any]] = {}
+        if self.is_air:
+            for t in tasks:
+                su = str(t["symbol"]).upper()
+                act = str(t.get("action", "OPEN")).upper()
+                spec = self.get_spec(su)
+                q_val = quantize_decimal(float(t.get("qty", 0.0)), int(spec.get("qty_precision", 2)))
+                results[su] = {
+                    "ok": q_val > 0.0,
+                    "fill_price": float(t.get("ref_price", 0.0)),
+                    "qty": q_val,
+                    "order_type": "AIR_MAKER_CLOSE" if act == "CLOSE" else "AIR_MAKER",
+                    "slippage_bps": 0.0,
+                }
+            return results
+
+        pre_legs = await self.get_all_positions_by_leg()
+        if pre_legs is None:
+            for t in tasks:
+                results[str(t["symbol"]).upper()] = {"ok": False, "msg": "PRE_POSITION_FETCH_FAILED"}
+            return results
+
+        active: Dict[str, Dict[str, Any]] = {}
+        now_ts = time.time()
+        for t in tasks:
+            su = str(t["symbol"]).upper()
+            pside = str(t["position_side"]).upper()
+            act = str(t.get("action", "OPEN")).upper()
+            order_side = ("BUY" if pside == "LONG" else "SELL") if act == "OPEN" else ("SELL" if pside == "LONG" else "BUY")
+            spec = self.get_spec(su)
+            q_prec = int(spec.get("qty_precision", 2))
+            p_prec = int(spec.get("price_precision", 4))
+            ref_px = float(t.get("ref_price", 0.0))
+            pre_info = pre_legs.get((su, pside))
+            pre_qty = float(pre_info.get("qty", 0.0)) if pre_info else 0.0
+            req_qty = quantize_decimal(float(t.get("qty", 0.0)), q_prec)
+            if act == "CLOSE":
+                req_qty = quantize_decimal(min(req_qty, pre_qty), q_prec)
+            if req_qty <= 0.0:
+                results[su] = {
+                    "ok": (act == "CLOSE"),
+                    "fill_price": ref_px,
+                    "qty": 0.0,
+                    "order_type": "ALREADY_FLAT" if act == "CLOSE" else "QTY_ZERO",
+                    "slippage_bps": 0.0,
+                    "msg": "" if act == "CLOSE" else "QTY_ZERO",
+                }
+                continue
+
+            if act == "OPEN":
+                await self.ensure_leverage(su)
+            await self.cancel_all_orders(su)
+
+            best_px, mid_px = self._safe_best_maker_price(su, order_side, ref_px)
+            placed = await self._place_single_postonly_limit(su, order_side, pside, req_qty, best_px, spec)
+            if placed.get("filled"):
+                fpx = float(placed.get("price") or best_px)
+                fqty = float(placed.get("exec_qty") or req_qty)
+                results[su] = {
+                    "ok": True,
+                    "fill_price": fpx,
+                    "qty": fqty,
+                    "order_type": "MAKER_CLOSE" if act == "CLOSE" else "MAKER",
+                    "slippage_bps": _calc_slippage_bps(fpx, mid_px, order_side),
+                }
+            else:
+                active[su] = {
+                    "symbol": su,
+                    "position_side": pside,
+                    "action": act,
+                    "order_side": order_side,
+                    "spec": spec,
+                    "q_prec": q_prec,
+                    "p_prec": p_prec,
+                    "tick": 10.0 ** (-p_prec),
+                    "tol": 0.5 * (10.0 ** (-q_prec)),
+                    "ref_px": ref_px,
+                    "mid_px": mid_px,
+                    "pre_qty": pre_qty,
+                    "target_qty": req_qty,
+                    "order_id": str(placed.get("order_id", "")),
+                    "placed_px": float(placed.get("price") or best_px),
+                    "last_valid_px": best_px,
+                    "last_chase_ts": now_ts,
+                    "filled_qty": 0.0,
+                    "weighted_px_sum": 0.0,
+                    "weighted_qty_sum": 0.0,
+                    "prev_checked_filled": 0.0,
+                }
+            await asyncio.sleep(0.25)
+
+        def _delta_filled(st: Dict[str, Any], legs_map: Dict[Tuple[str, str], Dict[str, Any]]) -> Tuple[float, float]:
+            info = legs_map.get((st["symbol"], st["position_side"]))
+            cur_qty = float(info.get("qty", 0.0)) if info else 0.0
+            if st["action"] == "OPEN":
+                return max(0.0, cur_qty - st["pre_qty"]), cur_qty
+            return max(0.0, st["pre_qty"] - cur_qty), cur_qty
+
+        def _record_incremental_fill(st: Dict[str, Any], new_filled: float, est_px: float) -> None:
+            inc = max(0.0, new_filled - st["prev_checked_filled"])
+            if inc > 0.0 and est_px > 0.0:
+                st["weighted_px_sum"] += inc * est_px
+                st["weighted_qty_sum"] += inc
+                st["prev_checked_filled"] = new_filled
+            st["filled_qty"] = max(st["filled_qty"], new_filled)
+
+        def _avg_maker_px(st: Dict[str, Any]) -> float:
+            if st["weighted_qty_sum"] > 0.0:
+                return st["weighted_px_sum"] / st["weighted_qty_sum"]
+            return st["placed_px"] or st["last_valid_px"] or st["ref_px"]
+
+        deadline = time.time() + max(0.0, eff_max_wait)
+        last_hb_ts = time.time()
+        while active and time.time() < deadline:
+            sleep_s = min(eff_poll, max(0.01, deadline - time.time()))
+            await asyncio.sleep(sleep_s)
+
+            now_loop = time.time()
+            if heartbeat_cb is not None and (now_loop - last_hb_ts) >= min(30.0, eff_chase):
+                try:
+                    heartbeat_cb()
+                except Exception:
+                    pass
+                last_hb_ts = now_loop
+
+            cur_legs = await self.get_all_positions_by_leg()
+            if cur_legs is None:
+                continue
+
+            for su in list(active.keys()):
+                st = active[su]
+                filled_q, cur_q = _delta_filled(st, cur_legs)
+                _record_incremental_fill(st, filled_q, st["placed_px"] or st["last_valid_px"])
+
+                if filled_q >= (st["target_qty"] - st["tol"]) or (st["action"] == "CLOSE" and cur_q <= st["tol"]):
+                    await self.cancel_all_orders(su)
+                    fpx = _avg_maker_px(st)
+                    if st["order_id"]:
+                        od_st = await self.get_order_status(su, st["order_id"])
+                        if float(od_st.get("avg_price") or 0.0) > 0.0:
+                            fpx = float(od_st["avg_price"])
+                    results[su] = {
+                        "ok": True,
+                        "fill_price": fpx,
+                        "qty": quantize_decimal(min(filled_q, st["target_qty"]) if st["action"] == "CLOSE" else filled_q, st["q_prec"]),
+                        "order_type": "MAKER_CLOSE" if st["action"] == "CLOSE" else "MAKER",
+                        "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                    }
+                    active.pop(su, None)
+                    continue
+
+                rem_q = quantize_decimal(max(0.0, st["target_qty"] - filled_q), st["q_prec"])
+                min_usdt = float(st["spec"].get("min_usdt", 5.0))
+                min_qty = float(st["spec"].get("min_qty", 0.0))
+                if st["action"] == "OPEN" and filled_q > 0.0 and (
+                    rem_q <= 0.0 or (min_qty > 0.0 and rem_q < min_qty) or (rem_q * st["last_valid_px"] < min_usdt)
+                ):
+                    await self.cancel_all_orders(su)
+                    fpx = _avg_maker_px(st)
+                    results[su] = {
+                        "ok": True,
+                        "fill_price": fpx,
+                        "qty": quantize_decimal(filled_q, st["q_prec"]),
+                        "order_type": "MAKER_PARTIAL",
+                        "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                    }
+                    active.pop(su, None)
+                    continue
+
+                if (now_loop - st["last_chase_ts"]) >= eff_chase and time.time() < deadline:
+                    st["last_chase_ts"] = now_loop
+                    new_best, _ = self._safe_best_maker_price(su, st["order_side"], st["last_valid_px"])
+                    st["last_valid_px"] = new_best
+                    price_moved = abs(new_best - st["placed_px"]) >= (st["tick"] * 0.5)
+                    if (not st["order_id"]) or price_moved:
+                        if st["order_id"]:
+                            await self.cancel_all_orders(su)
+                            fresh_legs = await self.get_all_positions_by_leg()
+                            if fresh_legs is None:
+                                st["order_id"] = ""
+                                continue
+                            filled_q, cur_q = _delta_filled(st, fresh_legs)
+                            _record_incremental_fill(st, filled_q, st["placed_px"] or new_best)
+                            rem_q = quantize_decimal(max(0.0, st["target_qty"] - filled_q), st["q_prec"])
+                            if filled_q >= (st["target_qty"] - st["tol"]) or (st["action"] == "CLOSE" and cur_q <= st["tol"]):
+                                fpx = _avg_maker_px(st)
+                                results[su] = {
+                                    "ok": True,
+                                    "fill_price": fpx,
+                                    "qty": quantize_decimal(filled_q, st["q_prec"]),
+                                    "order_type": "MAKER_CLOSE" if st["action"] == "CLOSE" else "MAKER",
+                                    "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                                }
+                                active.pop(su, None)
+                                continue
+                            if st["action"] == "CLOSE":
+                                rem_q = quantize_decimal(min(rem_q, cur_q), st["q_prec"])
+                        if rem_q > 0.0:
+                            re_p = await self._place_single_postonly_limit(
+                                su, st["order_side"], st["position_side"], rem_q, new_best, st["spec"],
+                            )
+                            if re_p.get("filled"):
+                                _record_incremental_fill(st, st["filled_qty"] + float(re_p.get("exec_qty") or rem_q), float(re_p.get("price") or new_best))
+                                fpx = _avg_maker_px(st)
+                                results[su] = {
+                                    "ok": True,
+                                    "fill_price": fpx,
+                                    "qty": quantize_decimal(st["filled_qty"], st["q_prec"]),
+                                    "order_type": "MAKER_CLOSE" if st["action"] == "CLOSE" else "MAKER",
+                                    "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                                }
+                                active.pop(su, None)
+                            else:
+                                st["order_id"] = str(re_p.get("order_id", ""))
+                                st["placed_px"] = float(re_p.get("price") or new_best)
+                            await asyncio.sleep(0.25)
+
+        if active:
+            for su in list(active.keys()):
+                await self.cancel_all_orders(su)
+                await asyncio.sleep(0.15)
+
+            final_legs = await self.get_all_positions_by_leg()
+            for su, st in active.items():
+                if final_legs is None:
+                    results[su] = {"ok": False, "msg": "FINAL_POS_UNKNOWN_FAIL_CLOSED"}
+                    continue
+                filled_q, cur_q = _delta_filled(st, final_legs)
+                _record_incremental_fill(st, filled_q, st["placed_px"] or st["last_valid_px"])
+                rem_q = quantize_decimal(max(0.0, st["target_qty"] - filled_q), st["q_prec"])
+                if st["action"] == "CLOSE":
+                    rem_q = quantize_decimal(min(rem_q, cur_q), st["q_prec"])
+
+                if rem_q <= st["tol"] or (st["action"] == "CLOSE" and cur_q <= st["tol"]):
+                    fpx = _avg_maker_px(st)
+                    results[su] = {
+                        "ok": True,
+                        "fill_price": fpx,
+                        "qty": quantize_decimal(filled_q, st["q_prec"]),
+                        "order_type": "MAKER_CLOSE" if st["action"] == "CLOSE" else "MAKER",
+                        "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                    }
+                    continue
+
+                min_usdt = float(st["spec"].get("min_usdt", 5.0))
+                min_qty = float(st["spec"].get("min_qty", 0.0))
+                if st["action"] == "OPEN" and filled_q > 0.0 and (
+                    (min_qty > 0.0 and rem_q < min_qty) or (rem_q * st["last_valid_px"] < min_usdt)
+                ):
+                    fpx = _avg_maker_px(st)
+                    results[su] = {
+                        "ok": True,
+                        "fill_price": fpx,
+                        "qty": quantize_decimal(filled_q, st["q_prec"]),
+                        "order_type": "MAKER_PARTIAL",
+                        "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                    }
+                    continue
+
+                if not market_fallback:
+                    if filled_q > 0.0:
+                        fpx = _avg_maker_px(st)
+                        results[su] = {
+                            "ok": True,
+                            "fill_price": fpx,
+                            "qty": quantize_decimal(filled_q, st["q_prec"]),
+                            "order_type": "MAKER_PARTIAL",
+                            "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                        }
+                    else:
+                        results[su] = {"ok": False, "msg": "POSTONLY_TIMEOUT_NO_FALLBACK"}
+                    continue
+
+                res_m = await self._request(
+                    "POST",
+                    "/openApi/swap/v2/trade/order",
+                    params={
+                        "symbol": su,
+                        "side": st["order_side"],
+                        "positionSide": st["position_side"],
+                        "type": "MARKET",
+                        "quantity": rem_q,
+                    },
+                    signed=True,
+                )
+                if res_m.get("code") == 0:
+                    od = (res_m.get("data") or {}).get("order") or res_m.get("data") or {}
+                    m_px = float(od.get("avgPrice") or st["last_valid_px"] or st["ref_px"])
+                    m_qty = float(od.get("executedQty") or rem_q)
+                    tot_q = quantize_decimal(filled_q + m_qty, st["q_prec"])
+                    maker_px = _avg_maker_px(st)
+                    comb_px = ((maker_px * filled_q) + (m_px * m_qty)) / max(filled_q + m_qty, 1e-12)
+                    if st["action"] == "CLOSE":
+                        otype = "PARTIAL_MAKER_CLOSE" if filled_q > 0.0 else "MARKET_CLOSE"
+                    else:
+                        otype = "PARTIAL_PLUS_MARKET" if filled_q > 0.0 else "MARKET_FALLBACK"
+                    results[su] = {
+                        "ok": True,
+                        "fill_price": comb_px,
+                        "qty": tot_q,
+                        "order_type": otype,
+                        "slippage_bps": _calc_slippage_bps(comb_px, st["mid_px"], st["order_side"]),
+                    }
+                elif filled_q > 0.0:
+                    fpx = _avg_maker_px(st)
+                    results[su] = {
+                        "ok": True,
+                        "fill_price": fpx,
+                        "qty": quantize_decimal(filled_q, st["q_prec"]),
+                        "order_type": "MAKER_PARTIAL",
+                        "slippage_bps": _calc_slippage_bps(fpx, st["mid_px"], st["order_side"]),
+                        "partial_fallback_failed": True,
+                    }
+                else:
+                    results[su] = {"ok": False, "msg": str(res_m.get("msg", "MARKET_FALLBACK_FAILED"))}
+                await asyncio.sleep(0.25)
+
+        return results
