@@ -30,7 +30,9 @@ from bingx_ls_api import BingXLSAPI, compute_qty_for_notional
 from discord_notifier import LSDiscordNotifier
 from ls_data import fetch_universe_1h_orderflow
 from ls_strategy import (
+    compute_effective_basket_sizing,
     compute_symbol_features,
+    compute_vol_target_side_leverage,
     plan_rebalance_actions,
     select_rebalance_targets,
 )
@@ -177,6 +179,13 @@ class BingXLSBot:
             "slot_last_retry_ts": 0.0,
             "daily_cb_day": "",
             "daily_realized_pnl": 0.0,
+            "virtual_equity_usdt": float(cfg.BASE_EQUITY_USDT),
+            "last_slot_equity_usdt": float(cfg.BASE_EQUITY_USDT),
+            "last_slot_side_lev": float(cfg.DEFAULT_SIDE_LEVERAGE),
+            "current_side_lev": float(cfg.DEFAULT_SIDE_LEVERAGE),
+            "realized_ann_vol": None,
+            "slot_base_returns": [],
+            "fr_coverage_pct": None,
             "last_hourly_report_hour_jst": "",
             "positions": {},  # {SYMBOL: {side, qty, entry_price, notional_usdt, opened_at_jst, score}}
             "active_symbols": [],
@@ -188,6 +197,7 @@ class BingXLSBot:
             return default_state
         for k, v in default_state.items():
             loaded.setdefault(k, v)
+        loaded["strategy"] = cfg.STRATEGY_NAME
         return loaded
 
     def _save_state(self) -> None:
@@ -242,6 +252,10 @@ class BingXLSBot:
             "active_symbols": sorted(pos.keys()),
             "last_rebalance_slot": self.state.get("last_rebalance_slot", ""),
             "daily_realized_pnl": round(float(self.state.get("daily_realized_pnl", 0.0) or 0.0), 4),
+            "virtual_equity_usdt": round(float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT), 2),
+            "current_side_lev": round(float(self.state.get("current_side_lev", cfg.DEFAULT_SIDE_LEVERAGE) or cfg.DEFAULT_SIDE_LEVERAGE), 3),
+            "realized_ann_vol": self.state.get("realized_ann_vol"),
+            "fr_coverage_pct": self.state.get("fr_coverage_pct"),
             "note": note,
         }
         _atomic_write_json(self.heartbeat_path, payload)
@@ -272,6 +286,8 @@ class BingXLSBot:
 
         self._reset_daily_cb_if_needed(now_utc)
         self.state["daily_realized_pnl"] = round(float(self.state.get("daily_realized_pnl", 0.0)) + net, 4)
+        cur_veq = float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT)
+        self.state["virtual_equity_usdt"] = round(max(10.0, cur_veq + net), 4)
 
         rec = {
             "symbol": symbol,
@@ -360,12 +376,12 @@ class BingXLSBot:
             marked_any = True
 
             ret = ((cur_px - epx) / epx) if side == "LONG" else ((epx - cur_px) / epx)
-            if ret <= -abs(cfg.EMERGENCY_SINGLE_LEG_SL_PCT):
+            if bool(getattr(cfg, "EMERGENCY_SINGLE_LEG_SL_ENABLED", False)) and ret <= -abs(cfg.EMERGENCY_SINGLE_LEG_SL_PCT):
                 res = await self.api.close_position_market(sym, side, qty, cur_px)
                 if res.get("ok"):
                     fill_px = float(res.get("fill_price") or cur_px)
                     net = self._record_closed_leg(
-                        sym, pos, fill_px, "EMERGENCY_SL_15PCT", now_utc,
+                        sym, pos, fill_px, f"EMERGENCY_SL_{int(round(cfg.EMERGENCY_SINGLE_LEG_SL_PCT*100))}PCT", now_utc,
                         exit_slippage_bps=float(res.get("slippage_bps", 0.0) or 0.0),
                     )
                     pos_map.pop(sym, None)
@@ -398,14 +414,16 @@ class BingXLSBot:
                     self._write_heartbeat("RETRY_COOLDOWN")
                     return {"executed": False, "reason": "RETRY_COOLDOWN"}
 
-        # Daily CB check
+        # Daily CB check (relative to virtual equity or fixed cap)
         daily_pnl = float(self.state.get("daily_realized_pnl", 0.0) or 0.0)
-        if (not force) and daily_pnl <= -abs(cfg.DAILY_CB_LOSS_USDT):
+        base_veq = float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT)
+        cb_limit = max(float(cfg.DAILY_CB_LOSS_USDT), base_veq * float(getattr(cfg, "DAILY_CB_LOSS_PCT", 0.10)))
+        if (not force) and daily_pnl <= -abs(cb_limit):
             self._write_heartbeat("DAILY_CB_PAUSED")
-            self.notifier.send(f"🛑 日次損失CB発動中 (当日 {daily_pnl:+.2f} <= -{cfg.DAILY_CB_LOSS_USDT:.2f} USDT) のためリバランス見送り", force_send=True)
+            self.notifier.send(f"🛑 日次損失CB発動中 (当日 {daily_pnl:+.2f} <= -{cb_limit:.2f} USDT) のためリバランス見送り", force_send=True)
             return {"executed": False, "reason": "DAILY_CB_PAUSED"}
 
-        # 1) Sync owned positions & detect Bot #1 locked symbols
+        # 1) Sync owned positions & detect Bot #1 locked symbols + exchange tradable universe
         ex_pos = await self.sync_positions_with_exchange()
         owned_pos = self.state.get("positions") or {}
         locked_syms: Set[str] = set()
@@ -415,9 +433,59 @@ class BingXLSBot:
                 bot4_owned_symbols=set(owned_pos.keys()),
             )
 
-        # 2) Fetch strictly closed 1h OHLCV + OrderFlow for U21 universe
-        ohlcv_map = fetch_universe_1h_orderflow(cfg.UNIVERSE_SYMBOLS, limit=cfg.CANDLE_FETCH_HOURS)
+        tradable_set: Set[str] = set()
+        if hasattr(self.api, "fetch_tradable_symbols") and (not self.is_air):
+            tradable_set = self.api.fetch_tradable_symbols()
+        if tradable_set:
+            universe_pool = [s for s in cfg.UNIVERSE_SYMBOLS if str(s).strip().upper() in tradable_set]
+        else:
+            universe_pool = list(cfg.UNIVERSE_SYMBOLS)
+
+        # 2) Fetch strictly closed 1h OHLCV + OrderFlow + 7d Funding Rate for universe
+        ohlcv_map = fetch_universe_1h_orderflow(universe_pool, limit=cfg.CANDLE_FETCH_HOURS)
         features = compute_symbol_features(ohlcv_map, excluded_symbols=locked_syms)
+        fr_ok_cnt = sum(1 for f in features.values() if f.get("factor_count", 2.0) >= 3.0)
+        fr_cov_pct = round((fr_ok_cnt / max(1, len(features))) * 100.0, 1) if features else 0.0
+        self.state["fr_coverage_pct"] = fr_cov_pct
+
+        # Update mark-to-market virtual equity & record causal slot base return for VT25 (once per new slot)
+        upnl_now = 0.0
+        for sym, pos in owned_pos.items():
+            px = float((features.get(sym) or {}).get("close") or pos.get("last_price") or pos.get("entry_price") or 0.0)
+            if px > 0.0:
+                pos["last_price"] = px
+                qty_p = float(pos.get("qty", 0.0) or 0.0)
+                epx_p = float(pos.get("entry_price", 0.0) or 0.0)
+                side_p = str(pos.get("side", "LONG")).upper()
+                pos["notional_usdt"] = round(qty_p * px, 2)
+                upnl_p = ((px - epx_p) * qty_p) if side_p == "LONG" else ((epx_p - px) * qty_p)
+                pos["unrealized_pnl_usdt"] = round(upnl_p, 4)
+                upnl_now += upnl_p
+
+        mtm_equity = max(10.0, float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT)) + upnl_now)
+        slot_hist: List[float] = list(self.state.get("slot_base_returns") or [])
+        prev_slot_id = str(self.state.get("last_rebalance_slot", "") or "")
+        if prev_slot_id and prev_slot_id != slot_id and (not self.dry_run):
+            prev_eq = max(10.0, float(self.state.get("last_slot_equity_usdt", mtm_equity) or mtm_equity))
+            prev_lev = max(0.25, float(self.state.get("last_slot_side_lev", cfg.DEFAULT_SIDE_LEVERAGE) or cfg.DEFAULT_SIDE_LEVERAGE))
+            slot_base_ret = ((mtm_equity - prev_eq) / prev_eq) / prev_lev
+            slot_hist.append(round(float(slot_base_ret), 6))
+            slot_hist = slot_hist[-max(int(cfg.VOL_TARGET_LOOKBACK_SLOTS) * 2, 60):]
+
+        side_lev, realized_vol = compute_vol_target_side_leverage(slot_hist)
+        sizing = compute_effective_basket_sizing(
+            equity_usdt=mtm_equity,
+            side_leverage=side_lev,
+            max_top_k=cfg.TOP_K,
+            hyst_exit_k=cfg.HYST_EXIT_K,
+            min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
+            n_valid=len(features),
+        )
+        eff_side_notional = float(sizing["side_notional_usdt"])
+        eff_top_k = int(sizing["top_k"])
+        eff_exit_k = int(sizing["hyst_exit_k"])
+        self.state["current_side_lev"] = side_lev
+        self.state["realized_ann_vol"] = realized_vol
 
         cur_longs = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "LONG"]
         cur_shorts = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "SHORT"]
@@ -426,41 +494,38 @@ class BingXLSBot:
             features=features,
             current_long_syms=cur_longs,
             current_short_syms=cur_shorts,
-            top_k=cfg.TOP_K,
-            hyst_exit_k=cfg.HYST_EXIT_K,
-            side_notional=cfg.SIDE_NOTIONAL_USDT,
+            top_k=eff_top_k,
+            hyst_exit_k=eff_exit_k,
+            side_notional=eff_side_notional,
             min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
-            min_valid_symbols=cfg.MIN_VALID_SYMBOLS,
+            min_valid_symbols=min(cfg.MIN_VALID_SYMBOLS, max(10, len(universe_pool) // 2)),
         )
         if not sel.get("ready"):
             self._write_heartbeat(f"SKIP:{sel.get('reason')}")
             self.notifier.send(f"⚠️ リバランス見送り: {sel.get('reason')}", force_send=True)
             return {"executed": False, "reason": sel.get("reason")}
 
-        # Update last_price on existing positions for accurate resize delta
-        for sym, pos in owned_pos.items():
-            if sym in features:
-                pos["last_price"] = float(features[sym]["close"])
-                pos["notional_usdt"] = round(float(pos.get("qty", 0.0)) * pos["last_price"], 2)
-
         plan = plan_rebalance_actions(
             current_positions=owned_pos,
             long_targets=sel["long_targets"],
             short_targets=sel["short_targets"],
             resize_threshold_usdt=cfg.RESIZE_DIFF_THRESHOLD_USDT,
+            resize_threshold_pct=cfg.RESIZE_DIFF_PCT,
         )
 
         # Print / dry-run preview
         l_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["long_targets"].items())
         s_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["short_targets"].items())
         lock_str = ", ".join(sorted(locked_syms)) if locked_syms else "なし"
+        vt_str = f"{side_lev:.2f}x (年率ボラ {realized_vol*100:.1f}%)" if realized_vol is not None else f"{side_lev:.2f}x (ウォームアップ {len(slot_hist)}/{cfg.VOL_TARGET_MIN_SLOTS})"
 
         if self.dry_run:
-            print(f"[DRY-RUN] Slot={slot_id} | Valid={sel['valid_symbols']}/21 | F7排他ロック={lock_str}")
-            print(f"  LONG  (${cfg.SIDE_NOTIONAL_USDT:.0f}): {l_str}")
-            print(f"  SHORT (${cfg.SIDE_NOTIONAL_USDT:.0f}): {s_str}")
+            print(f"[DRY-RUN] Strategy={cfg.STRATEGY_NAME} | Slot={slot_id} | Valid={sel['valid_symbols']}/{len(universe_pool)} | FR充足={fr_cov_pct:.0f}% | F7排他={lock_str}")
+            print(f"  Equity=${mtm_equity:.2f} | VT25={vt_str} | SideNotional=${eff_side_notional:.1f} ({eff_top_k}L+{eff_top_k}S)")
+            print(f"  LONG  ({len(sel['long_targets'])}枠): {l_str}")
+            print(f"  SHORT ({len(sel['short_targets'])}枠): {s_str}")
             print(f"  Actions: close={len(plan['closes'])}, open={len(plan['opens'])}, resize={len(plan['resizes'])}, hold={len(plan['holds'])}")
-            return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms)}
+            return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms), "sizing": sizing}
 
         # 3) Execute Phase 1: CLOSE removed/flipped legs first
         realized_sum = 0.0
@@ -646,6 +711,9 @@ class BingXLSBot:
         else:
             self.state["last_rebalance_slot"] = slot_id
             self.state["last_rebalance_utc"] = now_utc.isoformat()
+            self.state["slot_base_returns"] = slot_hist
+            self.state["last_slot_equity_usdt"] = round(mtm_equity, 4)
+            self.state["last_slot_side_lev"] = side_lev
             self.state["slot_retry_slot"] = ""
             self.state["slot_retry_count"] = 0
             self.state["slot_last_retry_ts"] = 0.0
@@ -658,9 +726,10 @@ class BingXLSBot:
         total_n = len(exec_order_types)
         avg_slip = round(sum(slippages_bps) / len(slippages_bps), 2) if slippages_bps else 0.0
         msg_lines = [
-            f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 {sel['valid_symbols']}/21 銘柄 | F7排他: {lock_str})",
-            f"- **LONG (4枠)**: {l_str}",
-            f"- **SHORT (4枠)**: {s_str}",
+            f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | F7排他: {lock_str})",
+            f"- **資金/VT25**: 基準残高 `${mtm_equity:.2f}` | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S`)",
+            f"- **LONG ({len(sel['long_targets'])}枠)**: {l_str}",
+            f"- **SHORT ({len(sel['short_targets'])}枠)**: {s_str}",
             f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
         ]
         if total_n > 0:
@@ -817,18 +886,10 @@ class BingXLSBot:
         return {"sent": bool(sent), "hour_key": hour_key, "message": msg}
 
     async def run_forever(self) -> None:
-        cross_note = "AIR"
-        if (not self.is_air) and (not self.dry_run):
-            try:
-                ex_pos = await self.api.get_all_positions() or {}
-                held = set(ex_pos.keys()) | set((self.state.get("positions") or {}).keys())
-                cm = await self.api.ensure_startup_cross_margin(cfg.UNIVERSE_SYMBOLS, skip_symbols=held, pace_sec=1.2)
-                cross_note = f"CROSSED(OK:{cm['ok']}/Skip:{cm['skipped']}/RL:{cm['rate_limited']})"
-            except Exception as exc:
-                cross_note = f"CROSSED_ERR({type(exc).__name__})"
+        cross_note = "AIR" if self.is_air else "ON_DEMAND_CROSSED"
         self.notifier.send(
-            f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 片側 `${cfg.SIDE_NOTIONAL_USDT:.0f}` (4L+4S) | "
-            f"リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
+            f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}` + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
+            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )
         last_emg_ts = 0.0

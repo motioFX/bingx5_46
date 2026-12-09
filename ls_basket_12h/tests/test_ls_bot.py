@@ -25,7 +25,9 @@ import ls_config as cfg
 from bingx_ls_api import BingXLSAPI, compute_qty_for_notional
 from bingx_ls_bot import BingXLSBot, collect_bot1_locked_symbols
 from ls_strategy import (
+    compute_effective_basket_sizing,
     compute_symbol_features,
+    compute_vol_target_side_leverage,
     plan_rebalance_actions,
     select_rebalance_targets,
 )
@@ -33,54 +35,58 @@ from symbol_universe import is_ls_basket_active_symbol
 from unified_portfolio_summary import collect_bingx_portfolio_snapshot, format_summary_message
 
 
-def _make_synthetic_universe(n_syms: int = 16, n_bars: int = 200) -> dict[str, pd.DataFrame]:
+def _make_synthetic_universe(n_syms: int = 30, n_bars: int = 360, with_fr: bool = True) -> dict[str, pd.DataFrame]:
     rng = np.random.default_rng(42)
     ts = 1_700_000_000 + np.arange(n_bars, dtype=np.int64) * 3600
     out = {}
     for i in range(n_syms):
         sym = f"ALT{i:02d}-USDT"
-        drift = -0.0008 + 0.00012 * i
-        noise = rng.normal(0.0, 0.01 + 0.001 * (i % 4), size=n_bars)
+        drift = -0.0012 + (0.0024 * i / max(1, n_syms - 1))
+        noise = rng.normal(0.0, 0.005 + 0.001 * (i % 4), size=n_bars)
         c = 100.0 * np.exp(np.cumsum(drift + noise))
         qv = np.full(n_bars, 1_000_000.0)
-        dr = np.clip(-0.15 + 0.02 * i, -0.4, 0.4)
+        dr = np.clip(-0.20 + (0.40 * i / max(1, n_syms - 1)), -0.4, 0.4)
         dq = qv * dr
         tbq = 0.5 * (qv + dq)
-        out[sym] = pd.DataFrame({
+        df = pd.DataFrame({
             "ts_utc": ts, "open": c, "high": c * 1.005, "low": c * 0.995, "close": c,
             "volume": qv / c, "quote_volume": qv, "trades": np.full(n_bars, 500),
             "tb_base": tbq / c, "tb_quote": tbq, "delta_quote": dq,
         })
+        if with_fr:
+            # Lower FR for higher-index symbols so FR_CARRY aligns monotonically with i
+            df.attrs["fr_sum_168h"] = float(0.010 - 0.020 * i / max(1, n_syms - 1))
+        out[sym] = df
     return out
 
 
 class TestBingXLSBot(unittest.TestCase):
     def test_feature_ranking_and_hysteresis_selection(self) -> None:
-        data = _make_synthetic_universe(16, 200)
+        data = _make_synthetic_universe(30, 360)
         feats = compute_symbol_features(data)
-        self.assertEqual(len(feats), 16)
+        self.assertEqual(len(feats), 30)
 
-        sel1 = select_rebalance_targets(feats, top_k=4, hyst_exit_k=6, side_notional=30.0, min_leg_notional=5.5)
+        sel1 = select_rebalance_targets(feats, top_k=8, hyst_exit_k=12, side_notional=90.0, min_leg_notional=5.5)
         self.assertTrue(sel1["ready"])
-        self.assertEqual(len(sel1["long_targets"]), 4)
-        self.assertEqual(len(sel1["short_targets"]), 4)
+        self.assertEqual(len(sel1["long_targets"]), 8)
+        self.assertEqual(len(sel1["short_targets"]), 8)
         self.assertTrue(set(sel1["long_targets"].keys()).isdisjoint(set(sel1["short_targets"].keys())))
-        self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel1["long_targets"].values()), 30.0, delta=0.05)
-        self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel1["short_targets"].values()), 30.0, delta=0.05)
+        self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel1["long_targets"].values()), 90.0, delta=0.10)
+        self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel1["short_targets"].values()), 90.0, delta=0.10)
         for v in list(sel1["long_targets"].values()) + list(sel1["short_targets"].values()):
             self.assertGreaterEqual(v["notional_usdt"], 5.49)
 
-        rank5_sym = sel1["ranked_symbols"][4]
-        sel2 = select_rebalance_targets(feats, current_long_syms=[rank5_sym], top_k=4, hyst_exit_k=6)
-        self.assertIn(rank5_sym, sel2["long_targets"])
+        rank10_sym = sel1["ranked_symbols"][9]
+        sel2 = select_rebalance_targets(feats, current_long_syms=[rank10_sym], top_k=8, hyst_exit_k=12)
+        self.assertIn(rank10_sym, sel2["long_targets"])
 
     def test_dynamic_f7_exclusion_lock(self) -> None:
-        data = _make_synthetic_universe(16, 200)
-        feats = compute_symbol_features(data, excluded_symbols={"ALT15-USDT", "ALT00-USDT"})
-        self.assertNotIn("ALT15-USDT", feats)
+        data = _make_synthetic_universe(30, 360)
+        feats = compute_symbol_features(data, excluded_symbols={"ALT29-USDT", "ALT00-USDT"})
+        self.assertNotIn("ALT29-USDT", feats)
         self.assertNotIn("ALT00-USDT", feats)
-        sel = select_rebalance_targets(feats, top_k=4, hyst_exit_k=6)
-        self.assertNotIn("ALT15-USDT", sel["long_targets"])
+        sel = select_rebalance_targets(feats, top_k=8, hyst_exit_k=12)
+        self.assertNotIn("ALT29-USDT", sel["long_targets"])
         self.assertNotIn("ALT00-USDT", sel["short_targets"])
 
     def test_rebalance_action_ordering_close_then_open(self) -> None:
@@ -124,22 +130,22 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertFalse(is_ls_basket_active_symbol("ARB-USDT", state_path=ls_state))
 
     def test_air_bot_full_rebalance_cycle(self) -> None:
-        syn = _make_synthetic_universe(16, 200)
+        syn = _make_synthetic_universe(30, 360)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path = root / "ls_state.json"
             tr_path = root / "trades_history.json"
             hb_path = root / "bot_heartbeat.json"
             with patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
-                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value={"ALT15-USDT"}):
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value={"ALT29-USDT"}):
                 bot = BingXLSBot(mode="demo", is_air=True, dry_run=False, state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
                 bot.notifier.enabled = False
                 res = asyncio.run(bot.run_rebalance_cycle(force=True))
                 self.assertTrue(res["executed"])
-                self.assertEqual(res["opened"], 8)
+                self.assertEqual(res["opened"], 16)
                 saved = json.loads(st_path.read_text(encoding="utf-8"))
-                self.assertEqual(len(saved["positions"]), 8)
-                self.assertNotIn("ALT15-USDT", saved["positions"])
+                self.assertEqual(len(saved["positions"]), 16)
+                self.assertNotIn("ALT29-USDT", saved["positions"])
                 self.assertTrue(hb_path.exists())
 
     def test_physical_live_lock_and_qty(self) -> None:
@@ -249,7 +255,7 @@ class TestBingXLSBot(unittest.TestCase):
         asyncio.run(_run_cases())
 
     def test_side_flip_close_failure_blocks_open_and_retries(self) -> None:
-        syn = _make_synthetic_universe(12, 200)
+        syn = _make_synthetic_universe(30, 360)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
@@ -303,7 +309,7 @@ class TestBingXLSBot(unittest.TestCase):
                 self.assertEqual(bot.state["slot_retry_count"], 0)
 
     def test_toctou_bot1_lock_recheck_and_selection_invariants_100(self) -> None:
-        syn = _make_synthetic_universe(16, 200)
+        syn = _make_synthetic_universe(30, 360)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st, tr, hb = root / "ls_state.json", root / "trades.json", root / "hb.json"
@@ -311,8 +317,8 @@ class TestBingXLSBot(unittest.TestCase):
 
             def _lock_side_effect(**kwargs):
                 calls["n"] += 1
-                # Bot #1 grabs ALT15-USDT right after ranking before Phase 2 open
-                return set() if calls["n"] == 1 else {"ALT15-USDT"}
+                # Bot #1 grabs ALT29-USDT right after ranking before Phase 2 open
+                return set() if calls["n"] == 1 else {"ALT29-USDT"}
 
             with patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
                  patch("bingx_ls_bot.collect_bot1_locked_symbols", side_effect=_lock_side_effect):
@@ -320,7 +326,7 @@ class TestBingXLSBot(unittest.TestCase):
                 bot.notifier.enabled = False
                 res = asyncio.run(bot.run_rebalance_cycle(force=True))
                 self.assertTrue(res["executed"])
-                self.assertNotIn("ALT15-USDT", bot.state["positions"])
+                self.assertNotIn("ALT29-USDT", bot.state["positions"])
 
         # Explicit 2-step water-filling cascade check (previously oscillated below min_leg_notional)
         cascade_feats = {
@@ -333,11 +339,11 @@ class TestBingXLSBot(unittest.TestCase):
         for nv in w_map.values():
             self.assertGreaterEqual(nv, 5.5)
 
-        # Property-based 100-trial check on ranking & allocation invariants
+        # Property-based 100-trial check on ranking & allocation invariants (E6 8L+8S, $90/side)
         rng = np.random.default_rng(999)
-        all_syms = [f"S{i:02d}-USDT" for i in range(21)]
+        all_syms = [f"S{i:02d}-USDT" for i in range(58)]
         for _ in range(100):
-            n_sub = int(rng.integers(12, 22))
+            n_sub = int(rng.integers(28, 59))
             sub_syms = list(rng.choice(all_syms, size=n_sub, replace=False))
             feats = {
                 s: {
@@ -349,18 +355,18 @@ class TestBingXLSBot(unittest.TestCase):
                 }
                 for s in sub_syms
             }
-            cur_l = list(rng.choice(sub_syms, size=4, replace=False))
+            cur_l = list(rng.choice(sub_syms, size=8, replace=False))
             rem = [s for s in sub_syms if s not in cur_l]
-            cur_s = list(rng.choice(rem, size=min(4, len(rem)), replace=False))
+            cur_s = list(rng.choice(rem, size=min(8, len(rem)), replace=False))
             sel = select_rebalance_targets(feats, current_long_syms=cur_l, current_short_syms=cur_s)
             self.assertTrue(sel["ready"])
             l_set = set(sel["long_targets"].keys())
             s_set = set(sel["short_targets"].keys())
-            self.assertEqual(len(l_set), 4)
-            self.assertEqual(len(s_set), 4)
+            self.assertEqual(len(l_set), 8)
+            self.assertEqual(len(s_set), 8)
             self.assertTrue(l_set.isdisjoint(s_set))
-            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["long_targets"].values()), 30.0, delta=0.08)
-            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["short_targets"].values()), 30.0, delta=0.08)
+            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["long_targets"].values()), 90.0, delta=0.12)
+            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["short_targets"].values()), 90.0, delta=0.12)
             for v in list(sel["long_targets"].values()) + list(sel["short_targets"].values()):
                 self.assertGreaterEqual(v["notional_usdt"], 5.49)
 
@@ -600,7 +606,7 @@ class TestBingXLSBot(unittest.TestCase):
         and clear pending_symbols once rebalance finishes."""
         from symbol_universe import get_ls_basket_active_symbols
 
-        syn = _make_synthetic_universe(14, 200)
+        syn = _make_synthetic_universe(30, 360)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
@@ -621,13 +627,107 @@ class TestBingXLSBot(unittest.TestCase):
                 res = asyncio.run(bot.run_rebalance_cycle(force=True))
 
             self.assertTrue(res["executed"])
-            self.assertGreaterEqual(len(observed_locked_at_open), 8)
+            self.assertGreaterEqual(len(observed_locked_at_open), 16)
             for sym, is_locked in observed_locked_at_open:
                 self.assertTrue(is_locked, f"{sym} was NOT reserved in ls_state.json before place_entry_order!")
 
             # After completion, pending_symbols must be cleared cleanly
             final_state = json.loads(st_path.read_text(encoding="utf-8"))
             self.assertEqual(final_state.get("pending_symbols"), [])
+
+    def test_e6_three_factor_math_fr_carry_and_2factor_fallback(self) -> None:
+        """Verify KER168 + OF336 + FR_CARRY168 exact math, FR inversion, and 2-factor fallback when FR missing."""
+        syn = _make_synthetic_universe(12, 360, with_fr=True)
+        feats_3f = compute_symbol_features(syn)
+        self.assertEqual(len(feats_3f), 12)
+        for f in feats_3f.values():
+            self.assertEqual(f["factor_count"], 3.0)
+            self.assertTrue(-1.0 <= f["ker_168"] <= 1.0)
+            self.assertAlmostEqual(f["score"], (f["rk_ker"] + f["rk_of"] + f["rk_fr"]) / 3.0, places=9)
+        # ALT11 has lowest FR -> highest fr_carry (+1.0), ALT00 has highest FR -> lowest fr_carry (-1.0)
+        self.assertAlmostEqual(feats_3f["ALT11-USDT"]["rk_fr"], 1.0, places=6)
+        self.assertAlmostEqual(feats_3f["ALT00-USDT"]["rk_fr"], -1.0, places=6)
+
+        # When FR unavailable, gracefully fall back to 2-factor (KER + OF) without NaN score
+        syn_no_fr = _make_synthetic_universe(12, 360, with_fr=False)
+        feats_2f = compute_symbol_features(syn_no_fr)
+        self.assertEqual(len(feats_2f), 12)
+        for f in feats_2f.values():
+            self.assertEqual(f["factor_count"], 2.0)
+            self.assertTrue(np.isfinite(f["score"]))
+            self.assertAlmostEqual(f["score"], 0.5 * f["rk_ker"] + 0.5 * f["rk_of"], places=9)
+
+    def test_vol_target_25_and_min_notional_sizing_invariants(self) -> None:
+        # Warmup (<14 slots) -> default 0.90x
+        lev0, vol0 = compute_vol_target_side_leverage([0.01] * 10)
+        self.assertAlmostEqual(lev0, cfg.DEFAULT_SIDE_LEVERAGE, places=4)
+        self.assertIsNone(vol0)
+
+        # High vol -> clamps to min 0.45x
+        high_vol_rets = [0.04 if i % 2 == 0 else -0.04 for i in range(28)]
+        lev_hi, ann_hi = compute_vol_target_side_leverage(high_vol_rets)
+        self.assertAlmostEqual(lev_hi, cfg.VOL_TARGET_MIN_SIDE_LEV, places=4)
+        self.assertIsNotNone(ann_hi)
+
+        # Low vol -> clamps to max 1.20x
+        low_vol_rets = [0.002 if i % 2 == 0 else -0.002 for i in range(28)]
+        lev_lo, ann_lo = compute_vol_target_side_leverage(low_vol_rets)
+        self.assertAlmostEqual(lev_lo, cfg.VOL_TARGET_MAX_SIDE_LEV, places=4)
+        self.assertIsNotNone(ann_lo)
+
+        # Property check across equity $40..$2000 & side_lev 0.45..1.20
+        rng = np.random.default_rng(77)
+        for _ in range(100):
+            eq = float(rng.uniform(40.0, 2000.0))
+            slev = float(rng.uniform(0.45, 1.20))
+            sz = compute_effective_basket_sizing(eq, slev, max_top_k=8, hyst_exit_k=12, min_leg_notional=5.5, n_valid=58)
+            self.assertGreaterEqual(sz["top_k"], 2)
+            self.assertLessEqual(sz["top_k"], 8)
+            self.assertGreaterEqual(sz["side_notional_usdt"] / sz["top_k"], 5.49)
+
+        # $100 at 0.45x on BingX ($5.5 min) still keeps K >= 7 (no severe K-degradation)
+        sz_100_min = compute_effective_basket_sizing(100.0, 0.45, max_top_k=8, hyst_exit_k=12, min_leg_notional=5.5, n_valid=58)
+        self.assertGreaterEqual(sz_100_min["top_k"], 7)
+
+    def test_single_leg_sl_disabled_by_default_and_updates_mtm(self) -> None:
+        """Verify 6-year audit counterexample fix: single-leg -15% SL does NOT break L/S hedge by default."""
+        self.assertFalse(cfg.EMERGENCY_SINGLE_LEG_SL_ENABLED)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bot = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "ls_state.json", trades_path=root / "trades.json", heartbeat_path=root / "hb.json",
+            )
+            bot.notifier.enabled = False
+            bot.state["positions"] = {
+                "SOL-USDT": {"side": "LONG", "qty": 1.0, "entry_price": 100.0, "last_price": 100.0, "notional_usdt": 100.0}
+            }
+            bot.api.fetch_book_ticker = lambda _s: (80.0, 80.1)  # type: ignore[method-assign]
+            bot.api.close_position_market = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
+            asyncio.run(bot.check_emergency_stops())
+            bot.api.close_position_market.assert_not_called()
+            self.assertIn("SOL-USDT", bot.state["positions"])
+            self.assertAlmostEqual(bot.state["positions"]["SOL-USDT"]["unrealized_pnl_usdt"], -20.0, places=4)
+
+    def test_vst_unlisted_symbol_auto_filtered_and_virtual_equity_persisted(self) -> None:
+        syn = _make_synthetic_universe(30, 360)
+        syn["ICP-USDT"] = syn.pop("ALT29-USDT")  # Simulate top-ranked symbol being unlisted on VST Demo
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
+            bot = BingXLSBot(mode="demo", is_air=False, dry_run=True, state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
+            tradable_without_icp = {s for s in syn.keys() if s != "ICP-USDT"}
+            bot.api.fetch_tradable_symbols = lambda force=False: set(tradable_without_icp)  # type: ignore[method-assign]
+            # Restrict cfg.UNIVERSE_SYMBOLS temporarily to syn keys so filter picks exactly syn - ICP
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", side_effect=lambda syms, **kw: {s: syn[s] for s in syms if s in syn}), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+            self.assertTrue(res["dry_run"])
+            self.assertNotIn("ICP-USDT", res["selection"]["long_targets"])
+            self.assertNotIn("ICP-USDT", res["selection"]["short_targets"])
+            self.assertEqual(len(res["selection"]["long_targets"]), 8)
+            self.assertEqual(len(res["selection"]["short_targets"]), 8)
 
 
 if __name__ == "__main__":

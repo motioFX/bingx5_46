@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Pure SSoT strategy core for Bot #4: LS3 (MOM168 + OF168 / Hyst 4->6 / 12h).
+"""Pure SSoT strategy core for BingX Bot #4: Next-Gen E6 (KER168 + OF336 + FR_CARRY168 / VT25 / Hyst 8->12 / 12h).
 
-100% identical mathematical definitions to the 6-year (2021-2026) validated backtest:
-  - mom_z_168  = ret_168h / (std_72h(ret_1h) * sqrt(168))
-  - of_dr_168  = sum_168h(delta_quote) / sum_168h(quote_volume)
-  - score      = 0.5 * rank_unit(mom_z_168) + 0.5 * rank_unit(of_dr_168)  in [-1, +1]
-  - selection  = Hysteresis Top-K (enter top/bot K=4, retain while inside top/bot 6)
-  - weighting  = Inverse 72h volatility weighting per side, clamped >= min_leg_notional
+100% identical mathematical definitions to the 6-year (2021-2026) real-FR & 5m-execution validated backtest:
+  - ker_168       = sum_168h(ret_1h) / sum_168h(|ret_1h|)          (Kaufman Efficiency Ratio: trend smoothness)
+  - of_dr_336     = sum_336h(delta_quote) / sum_336h(quote_volume) (14d Orderflow taker-buy imbalance)
+  - fr_carry_168  = -sum_168h(funding_rate)                        (7d Funding Rate carry / anti-crowding)
+  - score         = mean(rank_unit(ker_168), rank_unit(of_dr_336), rank_unit(fr_carry_168)) in [-1, +1]
+                    (gracefully falls back to 2-factor mean if FR is unavailable across universe)
+  - selection     = Hysteresis Top-K (enter top/bot K=8, retain while inside top/bot 12)
+  - sizing        = Causal 14d VolTarget 25% (0.45x-1.20x) + inverse-72h-vol per side + min_leg_notional floor
   - dynamic F7 exclusion lock: skip symbols currently held/pending in Bot #1
 """
 from __future__ import annotations
@@ -20,18 +22,41 @@ import pandas as pd
 import ls_config as cfg
 
 
+def _rank_unit_array(vals: np.ndarray) -> np.ndarray:
+    """Rank finite values to [-1, +1] using average-rank tie handling (matches pandas rank(method='average'))."""
+    n = len(vals)
+    out = np.full(n, np.nan, dtype=np.float64)
+    valid = np.isfinite(vals)
+    cnt = int(valid.sum())
+    if cnt < 2:
+        if cnt == 1:
+            out[valid] = 0.0
+        return out
+    s = pd.Series(vals[valid])
+    rk = s.rank(method="average", ascending=True).to_numpy(dtype=np.float64)
+    out[valid] = 2.0 * (rk - 1.0) / float(cnt - 1) - 1.0
+    return out
+
+
 def compute_symbol_features(
     ohlcv_by_sym: Dict[str, pd.DataFrame],
-    mom_hours: int = cfg.MOM_LOOKBACK_HOURS,
+    fr_sum_by_sym: Optional[Dict[str, float]] = None,
+    ker_hours: int = cfg.KER_LOOKBACK_HOURS,
     of_hours: int = cfg.OF_LOOKBACK_HOURS,
     vol_hours: int = cfg.VOL_LOOKBACK_HOURS,
+    mom_hours: Optional[int] = None,
     excluded_symbols: Optional[Iterable[str]] = None,
 ) -> Dict[str, Dict[str, float]]:
-    """Compute strictly causal raw features + cross-sectional rank composite scores."""
+    """Compute strictly causal E6 raw features + cross-sectional rank composite scores."""
+    eff_ker_h = int(mom_hours) if mom_hours is not None else int(ker_hours)
+    eff_of_h = int(of_hours)
+    eff_vol_h = int(vol_hours)
+
     excl_set = {str(s).strip().upper() for s in (excluded_symbols or []) if str(s).strip()}
+    fr_ext = {str(k).strip().upper(): float(v) for k, v in (fr_sum_by_sym or {}).items() if v is not None and math.isfinite(float(v))}
     raw: Dict[str, Dict[str, float]] = {}
 
-    min_bars = max(mom_hours + 1, of_hours, vol_hours + 1)
+    min_bars = max(eff_ker_h + 1, eff_of_h, eff_vol_h + 1)
     for sym, df in sorted((ohlcv_by_sym or {}).items()):
         su = str(sym).strip().upper()
         if su in excl_set or df is None or len(df) < min_bars:
@@ -46,32 +71,60 @@ def compute_symbol_features(
         else:
             continue
 
-        if not (np.all(np.isfinite(c[-min_bars:])) and c[-1] > 0.0 and c[-1 - mom_hours] > 0.0):
+        if not (np.all(np.isfinite(c[-min_bars:])) and c[-1] > 0.0 and c[-1 - eff_ker_h] > 0.0):
             continue
 
-        # 1h simple returns for 72h realized volatility (matches pandas pct_change().rolling(72).std(ddof=1))
-        c_vol = c[-(vol_hours + 1):]
-        ret_1h = (c_vol[1:] / c_vol[:-1]) - 1.0
-        vol_72 = float(np.std(ret_1h, ddof=1))
+        # 1h simple returns for 72h realized volatility
+        c_vol = c[-(eff_vol_h + 1):]
+        ret_vol = (c_vol[1:] / c_vol[:-1]) - 1.0
+        vol_72 = float(np.std(ret_vol, ddof=1))
         if not (np.isfinite(vol_72) and vol_72 > 1e-9):
             continue
 
-        ret_mom = (float(c[-1]) / float(c[-1 - mom_hours])) - 1.0
-        mom_z = ret_mom / (vol_72 * math.sqrt(float(mom_hours)))
+        # Factor 1: KER_168h = sum(ret_1h) / sum(|ret_1h|)
+        c_ker = c[-(eff_ker_h + 1):]
+        ret_ker = (c_ker[1:] / c_ker[:-1]) - 1.0
+        abs_move = float(np.sum(np.abs(ret_ker)))
+        if not (np.isfinite(abs_move) and abs_move > 1e-9):
+            continue
+        ker_val = float(np.sum(ret_ker)) / abs_move
 
-        sum_qv = float(np.nansum(qv[-of_hours:]))
-        sum_dq = float(np.nansum(dq[-of_hours:]))
+        ret_168 = (float(c[-1]) / float(c[-1 - eff_ker_h])) - 1.0
+        mom_z = ret_168 / (vol_72 * math.sqrt(float(eff_ker_h)))
+
+        # Factor 2: OF_DR_336h = sum(delta_quote) / sum(quote_volume)
+        sum_qv = float(np.nansum(qv[-eff_of_h:]))
+        sum_dq = float(np.nansum(dq[-eff_of_h:]))
         if not (np.isfinite(sum_qv) and sum_qv > 1e-9 and np.isfinite(sum_dq)):
             continue
         of_dr = sum_dq / sum_qv
 
+        # Factor 3: FR_CARRY_168h = -sum_168h(funding_rate)
+        fr_sum_val: float = float("nan")
+        if su in fr_ext:
+            fr_sum_val = fr_ext[su]
+        elif isinstance(getattr(df, "attrs", None), dict) and "fr_sum_168h" in df.attrs:
+            try:
+                cand_fr = float(df.attrs["fr_sum_168h"])
+                if math.isfinite(cand_fr):
+                    fr_sum_val = cand_fr
+            except (TypeError, ValueError):
+                pass
+        elif "funding_rate" in df.columns:
+            fr_arr = pd.to_numeric(df["funding_rate"], errors="coerce").to_numpy(dtype=np.float64)[-eff_ker_h:]
+            if np.any(np.isfinite(fr_arr)):
+                fr_sum_val = float(np.nansum(fr_arr))
+
         last_ts = int(df["ts_utc"].iloc[-1]) if "ts_utc" in df.columns else 0
         raw[su] = {
+            "ker_168": float(ker_val),
             "mom_z": float(mom_z),
             "of_dr": float(of_dr),
+            "fr_sum_168": float(fr_sum_val),
+            "fr_carry": float(-fr_sum_val) if math.isfinite(fr_sum_val) else float("nan"),
             "vol_72": float(vol_72),
             "inv_vol": float(1.0 / vol_72),
-            "ret_168h_pct": float(ret_mom * 100.0),
+            "ret_168h_pct": float(ret_168 * 100.0),
             "close": float(c[-1]),
             "last_ts_utc": float(last_ts),
         }
@@ -80,24 +133,85 @@ def compute_symbol_features(
         return {}
 
     syms = sorted(raw.keys())
-    n = len(syms)
-    mom_vals = np.array([raw[s]["mom_z"] for s in syms], dtype=np.float64)
+    ker_vals = np.array([raw[s]["ker_168"] for s in syms], dtype=np.float64)
     of_vals = np.array([raw[s]["of_dr"] for s in syms], dtype=np.float64)
+    fr_vals = np.array([raw[s]["fr_carry"] for s in syms], dtype=np.float64)
 
-    def _rank_unit(vals: np.ndarray) -> np.ndarray:
-        order = np.argsort(vals, kind="mergesort")
-        rk = np.empty(len(vals), dtype=np.float64)
-        rk[order] = np.linspace(-1.0, 1.0, len(vals))
-        return rk
+    rk_ker = _rank_unit_array(ker_vals)
+    rk_of = _rank_unit_array(of_vals)
+    has_fr_cross = int(np.isfinite(fr_vals).sum()) >= 4
+    rk_fr = _rank_unit_array(fr_vals) if has_fr_cross else np.full(len(syms), np.nan, dtype=np.float64)
 
-    rk_mom = _rank_unit(mom_vals)
-    rk_of = _rank_unit(of_vals)
     for i, s in enumerate(syms):
-        raw[s]["rk_mom"] = float(rk_mom[i])
+        raw[s]["rk_ker"] = float(rk_ker[i])
         raw[s]["rk_of"] = float(rk_of[i])
-        raw[s]["score"] = float(0.5 * rk_mom[i] + 0.5 * rk_of[i])
+        if has_fr_cross and math.isfinite(float(rk_fr[i])):
+            raw[s]["rk_fr"] = float(rk_fr[i])
+            raw[s]["score"] = float((rk_ker[i] + rk_of[i] + rk_fr[i]) / 3.0)
+            raw[s]["factor_count"] = 3.0
+        else:
+            raw[s]["rk_fr"] = float("nan")
+            raw[s]["score"] = float(0.5 * rk_ker[i] + 0.5 * rk_of[i])
+            raw[s]["factor_count"] = 2.0
 
     return raw
+
+
+def compute_vol_target_side_leverage(
+    slot_base_returns: Sequence[float],
+    target_ann_vol: float = cfg.VOL_TARGET_ANNUAL,
+    rebal_hours: int = 12,
+    min_slots: int = cfg.VOL_TARGET_MIN_SLOTS,
+    lookback_slots: int = cfg.VOL_TARGET_LOOKBACK_SLOTS,
+    default_lev: float = cfg.DEFAULT_SIDE_LEVERAGE,
+    min_lev: float = cfg.VOL_TARGET_MIN_SIDE_LEV,
+    max_lev: float = cfg.VOL_TARGET_MAX_SIDE_LEV,
+    enabled: bool = cfg.VOL_TARGET_ENABLED,
+) -> Tuple[float, Optional[float]]:
+    """Compute strictly causal side leverage from trailing realized 12h slot base returns.
+
+    Returns (side_leverage, realized_ann_vol_or_None).
+    """
+    if not enabled:
+        return float(default_lev), None
+    clean = [float(x) for x in (slot_base_returns or []) if x is not None and math.isfinite(float(x))]
+    if len(clean) < max(2, int(min_slots)):
+        return float(default_lev), None
+    window = np.array(clean[-int(lookback_slots):], dtype=np.float64)
+    sd = float(np.std(window, ddof=1))
+    slots_per_year = 365.25 * (24.0 / max(1.0, float(rebal_hours)))
+    ann_vol = sd * math.sqrt(slots_per_year)
+    if not (math.isfinite(ann_vol) and ann_vol > 1e-6):
+        return float(default_lev), None
+    raw_lev = float(target_ann_vol) / ann_vol
+    clipped = float(np.clip(raw_lev, float(min_lev), float(max_lev)))
+    return round(clipped, 4), round(ann_vol, 4)
+
+
+def compute_effective_basket_sizing(
+    equity_usdt: float,
+    side_leverage: float,
+    max_top_k: int = cfg.TOP_K,
+    hyst_exit_k: int = cfg.HYST_EXIT_K,
+    min_leg_notional: float = cfg.MIN_LEG_NOTIONAL_USDT,
+    n_valid: int = 58,
+) -> Dict[str, Any]:
+    """Compute dynamic side notional and safe K/exit_k respecting exchange min_leg_notional invariant."""
+    eq = max(0.0, float(equity_usdt))
+    lev = max(0.1, float(side_leverage))
+    side_notional = eq * lev
+    # Maintain >= 1.12x buffer above min_leg_notional so inverse-vol water-filling stays smooth
+    k_afford = int(side_notional // max(1e-6, float(min_leg_notional) * 1.12))
+    k_eff = max(2, min(int(max_top_k), k_afford, max(2, int(n_valid) // 3)))
+    if side_notional < k_eff * float(min_leg_notional):
+        side_notional = k_eff * float(min_leg_notional)
+    exit_k = max(k_eff + 1, min(int(round(k_eff * (float(hyst_exit_k) / max(1.0, float(max_top_k))))), max(k_eff + 1, int(n_valid) // 2)))
+    return {
+        "side_notional_usdt": round(float(side_notional), 2),
+        "top_k": int(k_eff),
+        "hyst_exit_k": int(exit_k),
+        "effective_side_lev": round(side_notional / max(eq, 1e-6), 4),
+    }
 
 
 def _normalize_side_weights(
@@ -115,7 +229,6 @@ def _normalize_side_weights(
     alloc = w * float(side_notional)
 
     eff_min = min(float(min_leg_notional), float(side_notional) / float(k))
-    # Iterative monotone water-filling floor clamp so sum(alloc) == side_notional and all legs >= eff_min
     locked = np.zeros(k, dtype=bool)
     for _ in range(k + 2):
         newly_below = (~locked) & (alloc < eff_min - 1e-9)
@@ -142,18 +255,18 @@ def select_rebalance_targets(
     min_leg_notional: float = cfg.MIN_LEG_NOTIONAL_USDT,
     min_valid_symbols: int = cfg.MIN_VALID_SYMBOLS,
 ) -> Dict[str, Any]:
-    """Select target Long/Short basket using Hysteresis 4->6 and inverse-vol weighting."""
+    """Select target Long/Short basket using Hysteresis 8->12 and inverse-vol weighting."""
     n_valid = len(features)
-    if n_valid < max(int(min_valid_symbols), 6):
+    min_req = max(int(min_valid_symbols), 6)
+    if n_valid < min_req:
         return {
             "ready": False,
-            "reason": f"INSUFFICIENT_VALID_SYMBOLS({n_valid}<{max(int(min_valid_symbols), 6)})",
+            "reason": f"INSUFFICIENT_VALID_SYMBOLS({n_valid}<{min_req})",
             "long_targets": {},
             "short_targets": {},
             "ranked_symbols": [],
         }
 
-    # Ascending order: index 0 = worst (short), index -1 = best (long); tie-break deterministically by symbol
     ranked_asc = sorted(features.keys(), key=lambda s: (float(features[s]["score"]), s))
     k_eff = max(1, min(int(top_k), n_valid // 3))
     exit_k = max(k_eff + 1, min(int(hyst_exit_k), n_valid // 2))
@@ -164,18 +277,15 @@ def select_rebalance_targets(
     cur_l = [str(s).strip().upper() for s in (current_long_syms or []) if str(s).strip().upper() in features]
     cur_s = [str(s).strip().upper() for s in (current_short_syms or []) if str(s).strip().upper() in features]
 
-    # Retain still-qualifying positions sorted by best score first
     kept_l = sorted([s for s in dict.fromkeys(cur_l) if s in top_keep and s not in bot_keep], key=lambda s: (-float(features[s]["score"]), s))
     kept_s = sorted([s for s in dict.fromkeys(cur_s) if s in bot_keep and s not in top_keep], key=lambda s: (float(features[s]["score"]), s))
 
-    # Fill remaining long slots from highest score
     for s in reversed(ranked_asc):
         if len(kept_l) >= k_eff:
             break
         if s not in kept_l and s not in kept_s:
             kept_l.append(s)
 
-    # Fill remaining short slots from lowest score
     for s in ranked_asc:
         if len(kept_s) >= k_eff:
             break
@@ -188,28 +298,22 @@ def select_rebalance_targets(
     long_alloc = _normalize_side_weights(final_long, features, side_notional, min_leg_notional)
     short_alloc = _normalize_side_weights(final_short, features, side_notional, min_leg_notional)
 
-    long_targets = {
-        s: {
-            "side": "LONG",
-            "notional_usdt": long_alloc[s],
-            "score": round(float(features[s]["score"]), 4),
-            "ret_168h_pct": round(float(features[s]["ret_168h_pct"]), 2),
-            "of_dr": round(float(features[s]["of_dr"]), 4),
-            "close": float(features[s]["close"]),
+    def _build_leg(s: str, side: str, notional: float) -> Dict[str, Any]:
+        f = features[s]
+        fr_val = f.get("fr_sum_168")
+        return {
+            "side": side,
+            "notional_usdt": notional,
+            "score": round(float(f["score"]), 4),
+            "ker_168": round(float(f.get("ker_168", 0.0)), 4),
+            "ret_168h_pct": round(float(f["ret_168h_pct"]), 2),
+            "of_dr": round(float(f["of_dr"]), 4),
+            "fr_sum_168_pct": round(float(fr_val) * 100.0, 4) if (fr_val is not None and math.isfinite(float(fr_val))) else None,
+            "close": float(f["close"]),
         }
-        for s in final_long
-    }
-    short_targets = {
-        s: {
-            "side": "SHORT",
-            "notional_usdt": short_alloc[s],
-            "score": round(float(features[s]["score"]), 4),
-            "ret_168h_pct": round(float(features[s]["ret_168h_pct"]), 2),
-            "of_dr": round(float(features[s]["of_dr"]), 4),
-            "close": float(features[s]["close"]),
-        }
-        for s in final_short
-    }
+
+    long_targets = {s: _build_leg(s, "LONG", long_alloc[s]) for s in final_long}
+    short_targets = {s: _build_leg(s, "SHORT", short_alloc[s]) for s in final_short}
 
     return {
         "ready": True,
@@ -219,7 +323,7 @@ def select_rebalance_targets(
         "valid_symbols": n_valid,
         "long_targets": long_targets,
         "short_targets": short_targets,
-        "ranked_symbols": list(reversed(ranked_asc)),  # best -> worst
+        "ranked_symbols": list(reversed(ranked_asc)),
     }
 
 
@@ -228,6 +332,7 @@ def plan_rebalance_actions(
     long_targets: Dict[str, Dict[str, Any]],
     short_targets: Dict[str, Dict[str, Any]],
     resize_threshold_usdt: float = cfg.RESIZE_DIFF_THRESHOLD_USDT,
+    resize_threshold_pct: float = cfg.RESIZE_DIFF_PCT,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Generate strictly ordered rebalance plan: close removed/flipped legs first, then open/resize."""
     all_targets: Dict[str, Dict[str, Any]] = {}
@@ -239,7 +344,6 @@ def plan_rebalance_actions(
     resizes: List[Dict[str, Any]] = []
     holds: List[Dict[str, Any]] = []
 
-    # Phase 1: Inspect existing positions
     for sym, pos in sorted((current_positions or {}).items()):
         su = str(sym).strip().upper()
         cur_side = str(pos.get("side", "")).upper()
@@ -254,8 +358,10 @@ def plan_rebalance_actions(
             closes.append({"symbol": su, "side": cur_side, "reason": "SIDE_FLIP", "pos": pos})
             opens.append({"symbol": su, **tgt, "reason": "SIDE_FLIP_OPEN"})
         else:
-            diff = float(tgt["notional_usdt"]) - cur_notional
-            if abs(diff) >= float(resize_threshold_usdt):
+            tgt_notional = float(tgt["notional_usdt"])
+            diff = tgt_notional - cur_notional
+            eff_thresh = max(float(resize_threshold_usdt), tgt_notional * max(0.0, float(resize_threshold_pct)))
+            if abs(diff) >= eff_thresh:
                 resizes.append({
                     "symbol": su,
                     **tgt,
@@ -266,7 +372,6 @@ def plan_rebalance_actions(
             else:
                 holds.append({"symbol": su, **tgt, "current_notional": round(cur_notional, 2)})
 
-    # Phase 2: Brand-new entries
     existing_set = {str(s).strip().upper() for s in (current_positions or {}).keys()}
     for sym, tgt in sorted(all_targets.items()):
         if sym not in existing_set:

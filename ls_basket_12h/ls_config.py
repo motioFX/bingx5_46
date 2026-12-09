@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: LS3 MOM168+OF168 Hyst4-6/12h)."""
+"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: Next-Gen E6 KER168+OF336+FR168 VT25 Hyst8->12 / 12h)."""
 from __future__ import annotations
 
 import sys
@@ -17,68 +17,81 @@ BINGX_PUBLIC_REST_URL: str = "https://open-api.bingx.com"
 BINGX_DEMO_REST_URL: str = "https://open-api-vst.bingx.com"
 BINGX_LIVE_REST_URL: str = "https://open-api.bingx.com"
 BINANCE_FAPI_KLINES_URL: str = "https://fapi.binance.com/fapi/v1/klines"
+BINANCE_FAPI_FR_URL: str = "https://fapi.binance.com/fapi/v1/fundingRate"
 
 # ---------------------------------------------------------------------------
-# Strategy SSoT (2021-2026 6年因果検証済み LS3: MOM168+OF168 Hyst4-6/12h)
+# Strategy SSoT (2021-2026 6年・実測FR・5分足リアル執行検証済み E6)
 # ---------------------------------------------------------------------------
-STRATEGY_NAME: str = "LS3_MOM168_OF168_Hyst4to6_12h"
+STRATEGY_NAME: str = "E6_KER168_OF336_FR168_VT25_Hyst8to12_12h"
+
+# 検証済み 59 アルト（BingX 本番 59/59 上場・VST デモ 58/59 上場；稼働先非上場銘柄は実行時に自動除外）
 UNIVERSE_SYMBOLS: List[str] = [
-    "HYPE-USDT",
-    "SOL-USDT",
-    "DOGE-USDT",
-    "XRP-USDT",
-    "SUI-USDT",
-    "AVAX-USDT",
-    "LINK-USDT",
-    "APT-USDT",
-    "NEAR-USDT",
-    "ARB-USDT",
-    "UNI-USDT",
-    "OP-USDT",
-    "TIA-USDT",
-    "RENDER-USDT",
-    "INJ-USDT",
-    "TAO-USDT",
-    "AAVE-USDT",
-    "ENA-USDT",
-    "ZEC-USDT",
-    "1000PEPE-USDT",
-    "WIF-USDT",
+    "1000BONK-USDT", "1000PEPE-USDT", "1000SHIB-USDT", "AAVE-USDT", "ACT-USDT",
+    "ADA-USDT", "AGT-USDT", "ALGO-USDT", "APE-USDT", "APT-USDT",
+    "ARB-USDT", "AVAX-USDT", "BCH-USDT", "BIGTIME-USDT", "BNB-USDT",
+    "CKB-USDT", "COMP-USDT", "CRV-USDT", "DASH-USDT", "DOGE-USDT",
+    "DOT-USDT", "ENA-USDT", "ETC-USDT", "ETHFI-USDT", "FARTCOIN-USDT",
+    "FET-USDT", "FIL-USDT", "HBAR-USDT", "HYPE-USDT", "ICP-USDT",
+    "INIT-USDT", "INJ-USDT", "JUP-USDT", "LINK-USDT", "LTC-USDT",
+    "MEME-USDT", "NEAR-USDT", "ONDO-USDT", "OP-USDT", "PARTI-USDT",
+    "PENGU-USDT", "PORTAL-USDT", "QNT-USDT", "RENDER-USDT", "SOL-USDT",
+    "STRK-USDT", "SUI-USDT", "TAO-USDT", "TIA-USDT", "TRX-USDT",
+    "UNI-USDT", "VVV-USDT", "WIF-USDT", "WLD-USDT", "XLM-USDT",
+    "XMR-USDT", "XRP-USDT", "ZEC-USDT", "ZRO-USDT",
 ]
 
-MOM_LOOKBACK_HOURS: int = 168
-OF_LOOKBACK_HOURS: int = 168
+# 3因子直交ウィンドウ (完全因果・確定 1h 足 + 確定 FR)
+KER_LOOKBACK_HOURS: int = 168
+OF_LOOKBACK_HOURS: int = 336
+FR_LOOKBACK_HOURS: int = 168
 VOL_LOOKBACK_HOURS: int = 72
-MIN_REQUIRED_BARS: int = 169
-CANDLE_FETCH_HOURS: int = 200
+MOM_LOOKBACK_HOURS: int = 168  # 補助ログ・後方互換参照用
+MIN_REQUIRED_BARS: int = 337
+CANDLE_FETCH_HOURS: int = 380  # 336h + 安全マージン
+FR_FETCH_LIMIT: int = 60       # 4h周期銘柄でも直近168h(42件)以上を確実に網羅
 
-TOP_K: int = 4
-HYST_EXIT_K: int = 6
-MIN_VALID_SYMBOLS: int = 10
+# ヒステリシス選定 (8L+8S, 12位圏内維持)
+TOP_K: int = 8
+HYST_EXIT_K: int = 12
+MIN_VALID_SYMBOLS: int = 24
 DYNAMIC_F7_LOCK: bool = True
 
 # 12h リバランス時刻 (00:05 UTC = 09:05 JST / 12:05 UTC = 21:05 JST)
 REBALANCE_UTC_HOURS: Tuple[int, ...] = (0, 12)
 REBALANCE_UTC_MINUTE: int = 5
 LOOP_POLL_SECONDS: int = 60
-HOURLY_REPORT_ENABLED: bool = False  # 毎時通知は unified_portfolio_summary.py --hourly へ一本化（--hourly-report で単発可）
-HOURLY_REPORT_JST_MINUTE: int = 1  # 単発・有効化時の送信分 (JST)
+HOURLY_REPORT_ENABLED: bool = False  # 毎時通知は unified_portfolio_summary.py --hourly へ一本化
+HOURLY_REPORT_JST_MINUTE: int = 1
 
 # ---------------------------------------------------------------------------
-# Position Sizing, Costs & Safety Guards
+# Position Sizing ($100 基準残高連動 + VT25 動的ボラターゲット), Costs & Safety Guards
 # ---------------------------------------------------------------------------
-SIDE_NOTIONAL_USDT: float = 30.0          # 片側 $30 (4L 計 $30 + 4S 計 $30 = 両側 $60)
-MIN_LEG_NOTIONAL_USDT: float = 5.5        # BingX 最小注文金額クリア保証
-RESIZE_DIFF_THRESHOLD_USDT: float = 2.5   # 継続保有銘柄の微調整リサイズ閾値 (無駄手数料抑制)
+BASE_EQUITY_USDT: float = 100.0           # スタート基準資金 $100 (VSTデモ/AIR複利追跡の初期残高)
+DEFAULT_SIDE_LEVERAGE: float = 0.90       # VT25 ウォームアップ中の標準片側レバ (片側 $90 = 8L平均 $11.25)
+SIDE_NOTIONAL_USDT: float = 90.0          # 後方互換デフォルト基準値
+MIN_LEG_NOTIONAL_USDT: float = 5.5        # BingX 全59銘柄最小注文額($2-$5)クリア保証
+RESIZE_DIFF_THRESHOLD_USDT: float = 2.5   # 継続保有銘柄の最小リサイズ絶対閾値
+RESIZE_DIFF_PCT: float = 0.20             # 継続保有銘柄の比率リサイズ閾値 (20%未満スキップで回転費抑制)
 LEVERAGE: int = 10
+
+# 動的ボラティリティ・ターゲティング (VT25: 14日=28スロットの因果実現ボラで自動伸縮)
+VOL_TARGET_ENABLED: bool = True
+VOL_TARGET_ANNUAL: float = 0.25
+VOL_TARGET_LOOKBACK_SLOTS: int = 28       # 14日間 (28 x 12h)
+VOL_TARGET_MIN_SLOTS: int = 14            # 7日間蓄積後から動的制御開始
+VOL_TARGET_MIN_SIDE_LEV: float = 0.45
+VOL_TARGET_MAX_SIDE_LEV: float = 1.20
 
 MAKER_FEE_RATE: float = 0.0002
 TAKER_FEE_RATE: float = 0.0006
 POSTONLY_MAX_RETRIES: int = 3
 POSTONLY_WAIT_SECONDS: float = 8.0        # Maker 待機後未約定なら成行フォールバックしてドル中立を維持
 
-DAILY_CB_LOSS_USDT: float = 3.00          # 当日確定損益 <= -$3.00 で新規リバランス停止 (00:00 UTC リセット)
-EMERGENCY_SINGLE_LEG_SL_PCT: float = 0.15 # 単銘柄 -15% 急変時の異常遮断
+# リスク管理 (6年監査の反例に基づき単銘柄-15% SLは標準無効化、ポートフォリオ全体CB+VT25で制御)
+DAILY_CB_LOSS_PCT: float = 0.10           # 当日確定損失 <= -10% (基準$100なら -$10.0) でリバランス一時停止
+DAILY_CB_LOSS_USDT: float = 10.0
+EMERGENCY_SINGLE_LEG_SL_ENABLED: bool = False
+EMERGENCY_SINGLE_LEG_SL_PCT: float = 0.35 # 有効化時の異常破綻保護専用閾値
 
 # ---------------------------------------------------------------------------
 # Paths

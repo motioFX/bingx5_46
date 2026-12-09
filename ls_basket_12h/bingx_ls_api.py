@@ -93,6 +93,8 @@ class BingXLSAPI:
 
         self._specs_cache: Dict[str, Dict[str, float]] = {}
         self._specs_cache_ts: float = 0.0
+        self._tradable_cache: set[str] = set()
+        self._tradable_cache_ts: float = 0.0
         self._leverage_configured: set[str] = set()
         self._margin_configured: set[str] = set()
 
@@ -182,6 +184,32 @@ class BingXLSAPI:
     def get_spec(self, symbol: str) -> Dict[str, float]:
         specs = self.fetch_all_contract_specs()
         return specs.get(symbol.upper(), {"qty_precision": 2.0, "price_precision": 4.0, "min_qty": 0.0, "min_usdt": 5.0})
+
+    def fetch_tradable_symbols(self, force: bool = False) -> set[str]:
+        """Fetch active (status==1) tradable symbols on the actual execution endpoint (VST Demo or Live).
+
+        Automatically excludes contracts not listed on VST Demo (e.g. ICP-USDT) before ranking/ordering.
+        Returns empty set on transient network error so callers fall back gracefully.
+        """
+        now = time.time()
+        if not force and self._tradable_cache and (now - self._tradable_cache_ts) < 600:
+            return set(self._tradable_cache)
+        try:
+            resp = requests.get(f"{self.base_url}/openApi/swap/v2/quote/contracts", timeout=10)
+            data = resp.json()
+            if data.get("code") == 0:
+                active = {
+                    str(c.get("symbol", "")).upper()
+                    for c in (data.get("data") or [])
+                    if c.get("symbol") and int(c.get("status", 1)) == 1
+                }
+                if active:
+                    self._tradable_cache = active
+                    self._tradable_cache_ts = now
+                    return set(active)
+        except Exception as exc:
+            print(f"[BingX LS API] tradable contracts fetch warning ({self.mode}): {exc}")
+        return set(self._tradable_cache)
 
     def fetch_book_ticker(self, symbol: str) -> Tuple[Optional[float], Optional[float]]:
         try:
