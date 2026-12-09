@@ -266,6 +266,115 @@ class TestBingXSP500Bot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_count_other_positions_excludes_bot4_and_allows_independent_entry(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                ls_state = tmp_p / "ls_state.json"
+                ls_state.write_text(
+                    json.dumps(
+                        {
+                            "active_symbols": ["TIA-USDT", "LINK-USDT", "BNB-USDT", "PARTI-USDT", "ZRO-USDT"],
+                            "positions": {
+                                "tia-usdt": {"side": "SHORT", "qty": 48.0},
+                                "PEPE-USDT": {"side": "LONG", "qty": 1000.0},
+                            },
+                            "pending_symbols": ["ARB-USDT"],
+                            "pending_symbols_updated_at": time.time(),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                api = BingXSP500API(mode="demo", is_air=False)
+                api.api_key = "test_key"
+                api.secret_key = "test_secret"
+
+                exchange_positions = [
+                    {"symbol": "TIA-USDT", "positionAmt": "-48.4"},
+                    {"symbol": "LINK-USDT", "positionAmt": "-1.8"},
+                    {"symbol": "1000PEPE-USDT", "positionAmt": "1000"},
+                    {"symbol": "ARB-USDT", "positionAmt": "100"},
+                    {"symbol": "BNB-USDT", "positionAmt": "-0.03"},
+                    {"symbol": "PARTI-USDT", "positionAmt": "758.9"},
+                    {"symbol": "ZRO-USDT", "positionAmt": "-10.8"},
+                    {"symbol": cfg.SYMBOL, "positionAmt": "0.002"},
+                    {"symbol": "SUI-USDT", "positionAmt": "0"},
+                ]
+
+                async def _mock_request(method, endpoint, params=None, signed=False):
+                    return {"code": 0, "data": list(exchange_positions)}
+
+                api._request = _mock_request  # type: ignore[method-assign]
+
+                # 1) Only Bot #4 + self -> 0 directional slots
+                cnt_only_bot4 = await api.count_other_account_positions(ls_state_file=ls_state)
+                self.assertEqual(cnt_only_bot4, 0)
+
+                # 2) Bot #1 (HYPE) + Bot #2 (GOLD) -> 2 directional slots
+                exchange_positions.append({"symbol": "HYPE-USDT", "positionAmt": "0.5"})
+                exchange_positions.append({"symbol": "NCCOGOLD2USD-USDT", "positionAmt": "0.004"})
+                cnt_with_dir = await api.count_other_account_positions(ls_state_file=ls_state)
+                self.assertEqual(cnt_with_dir, 2)
+
+                # 3) Missing ls_state -> Bot #4 exclusive symbols still excluded via directional whitelist
+                exchange_positions[:] = [
+                    {"symbol": "BNB-USDT", "positionAmt": "-0.03"},
+                    {"symbol": "PARTI-USDT", "positionAmt": "758.9"},
+                    {"symbol": "ZRO-USDT", "positionAmt": "-10.8"},
+                ]
+                cnt_missing = await api.count_other_account_positions(ls_state_file=tmp_p / "missing_ls.json")
+                self.assertEqual(cnt_missing, 0)
+
+                # 4) End-to-end SP500 bot entry succeeds while Bot #4 holds positions
+                df_entry = make_synthetic_1d(days=220, dip_last_2=True, bounce_after=False)
+                exchange_positions[:] = [
+                    {"symbol": "TIA-USDT", "positionAmt": "-48.4"},
+                    {"symbol": "LINK-USDT", "positionAmt": "-1.8"},
+                    {"symbol": "BNB-USDT", "positionAmt": "-0.03"},
+                    {"symbol": "PARTI-USDT", "positionAmt": "758.9"},
+                ]
+                placed_limits = []
+
+                api.fetch_contract_spec = lambda: {"qty_precision": 4, "price_precision": 2, "min_qty": 0.0004, "maker_fee": 0.0002, "taker_fee": 0.0005}  # type: ignore[method-assign]
+                api.fetch_book_ticker = lambda: (5980.0, 5981.0, 1.0)  # type: ignore[method-assign]
+                api.fetch_closed_1d_klines = lambda limit=320: df_entry.copy()  # type: ignore[method-assign]
+
+                async def _no_pos():
+                    return None
+
+                async def _ok_lev(leverage=10):
+                    return True
+
+                async def _place_lim(side, qty, limit_price):
+                    placed_limits.append((side, qty, limit_price))
+                    return True, "ORD_SP500_1", float(limit_price)
+
+                api.get_position = _no_pos  # type: ignore[method-assign]
+                api.set_leverage = _ok_lev  # type: ignore[method-assign]
+                api.place_maker_limit_entry = _place_lim  # type: ignore[method-assign]
+
+                parent_hb = tmp_p / "parent_hb.json"
+                parent_hb.write_text(
+                    json.dumps({"timestamp": time.time(), "active_positions_count": 0, "pending_entry_count": 0}),
+                    encoding="utf-8",
+                )
+                bot = BingXSP500Bot(
+                    api=api,
+                    notifier=SP500DiscordNotifier(enabled=False),
+                    state_file=tmp_p / "state_sp500.json",
+                    history_file=tmp_p / "trades.json",
+                    heartbeat_file=tmp_p / "hb.json",
+                    parent_heartbeat_file=parent_hb,
+                    gold_state_file=tmp_p / "gold_state.json",
+                    ls_state_file=ls_state,
+                )
+                res = await bot.process_daily_cycle(force=True)
+                self.assertEqual(res["status"], "limit_placed")
+                self.assertEqual(len(placed_limits), 1)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

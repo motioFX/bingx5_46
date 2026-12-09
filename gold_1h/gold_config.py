@@ -25,9 +25,11 @@ DISPLAY_SYMBOL: str = "GOLD(XAU)-USDT"
 FIXED_NOTIONAL_USDT: float = 15.0
 LEVERAGE: int = 10
 
-# 口座合算最大同時保有枠共有 (1号機 + 2号機 合算で最大 2 枠厳守)
+# 口座合算最大同時保有枠共有 (1号機 + 2号機 + 3号機 合算で最大 2 枠厳守 / 4号機 L/S 銘柄は完全除外)
 MAX_SHARED_ACCOUNT_POSITIONS: int = 2
 PARENT_BOT_HEARTBEAT_FILE = BASE_DIR.parent / "Data" / "bot_heartbeat.json"
+SP500_BOT_STATE_FILE = BASE_DIR.parent / "sp500_1d" / "Data" / "state_sp500.json"
+LS_BOT_STATE_FILE = BASE_DIR.parent / "ls_basket_12h" / "Data" / "ls_state.json"
 PARENT_HEARTBEAT_STALE_SEC: int = 180
 
 # コスト・スリッページ前提 (実手数料: Maker 0.02% / Taker 0.05%)

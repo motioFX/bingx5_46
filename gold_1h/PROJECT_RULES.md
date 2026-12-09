@@ -65,7 +65,7 @@
 
 - **2号機専用固定運用枠（1号機との完全非干渉 ＆ 口座合算最大2枠共有）**:
   - 1トレード想定元本は **`$15.0 USDT`（レバレッジ 10 倍）** 固定。
-  - 新規リテスト指値配置直前に、取引所 API 全建玉数（自銘柄除く）および親1号機ハートビート（`../Data/bot_heartbeat.json` 読み取り専用・鮮度180秒以内）の使用枠を参照し、他ボット使用枠が **`MAX_SHARED_ACCOUNT_POSITIONS = 2`** 以上の場合は見送る。
+  - 新規リテスト指値配置直前に、取引所 API 建玉数（自銘柄および **4号機 `ls_basket_12h` の保有・発注予約銘柄・方向性管理外銘柄を除外** し、1号機・3号機の方向性対象銘柄のみ集計）および親1号機ハートビート（`../Data/bot_heartbeat.json` 読み取り専用・鮮度180秒以内）・3号機状態（`../sp500_1d/Data/state_sp500.json`）の使用枠を参照し、他ボット（1・3号機）使用枠が **`MAX_SHARED_ACCOUNT_POSITIONS = 2`** 以上の場合は見送る。
   - `avgPrice`（`/openApi/swap/v2/user/positions`）を建値参照の SSoT とし、成行決済直前には必ず `cancel_all_orders()` を実行する。
 - **状態・通知管理**:
   - 状態は `Data/state_gold.json`（`position`, `pending_order`, `last_evaluated_bar_ms`, `last_traded_day_id`）、履歴は `Data/trades_history.json`、ハートビートは `Data/bot_heartbeat.json` へ保存。

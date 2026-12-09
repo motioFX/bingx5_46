@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import sys
 import time
 import urllib.parse
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Set, Tuple
 
 import aiohttp
 import pandas as pd
@@ -17,6 +19,65 @@ import requests
 
 import sp500_config as cfg
 from config_loader import load_api_keys
+
+
+def _load_directional_slot_filters(
+    ls_state_file: Optional[Path] = None,
+    pending_ttl_sec: float = 600.0,
+) -> Tuple[Callable[[str], str], Set[str], Optional[Set[str]]]:
+    """Return (normalize_fn, bot4_excluded_symbols, directional_allowed_symbols)."""
+    parent_dir = str(cfg.BASE_DIR.parent)
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+    ls_path = Path(ls_state_file) if ls_state_file is not None else Path(cfg.LS_BOT_STATE_FILE)
+    try:
+        import symbol_universe as su  # type: ignore
+
+        norm_fn = su.normalize_symbol
+        ls_syms = set(su.get_ls_basket_active_symbols(state_path=ls_path, pending_ttl_sec=pending_ttl_sec))
+        allowed = {
+            norm_fn(s)
+            for s in (list(su.FIXED_TRADABLE_SYMBOLS) + list(su.EXTERNAL_BOT_SYMBOLS))
+            if norm_fn(s)
+        }
+        return norm_fn, ls_syms, allowed
+    except Exception:
+        def _fallback_norm(s: str) -> str:
+            t = str(s or "").strip().upper().replace("_", "-").replace("/", "-")
+            if not t:
+                return ""
+            if t.endswith("-USDT"):
+                return t
+            if t.endswith("USDT") and "-" not in t and len(t) > 4:
+                return f"{t[:-4]}-USDT"
+            return f"{t}-USDT"
+
+        ls_syms: Set[str] = set()
+        if ls_path.exists():
+            try:
+                data = json.loads(ls_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for s in (data.get("active_symbols") or []):
+                        ns = _fallback_norm(str(s))
+                        if ns:
+                            ls_syms.add(ns)
+                    pos = data.get("positions")
+                    if isinstance(pos, dict):
+                        for s in pos.keys():
+                            ns = _fallback_norm(str(s))
+                            if ns:
+                                ls_syms.add(ns)
+                    pend = data.get("pending_symbols") or []
+                    if pend:
+                        upd_ts = float(data.get("pending_symbols_updated_at") or 0.0)
+                        if upd_ts <= 0.0 or (time.time() - upd_ts) <= float(pending_ttl_sec):
+                            for s in pend:
+                                ns = _fallback_norm(str(s))
+                                if ns:
+                                    ls_syms.add(ns)
+            except Exception:
+                pass
+        return _fallback_norm, ls_syms, None
 
 
 def sign_bingx(secret_key: str, query_str: str) -> str:
@@ -240,8 +301,13 @@ class BingXSP500API:
             }
         return None
 
-    async def count_other_account_positions(self) -> Optional[int]:
-        """口座合算枠共有のため、自銘柄以外の保有中ポジション銘柄数を読み取り専用で返す."""
+    async def count_other_account_positions(
+        self,
+        excluded_symbols: Optional[Iterable[str]] = None,
+        allowed_symbols: Optional[Iterable[str]] = None,
+        ls_state_file: Optional[Path] = None,
+    ) -> Optional[int]:
+        """口座合算枠共有のため、自銘柄および4号機(L/S)銘柄を除いた他方向性ボットの保有銘柄数を返す."""
         if self.is_air or not self.api_key:
             return 0
         try:
@@ -249,10 +315,30 @@ class BingXSP500API:
             if res.get("code") != 0:
                 print(f"[BingX SP500 API] count_other_account_positions failed: {res}")
                 return None
-            other_syms = set()
+
+            norm_fn, ls_syms, default_allowed = _load_directional_slot_filters(ls_state_file=ls_state_file)
+            self_norm = norm_fn(self.symbol)
+            excluded_set: Set[str] = {self_norm} if self_norm else set()
+            if excluded_symbols is None:
+                excluded_set.update(ls_syms)
+            else:
+                for s in excluded_symbols:
+                    ns = norm_fn(str(s))
+                    if ns:
+                        excluded_set.add(ns)
+
+            allowed_set: Optional[Set[str]]
+            if allowed_symbols is not None:
+                allowed_set = {norm_fn(str(s)) for s in allowed_symbols if norm_fn(str(s))}
+            else:
+                allowed_set = default_allowed
+
+            other_syms: Set[str] = set()
             for p in res.get("data") or []:
-                sym = str(p.get("symbol", "")).upper()
-                if not sym or sym == self.symbol.upper():
+                sym = norm_fn(str(p.get("symbol", "")))
+                if not sym or sym in excluded_set:
+                    continue
+                if allowed_set is not None and sym not in allowed_set:
                     continue
                 amt = float(p.get("positionAmt", 0.0) or 0.0)
                 if abs(amt) > 0.0:

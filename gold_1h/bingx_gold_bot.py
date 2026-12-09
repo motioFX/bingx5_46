@@ -100,6 +100,8 @@ class BingXGoldBot:
         history_file: Path = cfg.TRADES_HISTORY_FILE,
         heartbeat_file: Path = cfg.HEARTBEAT_FILE,
         parent_heartbeat_file: Path = cfg.PARENT_BOT_HEARTBEAT_FILE,
+        sp500_state_file: Path = cfg.SP500_BOT_STATE_FILE,
+        ls_state_file: Path = cfg.LS_BOT_STATE_FILE,
         data_only: Optional[bool] = None,
         market_store: Optional[GoldMarketStore] = None,
         orderflow_store: Optional[GoldOrderflowStore] = None,
@@ -111,6 +113,8 @@ class BingXGoldBot:
         self.history_file = history_file
         self.heartbeat_file = heartbeat_file
         self.parent_heartbeat_file = parent_heartbeat_file
+        self.sp500_state_file = sp500_state_file
+        self.ls_state_file = ls_state_file
         self.market_store: Optional[GoldMarketStore] = (
             market_store if market_store is not None else (GoldMarketStore(cfg.MARKET_DATA_DB_PATH) if self.data_only else None)
         )
@@ -646,12 +650,12 @@ class BingXGoldBot:
         if not sig.get("should_place_limit"):
             return {"status": "flat_skip", "reason": sig.get("reason", "")}
 
-        # 口座合算最大2枠共有ガード (1号機 + 2号機 合算で MAX_SHARED_ACCOUNT_POSITIONS を超えない)
+        # 口座合算最大2枠共有ガード (1号機 + 2号機 + 3号機 合算で MAX_SHARED_ACCOUNT_POSITIONS を超えない / 4号機除外)
         other_slots = await self.get_other_bot_used_slots()
         if other_slots >= cfg.MAX_SHARED_ACCOUNT_POSITIONS:
             self.notifier.send(
                 f"⏸️ **口座合算枠上限によりリテスト指値見送り** `{cfg.SYMBOL}` ({str(sig['side']).upper()})\n"
-                f"- 他ボット(1号機)使用枠: `{other_slots}` / 口座合算上限: `{cfg.MAX_SHARED_ACCOUNT_POSITIONS}`",
+                f"- 他ボット(1・3号機)使用枠: `{other_slots}` / 口座合算上限: `{cfg.MAX_SHARED_ACCOUNT_POSITIONS}`",
                 force_send=True,
             )
             return {
@@ -727,7 +731,7 @@ class BingXGoldBot:
         # 3号機 (sp500_1d) の保有＋待機指値枠を参照
         sp500_active = 0
         sp500_pending = 0
-        sp500_state = _load_json(cfg.BASE_DIR.parent / "sp500_1d" / "Data" / "state_sp500.json", None)
+        sp500_state = _load_json(self.sp500_state_file, None)
         if isinstance(sp500_state, dict):
             if isinstance(sp500_state.get("position"), dict) and sp500_state.get("position"):
                 sp500_active = 1
@@ -739,7 +743,10 @@ class BingXGoldBot:
             counter_fn = getattr(self.api, "count_other_account_positions", None)
             if callable(counter_fn):
                 try:
-                    api_other = await counter_fn()
+                    try:
+                        api_other = await counter_fn(ls_state_file=self.ls_state_file)
+                    except TypeError:
+                        api_other = await counter_fn()
                 except Exception:
                     api_other = None
 

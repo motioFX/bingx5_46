@@ -460,6 +460,118 @@ class TestBingXGoldOrb15m(unittest.TestCase):
             self.assertEqual(r2["status"], "already_evaluated")
             self.assertEqual(len(capi.kline_calls), 1)
 
+    def test_count_other_positions_excludes_bot4_and_allows_independent_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ls_state = tdir / "ls_state.json"
+            ls_state.write_text(
+                json.dumps(
+                    {
+                        "active_symbols": ["TIA-USDT", "LINK-USDT", "BNB-USDT", "PARTI-USDT", "ZRO-USDT"],
+                        "positions": {
+                            "tia-usdt": {"side": "SHORT", "qty": 48.0},
+                            "PEPE-USDT": {"side": "LONG", "qty": 1000.0},
+                        },
+                        "pending_symbols": ["ARB-USDT"],
+                        "pending_symbols_updated_at": time.time(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            api = BingXGoldAPI(mode="demo", is_air=False, data_only=False)
+            api.api_key = "test_key"
+            api.secret_key = "test_secret"
+
+            exchange_positions = [
+                # Bot #4 positions overlapping Bot #1 universe + alias + pending
+                {"symbol": "TIA-USDT", "positionAmt": "-48.4"},
+                {"symbol": "LINK-USDT", "positionAmt": "-1.8"},
+                {"symbol": "1000PEPE-USDT", "positionAmt": "1000"},
+                {"symbol": "ARB-USDT", "positionAmt": "100"},
+                # Bot #4 exclusive altcoins outside Bot #1 universe
+                {"symbol": "BNB-USDT", "positionAmt": "-0.03"},
+                {"symbol": "PARTI-USDT", "positionAmt": "758.9"},
+                {"symbol": "ZRO-USDT", "positionAmt": "-10.8"},
+                # Self symbol & zero-size position
+                {"symbol": cfg.SYMBOL, "positionAmt": "0.004"},
+                {"symbol": "SUI-USDT", "positionAmt": "0"},
+            ]
+
+            async def _mock_request(method, endpoint, params=None, signed=False):
+                return {"code": 0, "data": list(exchange_positions)}
+
+            api._request = _mock_request  # type: ignore[method-assign]
+
+            # 1) Only Bot #4 + self on exchange -> 0 directional other slots!
+            cnt_only_bot4 = asyncio.run(api.count_other_account_positions(ls_state_file=ls_state))
+            self.assertEqual(cnt_only_bot4, 0)
+
+            # 2) Add Bot #1 (HYPE) + Bot #3 (SP500) -> counts strictly 2 directional slots
+            exchange_positions.append({"symbol": "HYPE-USDT", "positionAmt": "0.5"})
+            exchange_positions.append({"symbol": "NCSISP5002USD-USDT", "positionAmt": "0.002"})
+            cnt_with_dir = asyncio.run(api.count_other_account_positions(ls_state_file=ls_state))
+            self.assertEqual(cnt_with_dir, 2)
+
+            # 3) Missing/corrupt ls_state.json -> Bot #4 exclusive symbols (BNB/PARTI/ZRO) still excluded via whitelist
+            missing_ls = tdir / "missing_ls_state.json"
+            exchange_positions[:] = [
+                {"symbol": "BNB-USDT", "positionAmt": "-0.03"},
+                {"symbol": "PARTI-USDT", "positionAmt": "758.9"},
+                {"symbol": "ZRO-USDT", "positionAmt": "-10.8"},
+            ]
+            cnt_missing = asyncio.run(api.count_other_account_positions(ls_state_file=missing_ls))
+            self.assertEqual(cnt_missing, 0)
+
+            # 4) End-to-end bot entry succeeds while Bot #4 holds overlapping & non-overlapping symbols
+            t_thu_16 = datetime(2026, 12, 3, 16, 0, tzinfo=JST)
+            df = _make_15m_series(t_thu_16, trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3708.0)
+            exchange_positions[:] = [
+                {"symbol": "TIA-USDT", "positionAmt": "-48.4"},
+                {"symbol": "LINK-USDT", "positionAmt": "-1.8"},
+                {"symbol": "BNB-USDT", "positionAmt": "-0.03"},
+                {"symbol": "PARTI-USDT", "positionAmt": "758.9"},
+            ]
+            placed_limits = []
+
+            api.fetch_contract_spec = lambda: {"qty_precision": 4.0, "price_precision": 2.0, "min_qty": 0.0006, "maker_fee": 0.0002, "taker_fee": 0.0005}  # type: ignore[method-assign]
+            api.fetch_book_ticker = lambda: (3707.5, 3708.0, 0.5)  # type: ignore[method-assign]
+            api.fetch_closed_15m_klines = lambda bars=3840: df  # type: ignore[method-assign]
+
+            async def _no_pos():
+                return None
+
+            async def _ok_lev(leverage=10):
+                return True
+
+            async def _place_lim(side, qty, limit_price):
+                placed_limits.append((side, qty, limit_price))
+                return True, "ORD_GOLD_1", limit_price
+
+            api.get_position = _no_pos  # type: ignore[method-assign]
+            api.set_leverage = _ok_lev  # type: ignore[method-assign]
+            api.place_maker_limit_entry = _place_lim  # type: ignore[method-assign]
+
+            parent_hb = tdir / "parent_hb.json"
+            parent_hb.write_text(
+                json.dumps({"timestamp": time.time(), "active_positions_count": 0, "pending_entry_count": 0}),
+                encoding="utf-8",
+            )
+            bot = BingXGoldBot(
+                api=api,
+                notifier=GoldDiscordNotifier(enabled=False),
+                state_file=tdir / "state_gold.json",
+                history_file=tdir / "hist.json",
+                heartbeat_file=tdir / "hb.json",
+                parent_heartbeat_file=parent_hb,
+                sp500_state_file=tdir / "sp500_state.json",
+                ls_state_file=ls_state,
+                data_only=False,
+            )
+            res = asyncio.run(bot.process_15m_cycle(now_jst=t_thu_16, force=True))
+            self.assertEqual(res["status"], "limit_placed")
+            self.assertEqual(len(placed_limits), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

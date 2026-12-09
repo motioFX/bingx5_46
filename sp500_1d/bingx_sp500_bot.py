@@ -98,6 +98,7 @@ class BingXSP500Bot:
         heartbeat_file: Path = cfg.HEARTBEAT_FILE,
         parent_heartbeat_file: Path = cfg.PARENT_BOT_HEARTBEAT_FILE,
         gold_state_file: Path = cfg.GOLD_BOT_STATE_FILE,
+        ls_state_file: Path = cfg.LS_BOT_STATE_FILE,
     ) -> None:
         self.api = api or BingXSP500API()
         self.notifier = notifier or SP500DiscordNotifier(enabled=("--no-discord" not in sys.argv))
@@ -106,6 +107,7 @@ class BingXSP500Bot:
         self.heartbeat_file = heartbeat_file
         self.parent_heartbeat_file = parent_heartbeat_file
         self.gold_state_file = gold_state_file
+        self.ls_state_file = ls_state_file
 
         loaded = _load_json(self.state_file, {})
         if not isinstance(loaded, dict):
@@ -172,7 +174,10 @@ class BingXSP500Bot:
             counter_fn = getattr(self.api, "count_other_account_positions", None)
             if callable(counter_fn):
                 try:
-                    api_other = await counter_fn()
+                    try:
+                        api_other = await counter_fn(ls_state_file=self.ls_state_file)
+                    except TypeError:
+                        api_other = await counter_fn()
                 except Exception:
                     api_other = None
 
