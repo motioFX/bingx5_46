@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: Next-Gen E6-OF720 KER168+OF720+FR168 VT25 Hyst8->12 / 12h)."""
+"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: Next-Gen E7 Asymmetric L:OF720 / S:+VKER720 VT25 Hyst6->9 / 12h)."""
 from __future__ import annotations
 
 import sys
@@ -20,9 +20,9 @@ BINANCE_FAPI_KLINES_URL: str = "https://fapi.binance.com/fapi/v1/klines"
 BINANCE_FAPI_FR_URL: str = "https://fapi.binance.com/fapi/v1/fundingRate"
 
 # ---------------------------------------------------------------------------
-# Strategy SSoT (2021-2026 6年・全12位相・実測FR検証済み E6-OF720: MDD圧縮＆2026耐性強化版)
+# Strategy SSoT (2021-2026 6年・全12位相6/6全勝・2026後半12/12全勝検証済み E7 非対称ショート防御)
 # ---------------------------------------------------------------------------
-STRATEGY_NAME: str = "E6_KER168_OF720_FR168_VT25_Hyst8to12_12h"
+STRATEGY_NAME: str = "E7_ASYM_L_OF720_S_VKER720_VT25_Hyst6to9_12h"
 
 # 検証済み 59 アルト（BingX 本番 59/59 上場・VST デモ 58/59 上場；稼働先非上場銘柄は実行時に自動除外）
 UNIVERSE_SYMBOLS: List[str] = [
@@ -40,19 +40,23 @@ UNIVERSE_SYMBOLS: List[str] = [
     "XMR-USDT", "XRP-USDT", "ZEC-USDT", "ZRO-USDT",
 ]
 
-# 3因子直交ウィンドウ (完全因果・確定 1h 足 + 確定 FR)
+# 非対称直交ウィンドウ (完全因果・確定 1h 足 + 確定 FR)
+# Long  : KER168 + OF720 + FR_CARRY168 (3因子)
+# Short : KER168 + OF720 + FR_CARRY168 + VKER720 (4因子: 出来高加重30日効率比で薄商い踏み上げを回避)
 KER_LOOKBACK_HOURS: int = 168
-OF_LOOKBACK_HOURS: int = 720   # 30日累積オーダーフロー (全12位相MDD中央値 -31.5% -> -22.6%, 2026年中央値 +23.4% -> +46.0%)
+OF_LOOKBACK_HOURS: int = 720     # 30日累積オーダーフロー
+VKER_LOOKBACK_HOURS: int = 720   # 30日出来高加重トレンド効率比: sum(qv*r) / sum(qv*|r|)
 FR_LOOKBACK_HOURS: int = 168
 VOL_LOOKBACK_HOURS: int = 72
-MOM_LOOKBACK_HOURS: int = 168  # 補助ログ・後方互換参照用
-MIN_REQUIRED_BARS: int = 721
-CANDLE_FETCH_HOURS: int = 760  # 720h + 安全マージン40本 (Binance limit=1000 内で追加APIコールゼロ)
-FR_FETCH_LIMIT: int = 60       # 4h周期銘柄でも直近168h(42件)以上を確実に網羅
+MOM_LOOKBACK_HOURS: int = 168    # 補助ログ・後方互換参照用
+ASYM_SHORT_VKER_ENABLED: bool = True
+MIN_REQUIRED_BARS: int = 721     # 720hリターン算出に 721本必須
+CANDLE_FETCH_HOURS: int = 760    # 720h + 安全マージン40本 (Binance limit=1000 内で追加APIコールゼロ)
+FR_FETCH_LIMIT: int = 60         # 4h周期銘柄でも直近168h(42件)以上を確実に網羅
 
-# ヒステリシス選定 (8L+8S, 12位圏内維持)
-TOP_K: int = 8
-HYST_EXIT_K: int = 12
+# ヒステリシス選定 (6L+6S, 9位圏内維持: $100基準でも1銘柄平均$15・VT25最小0.45x時もK劣化ゼロ)
+TOP_K: int = 6
+HYST_EXIT_K: int = 9
 MIN_VALID_SYMBOLS: int = 24
 DYNAMIC_F7_LOCK: bool = True
 

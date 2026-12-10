@@ -142,9 +142,9 @@ class TestBingXLSBot(unittest.TestCase):
                 bot.notifier.enabled = False
                 res = asyncio.run(bot.run_rebalance_cycle(force=True))
                 self.assertTrue(res["executed"])
-                self.assertEqual(res["opened"], 16)
+                self.assertEqual(res["opened"], cfg.TOP_K * 2)
                 saved = json.loads(st_path.read_text(encoding="utf-8"))
-                self.assertEqual(len(saved["positions"]), 16)
+                self.assertEqual(len(saved["positions"]), cfg.TOP_K * 2)
                 self.assertNotIn("ALT29-USDT", saved["positions"])
                 self.assertTrue(hb_path.exists())
 
@@ -362,8 +362,8 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertTrue(sel["ready"])
             l_set = set(sel["long_targets"].keys())
             s_set = set(sel["short_targets"].keys())
-            self.assertEqual(len(l_set), 8)
-            self.assertEqual(len(s_set), 8)
+            self.assertEqual(len(l_set), cfg.TOP_K)
+            self.assertEqual(len(s_set), cfg.TOP_K)
             self.assertTrue(l_set.isdisjoint(s_set))
             self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["long_targets"].values()), 90.0, delta=0.12)
             self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["short_targets"].values()), 90.0, delta=0.12)
@@ -627,7 +627,7 @@ class TestBingXLSBot(unittest.TestCase):
                 res = asyncio.run(bot.run_rebalance_cycle(force=True))
 
             self.assertTrue(res["executed"])
-            self.assertGreaterEqual(len(observed_locked_at_open), 16)
+            self.assertGreaterEqual(len(observed_locked_at_open), cfg.TOP_K * 2)
             for sym, is_locked in observed_locked_at_open:
                 self.assertTrue(is_locked, f"{sym} was NOT reserved in ls_state.json before place_entry_order!")
 
@@ -726,8 +726,8 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertTrue(res["dry_run"])
             self.assertNotIn("ICP-USDT", res["selection"]["long_targets"])
             self.assertNotIn("ICP-USDT", res["selection"]["short_targets"])
-            self.assertEqual(len(res["selection"]["long_targets"]), 8)
-            self.assertEqual(len(res["selection"]["short_targets"]), 8)
+            self.assertEqual(len(res["selection"]["long_targets"]), cfg.TOP_K)
+            self.assertEqual(len(res["selection"]["short_targets"]), cfg.TOP_K)
 
     def test_live_mode_syncs_exchange_equity_and_isolates_vt25_returns(self) -> None:
         """LIVE mode must auto-size from live exchange equity ($89) and absorb deposits without distorting VT25 returns."""
@@ -755,7 +755,7 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertTrue(res1["executed"])
             self.assertAlmostEqual(res1["sizing_equity"], 89.0, places=2)
             self.assertAlmostEqual(res1["side_notional"], 80.1, places=1)
-            self.assertEqual(res1["top_k"], 8)
+            self.assertEqual(res1["top_k"], cfg.TOP_K)
             self.assertAlmostEqual(bot.state["virtual_equity_usdt"], 89.0, places=2)
 
             # Simulate user depositing +$51 later -> live equity becomes $140, but Bot #4's own PnL is flat (~0%)
@@ -1096,18 +1096,22 @@ class TestBingXLSBot(unittest.TestCase):
         asyncio.run(_run())
 
     def test_of720_window_boundary_and_strict_720h_slice(self) -> None:
-        """Regression guard for B-plan (OF720): config invariants, 719 vs 720 bar boundary, and exact 720h window."""
+        """Regression guard for E7 (OF720 + VKER720): config invariants, 720 vs 721 bar boundary, and exact 720h window."""
         self.assertEqual(cfg.OF_LOOKBACK_HOURS, 720)
+        self.assertEqual(cfg.VKER_LOOKBACK_HOURS, 720)
+        self.assertTrue(cfg.ASYM_SHORT_VKER_ENABLED)
         self.assertEqual(cfg.KER_LOOKBACK_HOURS, 168)
         self.assertEqual(cfg.FR_LOOKBACK_HOURS, 168)
-        self.assertGreaterEqual(cfg.MIN_REQUIRED_BARS, 720)
+        self.assertEqual(cfg.TOP_K, 6)
+        self.assertEqual(cfg.HYST_EXIT_K, 9)
+        self.assertGreaterEqual(cfg.MIN_REQUIRED_BARS, 721)
         self.assertGreaterEqual(cfg.CANDLE_FETCH_HOURS, 740)
         self.assertLessEqual(cfg.CANDLE_FETCH_HOURS, 1000)  # Single Binance klines API call invariant
 
         syn = _make_synthetic_universe(10, 750, with_fr=True)
-        # Boundary test: ALT00 trimmed to 719 bars -> MUST be excluded; ALT01 trimmed to exactly 720 -> MUST be included
-        syn["ALT00-USDT"] = syn["ALT00-USDT"].iloc[-719:].reset_index(drop=True)
-        syn["ALT01-USDT"] = syn["ALT01-USDT"].iloc[-720:].reset_index(drop=True)
+        # Boundary test: 720 bars is 1 bar short of 720h returns (needs 721 closes) -> excluded; 721 -> included
+        syn["ALT00-USDT"] = syn["ALT00-USDT"].iloc[-720:].reset_index(drop=True)
+        syn["ALT01-USDT"] = syn["ALT01-USDT"].iloc[-721:].reset_index(drop=True)
 
         # Distinct 336h vs 720h orderflow on ALT05 + poison bars before -720 (indices 0..29)
         df5 = syn["ALT05-USDT"].copy()
@@ -1126,6 +1130,94 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertIn("ALT05-USDT", feats)
         expected_of720 = (384 * 500_000.0 + 336 * (-100_000.0)) / (720 * 1_000_000.0)
         self.assertAlmostEqual(feats["ALT05-USDT"]["of_dr"], expected_of720, places=9)
+
+    def test_e7_asym_vker720_exact_math_and_asymmetric_short_selection(self) -> None:
+        """Verify VKER720 exact volume-weighted math, asymmetric Long(3F)/Short(4F) scores, and disjointness."""
+        syn = _make_synthetic_universe(24, 750, with_fr=True)
+        # Craft ALT02 with a strong positive high-volume bar inside last 720h so VKER720 is high despite weak KER/OF
+        df2 = syn["ALT02-USDT"].copy()
+        c_arr = df2["close"].to_numpy(dtype=np.float64)
+        qv_arr = df2["quote_volume"].to_numpy(dtype=np.float64)
+        qv_arr[-720:] = 100.0
+        # Make index -200 a giant-volume +10% surge bar -> VKER720 strongly positive
+        c_arr[-200:] = c_arr[-201] * 1.10 * (c_arr[-200:] / c_arr[-200])
+        qv_arr[-200] = 1_000_000_000.0
+        df2["close"] = c_arr
+        df2["quote_volume"] = qv_arr
+        syn["ALT02-USDT"] = df2
+
+        feats = compute_symbol_features(syn)
+        self.assertEqual(len(feats), 24)
+        # Verify exact VKER720 hand-calculation on ALT02
+        c_vk = c_arr[-721:]
+        r_vk = (c_vk[1:] / c_vk[:-1]) - 1.0
+        qv_vk = qv_arr[-720:]
+        exp_vker = float(np.sum(qv_vk * r_vk) / np.sum(qv_vk * np.abs(r_vk)))
+        self.assertAlmostEqual(feats["ALT02-USDT"]["vker_720"], exp_vker, places=9)
+        self.assertGreater(feats["ALT02-USDT"]["vker_720"], 0.90)
+
+        for f in feats.values():
+            self.assertEqual(f["factor_count"], 3.0)
+            self.assertEqual(f["short_factor_count"], 4.0)
+            self.assertAlmostEqual(f["score_long"], (f["rk_ker"] + f["rk_of"] + f["rk_fr"]) / 3.0, places=9)
+            self.assertAlmostEqual(f["score_short"], (f["rk_ker"] + f["rk_of"] + f["rk_fr"] + f["rk_vker"]) / 4.0, places=9)
+            self.assertAlmostEqual(f["score"], f["score_long"], places=9)
+
+        # FR-missing fallback: Long uses 2F, Short uses 3F (KER+OF+VKER)
+        syn_no_fr = _make_synthetic_universe(12, 750, with_fr=False)
+        feats_no_fr = compute_symbol_features(syn_no_fr)
+        for f in feats_no_fr.values():
+            self.assertEqual(f["factor_count"], 2.0)
+            self.assertEqual(f["short_factor_count"], 3.0)
+            self.assertAlmostEqual(f["score_short"], (f["rk_ker"] + f["rk_of"] + f["rk_vker"]) / 3.0, places=9)
+
+        # Property check: 100 random asymmetric score matrices MUST yield strictly disjoint 6L + 6S
+        rng = np.random.default_rng(2026)
+        syms_p = [f"SYM{i:02d}-USDT" for i in range(30)]
+        for _ in range(100):
+            pf = {
+                s: {
+                    "score": float(rng.uniform(-1.0, 1.0)),
+                    "score_long": float(rng.uniform(-1.0, 1.0)),
+                    "score_short": float(rng.uniform(-1.0, 1.0)),
+                    "inv_vol": float(rng.uniform(40.0, 300.0)),
+                    "ret_168h_pct": 0.0,
+                    "of_dr": 0.0,
+                    "vker_720": float(rng.uniform(-1.0, 1.0)),
+                    "close": 10.0,
+                }
+                for s in syms_p
+            }
+            sel = select_rebalance_targets(pf, top_k=6, hyst_exit_k=9, side_notional=90.0, min_leg_notional=5.5)
+            self.assertTrue(sel["ready"])
+            ls = set(sel["long_targets"].keys())
+            ss = set(sel["short_targets"].keys())
+            self.assertEqual(len(ls), 6)
+            self.assertEqual(len(ss), 6)
+            self.assertTrue(ls.isdisjoint(ss))
+
+    def test_migration_from_legacy_8L8S_to_6L6S_cleanly_closes_excess_legs(self) -> None:
+        """Migrating from existing live 8L+8S (16 legs) to E7 6L+6S (12 legs) cleanly trims excess legs via CLOSE."""
+        syn = _make_synthetic_universe(30, 750, with_fr=True)
+        feats = compute_symbol_features(syn)
+        sel_old = select_rebalance_targets(feats, top_k=8, hyst_exit_k=12, side_notional=90.0, min_leg_notional=5.5)
+        cur_pos = {}
+        for s, leg in sel_old["long_targets"].items():
+            cur_pos[s] = {"side": "LONG", "qty": 1.0, "entry_price": leg["close"], "last_price": leg["close"], "notional_usdt": leg["notional_usdt"]}
+        for s, leg in sel_old["short_targets"].items():
+            cur_pos[s] = {"side": "SHORT", "qty": 1.0, "entry_price": leg["close"], "last_price": leg["close"], "notional_usdt": leg["notional_usdt"]}
+        self.assertEqual(len(cur_pos), 16)
+
+        cur_l = [s for s, p in cur_pos.items() if p["side"] == "LONG"]
+        cur_s = [s for s, p in cur_pos.items() if p["side"] == "SHORT"]
+        sel_new = select_rebalance_targets(feats, current_long_syms=cur_l, current_short_syms=cur_s, top_k=6, hyst_exit_k=9, side_notional=90.0, min_leg_notional=5.5)
+        self.assertEqual(len(sel_new["long_targets"]), 6)
+        self.assertEqual(len(sel_new["short_targets"]), 6)
+        plan = plan_rebalance_actions(cur_pos, sel_new["long_targets"], sel_new["short_targets"])
+        closed_syms = {c["symbol"] for c in plan["closes"]}
+        target_syms = set(sel_new["long_targets"].keys()) | set(sel_new["short_targets"].keys())
+        self.assertGreaterEqual(len(closed_syms), 4)
+        self.assertTrue(closed_syms.isdisjoint(target_syms))
 
 
 if __name__ == "__main__":

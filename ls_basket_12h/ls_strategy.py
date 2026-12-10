@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Pure SSoT strategy core for BingX Bot #4: Next-Gen E6-OF720 (KER168 + OF720 + FR_CARRY168 / VT25 / Hyst 8->12 / 12h).
+"""Pure SSoT strategy core for BingX Bot #4: Next-Gen E7 Asymmetric Short-Guard
+(Long: KER168 + OF720 + FR_CARRY168 / Short: + VKER720 / VT25 / Hyst 6->9 / 12h).
 
 100% identical mathematical definitions to the 6-year (2021-2026) real-FR & 12-phase validated backtest:
-  - ker_168       = sum_168h(ret_1h) / sum_168h(|ret_1h|)          (Kaufman Efficiency Ratio: trend smoothness)
+  - ker_168       = sum_168h(ret_1h) / sum_168h(|ret_1h|)          (7d Kaufman Efficiency Ratio)
   - of_dr_720     = sum_720h(delta_quote) / sum_720h(quote_volume) (30d Orderflow taker-buy imbalance)
   - fr_carry_168  = -sum_168h(funding_rate)                        (7d Funding Rate carry / anti-crowding)
-  - score         = mean(rank_unit(ker_168), rank_unit(of_dr_720), rank_unit(fr_carry_168)) in [-1, +1]
-                    (gracefully falls back to 2-factor mean if FR is unavailable across universe)
-  - selection     = Hysteresis Top-K (enter top/bot K=8, retain while inside top/bot 12)
+  - vker_720      = sum_720h(qv * ret_1h) / sum_720h(qv * |ret_1h|) (30d Volume-Weighted Efficiency Ratio)
+  - score_long    = mean(rk_ker, rk_of, rk_fr)                     (falls back to 2-factor if FR missing)
+  - score_short   = mean(rk_ker, rk_of, rk_fr, rk_vker)            (asymmetric short-squeeze guard; 3-factor if FR missing)
+  - selection     = Asymmetric Hysteresis Top-K (enter top/bot K=6, retain inside top/bot 9, strictly disjoint)
   - sizing        = Causal 14d VolTarget 25% (0.45x-1.20x) + inverse-72h-vol per side + min_leg_notional floor
   - dynamic F7 exclusion lock: skip symbols currently held/pending in Bot #1
 """
@@ -44,19 +46,22 @@ def compute_symbol_features(
     ker_hours: int = cfg.KER_LOOKBACK_HOURS,
     of_hours: int = cfg.OF_LOOKBACK_HOURS,
     vol_hours: int = cfg.VOL_LOOKBACK_HOURS,
+    vker_hours: int = cfg.VKER_LOOKBACK_HOURS,
+    asym_short_vker: bool = cfg.ASYM_SHORT_VKER_ENABLED,
     mom_hours: Optional[int] = None,
     excluded_symbols: Optional[Iterable[str]] = None,
 ) -> Dict[str, Dict[str, float]]:
-    """Compute strictly causal E6 raw features + cross-sectional rank composite scores."""
+    """Compute strictly causal E7 raw features + asymmetric Long/Short cross-sectional rank scores."""
     eff_ker_h = int(mom_hours) if mom_hours is not None else int(ker_hours)
     eff_of_h = int(of_hours)
     eff_vol_h = int(vol_hours)
+    eff_vker_h = int(vker_hours)
 
     excl_set = {str(s).strip().upper() for s in (excluded_symbols or []) if str(s).strip()}
     fr_ext = {str(k).strip().upper(): float(v) for k, v in (fr_sum_by_sym or {}).items() if v is not None and math.isfinite(float(v))}
     raw: Dict[str, Dict[str, float]] = {}
 
-    min_bars = max(eff_ker_h + 1, eff_of_h, eff_vol_h + 1)
+    min_bars = max(eff_ker_h + 1, eff_of_h, eff_vol_h + 1, (eff_vker_h + 1) if asym_short_vker else 0)
     for sym, df in sorted((ohlcv_by_sym or {}).items()):
         su = str(sym).strip().upper()
         if su in excl_set or df is None or len(df) < min_bars:
@@ -99,6 +104,20 @@ def compute_symbol_features(
             continue
         of_dr = sum_dq / sum_qv
 
+        # Factor 4 (Short-Guard): VKER_720h = sum(qv * ret_1h) / sum(qv * |ret_1h|)
+        vker_val: float = float("nan")
+        if asym_short_vker:
+            c_vk = c[-(eff_vker_h + 1):]
+            qv_vk = qv[-eff_vker_h:]
+            if not (np.all(np.isfinite(c_vk)) and np.all(c_vk[:-1] > 0.0) and np.all(np.isfinite(qv_vk))):
+                continue
+            ret_vk = (c_vk[1:] / c_vk[:-1]) - 1.0
+            qv_pos = np.where(qv_vk > 0.0, qv_vk, 0.0)
+            vk_den = float(np.sum(qv_pos * np.abs(ret_vk)))
+            if not (np.isfinite(vk_den) and vk_den > 1e-9):
+                continue
+            vker_val = float(np.sum(qv_pos * ret_vk)) / vk_den
+
         # Factor 3: FR_CARRY_168h = -sum_168h(funding_rate)
         fr_sum_val: float = float("nan")
         if su in fr_ext:
@@ -120,6 +139,7 @@ def compute_symbol_features(
             "ker_168": float(ker_val),
             "mom_z": float(mom_z),
             "of_dr": float(of_dr),
+            "vker_720": float(vker_val),
             "fr_sum_168": float(fr_sum_val),
             "fr_carry": float(-fr_sum_val) if math.isfinite(fr_sum_val) else float("nan"),
             "vol_72": float(vol_72),
@@ -136,23 +156,42 @@ def compute_symbol_features(
     ker_vals = np.array([raw[s]["ker_168"] for s in syms], dtype=np.float64)
     of_vals = np.array([raw[s]["of_dr"] for s in syms], dtype=np.float64)
     fr_vals = np.array([raw[s]["fr_carry"] for s in syms], dtype=np.float64)
+    vk_vals = np.array([raw[s]["vker_720"] for s in syms], dtype=np.float64)
 
     rk_ker = _rank_unit_array(ker_vals)
     rk_of = _rank_unit_array(of_vals)
     has_fr_cross = int(np.isfinite(fr_vals).sum()) >= 4
     rk_fr = _rank_unit_array(fr_vals) if has_fr_cross else np.full(len(syms), np.nan, dtype=np.float64)
+    has_vk_cross = bool(asym_short_vker) and int(np.isfinite(vk_vals).sum()) >= 4
+    rk_vk = _rank_unit_array(vk_vals) if has_vk_cross else np.full(len(syms), np.nan, dtype=np.float64)
 
     for i, s in enumerate(syms):
         raw[s]["rk_ker"] = float(rk_ker[i])
         raw[s]["rk_of"] = float(rk_of[i])
+        raw[s]["rk_vker"] = float(rk_vk[i]) if (has_vk_cross and math.isfinite(float(rk_vk[i]))) else float("nan")
         if has_fr_cross and math.isfinite(float(rk_fr[i])):
             raw[s]["rk_fr"] = float(rk_fr[i])
-            raw[s]["score"] = float((rk_ker[i] + rk_of[i] + rk_fr[i]) / 3.0)
+            sc_long = float((rk_ker[i] + rk_of[i] + rk_fr[i]) / 3.0)
             raw[s]["factor_count"] = 3.0
+            if has_vk_cross and math.isfinite(float(rk_vk[i])):
+                sc_short = float((rk_ker[i] + rk_of[i] + rk_fr[i] + rk_vk[i]) / 4.0)
+                raw[s]["short_factor_count"] = 4.0
+            else:
+                sc_short = sc_long
+                raw[s]["short_factor_count"] = 3.0
         else:
             raw[s]["rk_fr"] = float("nan")
-            raw[s]["score"] = float(0.5 * rk_ker[i] + 0.5 * rk_of[i])
+            sc_long = float(0.5 * rk_ker[i] + 0.5 * rk_of[i])
             raw[s]["factor_count"] = 2.0
+            if has_vk_cross and math.isfinite(float(rk_vk[i])):
+                sc_short = float((rk_ker[i] + rk_of[i] + rk_vk[i]) / 3.0)
+                raw[s]["short_factor_count"] = 3.0
+            else:
+                sc_short = sc_long
+                raw[s]["short_factor_count"] = 2.0
+        raw[s]["score"] = sc_long
+        raw[s]["score_long"] = sc_long
+        raw[s]["score_short"] = sc_short
 
     return raw
 
@@ -255,7 +294,7 @@ def select_rebalance_targets(
     min_leg_notional: float = cfg.MIN_LEG_NOTIONAL_USDT,
     min_valid_symbols: int = cfg.MIN_VALID_SYMBOLS,
 ) -> Dict[str, Any]:
-    """Select target Long/Short basket using Hysteresis 8->12 and inverse-vol weighting."""
+    """Select target Long/Short basket using Asymmetric Hysteresis (6->9) and inverse-vol weighting."""
     n_valid = len(features)
     min_req = max(int(min_valid_symbols), 6)
     if n_valid < min_req:
@@ -267,26 +306,33 @@ def select_rebalance_targets(
             "ranked_symbols": [],
         }
 
-    ranked_asc = sorted(features.keys(), key=lambda s: (float(features[s]["score"]), s))
+    def _sc_l(s: str) -> float:
+        return float(features[s].get("score_long", features[s]["score"]))
+
+    def _sc_s(s: str) -> float:
+        return float(features[s].get("score_short", features[s]["score"]))
+
+    ranked_long_desc = sorted(features.keys(), key=lambda s: (-_sc_l(s), s))
+    ranked_short_asc = sorted(features.keys(), key=lambda s: (_sc_s(s), s))
     k_eff = max(1, min(int(top_k), n_valid // 3))
     exit_k = max(k_eff + 1, min(int(hyst_exit_k), n_valid // 2))
 
-    top_keep: Set[str] = set(ranked_asc[-exit_k:])
-    bot_keep: Set[str] = set(ranked_asc[:exit_k])
+    top_keep: Set[str] = set(ranked_long_desc[:exit_k])
+    bot_keep: Set[str] = set(ranked_short_asc[:exit_k])
 
     cur_l = [str(s).strip().upper() for s in (current_long_syms or []) if str(s).strip().upper() in features]
     cur_s = [str(s).strip().upper() for s in (current_short_syms or []) if str(s).strip().upper() in features]
 
-    kept_l = sorted([s for s in dict.fromkeys(cur_l) if s in top_keep and s not in bot_keep], key=lambda s: (-float(features[s]["score"]), s))
-    kept_s = sorted([s for s in dict.fromkeys(cur_s) if s in bot_keep and s not in top_keep], key=lambda s: (float(features[s]["score"]), s))
+    kept_l = sorted([s for s in dict.fromkeys(cur_l) if s in top_keep and s not in bot_keep], key=lambda s: (-_sc_l(s), s))
+    kept_s = sorted([s for s in dict.fromkeys(cur_s) if s in bot_keep and s not in top_keep], key=lambda s: (_sc_s(s), s))
 
-    for s in reversed(ranked_asc):
+    for s in ranked_long_desc:
         if len(kept_l) >= k_eff:
             break
         if s not in kept_l and s not in kept_s:
             kept_l.append(s)
 
-    for s in ranked_asc:
+    for s in ranked_short_asc:
         if len(kept_s) >= k_eff:
             break
         if s not in kept_s and s not in kept_l:
@@ -301,13 +347,18 @@ def select_rebalance_targets(
     def _build_leg(s: str, side: str, notional: float) -> Dict[str, Any]:
         f = features[s]
         fr_val = f.get("fr_sum_168")
+        vk_val = f.get("vker_720")
+        leg_score = _sc_l(s) if side == "LONG" else _sc_s(s)
         return {
             "side": side,
             "notional_usdt": notional,
-            "score": round(float(f["score"]), 4),
+            "score": round(float(leg_score), 4),
+            "score_long": round(_sc_l(s), 4),
+            "score_short": round(_sc_s(s), 4),
             "ker_168": round(float(f.get("ker_168", 0.0)), 4),
             "ret_168h_pct": round(float(f["ret_168h_pct"]), 2),
             "of_dr": round(float(f["of_dr"]), 4),
+            "vker_720": round(float(vk_val), 4) if (vk_val is not None and math.isfinite(float(vk_val))) else None,
             "fr_sum_168_pct": round(float(fr_val) * 100.0, 4) if (fr_val is not None and math.isfinite(float(fr_val))) else None,
             "close": float(f["close"]),
         }
@@ -323,7 +374,8 @@ def select_rebalance_targets(
         "valid_symbols": n_valid,
         "long_targets": long_targets,
         "short_targets": short_targets,
-        "ranked_symbols": list(reversed(ranked_asc)),
+        "ranked_symbols": ranked_long_desc,
+        "ranked_short_symbols": ranked_short_asc,
     }
 
 
