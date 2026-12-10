@@ -35,7 +35,7 @@ from symbol_universe import is_ls_basket_active_symbol
 from unified_portfolio_summary import collect_bingx_portfolio_snapshot, format_summary_message
 
 
-def _make_synthetic_universe(n_syms: int = 30, n_bars: int = 360, with_fr: bool = True) -> dict[str, pd.DataFrame]:
+def _make_synthetic_universe(n_syms: int = 30, n_bars: int = 750, with_fr: bool = True) -> dict[str, pd.DataFrame]:
     rng = np.random.default_rng(42)
     ts = 1_700_000_000 + np.arange(n_bars, dtype=np.int64) * 3600
     out = {}
@@ -62,7 +62,7 @@ def _make_synthetic_universe(n_syms: int = 30, n_bars: int = 360, with_fr: bool 
 
 class TestBingXLSBot(unittest.TestCase):
     def test_feature_ranking_and_hysteresis_selection(self) -> None:
-        data = _make_synthetic_universe(30, 360)
+        data = _make_synthetic_universe(30, 750)
         feats = compute_symbol_features(data)
         self.assertEqual(len(feats), 30)
 
@@ -81,7 +81,7 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertIn(rank10_sym, sel2["long_targets"])
 
     def test_dynamic_f7_exclusion_lock(self) -> None:
-        data = _make_synthetic_universe(30, 360)
+        data = _make_synthetic_universe(30, 750)
         feats = compute_symbol_features(data, excluded_symbols={"ALT29-USDT", "ALT00-USDT"})
         self.assertNotIn("ALT29-USDT", feats)
         self.assertNotIn("ALT00-USDT", feats)
@@ -130,7 +130,7 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertFalse(is_ls_basket_active_symbol("ARB-USDT", state_path=ls_state))
 
     def test_air_bot_full_rebalance_cycle(self) -> None:
-        syn = _make_synthetic_universe(30, 360)
+        syn = _make_synthetic_universe(30, 750)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path = root / "ls_state.json"
@@ -255,7 +255,7 @@ class TestBingXLSBot(unittest.TestCase):
         asyncio.run(_run_cases())
 
     def test_side_flip_close_failure_blocks_open_and_retries(self) -> None:
-        syn = _make_synthetic_universe(30, 360)
+        syn = _make_synthetic_universe(30, 750)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
@@ -309,7 +309,7 @@ class TestBingXLSBot(unittest.TestCase):
                 self.assertEqual(bot.state["slot_retry_count"], 0)
 
     def test_toctou_bot1_lock_recheck_and_selection_invariants_100(self) -> None:
-        syn = _make_synthetic_universe(30, 360)
+        syn = _make_synthetic_universe(30, 750)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st, tr, hb = root / "ls_state.json", root / "trades.json", root / "hb.json"
@@ -606,7 +606,7 @@ class TestBingXLSBot(unittest.TestCase):
         and clear pending_symbols once rebalance finishes."""
         from symbol_universe import get_ls_basket_active_symbols
 
-        syn = _make_synthetic_universe(30, 360)
+        syn = _make_synthetic_universe(30, 750)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
@@ -636,8 +636,8 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual(final_state.get("pending_symbols"), [])
 
     def test_e6_three_factor_math_fr_carry_and_2factor_fallback(self) -> None:
-        """Verify KER168 + OF336 + FR_CARRY168 exact math, FR inversion, and 2-factor fallback when FR missing."""
-        syn = _make_synthetic_universe(12, 360, with_fr=True)
+        """Verify KER168 + OF720 + FR_CARRY168 exact math, FR inversion, and 2-factor fallback when FR missing."""
+        syn = _make_synthetic_universe(12, 750, with_fr=True)
         feats_3f = compute_symbol_features(syn)
         self.assertEqual(len(feats_3f), 12)
         for f in feats_3f.values():
@@ -649,7 +649,7 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertAlmostEqual(feats_3f["ALT00-USDT"]["rk_fr"], -1.0, places=6)
 
         # When FR unavailable, gracefully fall back to 2-factor (KER + OF) without NaN score
-        syn_no_fr = _make_synthetic_universe(12, 360, with_fr=False)
+        syn_no_fr = _make_synthetic_universe(12, 750, with_fr=False)
         feats_2f = compute_symbol_features(syn_no_fr)
         self.assertEqual(len(feats_2f), 12)
         for f in feats_2f.values():
@@ -710,7 +710,7 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertAlmostEqual(bot.state["positions"]["SOL-USDT"]["unrealized_pnl_usdt"], -20.0, places=4)
 
     def test_vst_unlisted_symbol_auto_filtered_and_virtual_equity_persisted(self) -> None:
-        syn = _make_synthetic_universe(30, 360)
+        syn = _make_synthetic_universe(30, 750)
         syn["ICP-USDT"] = syn.pop("ALT29-USDT")  # Simulate top-ranked symbol being unlisted on VST Demo
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -731,7 +731,7 @@ class TestBingXLSBot(unittest.TestCase):
 
     def test_live_mode_syncs_exchange_equity_and_isolates_vt25_returns(self) -> None:
         """LIVE mode must auto-size from live exchange equity ($89) and absorb deposits without distorting VT25 returns."""
-        syn = _make_synthetic_universe(30, 360)
+        syn = _make_synthetic_universe(30, 750)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
@@ -780,7 +780,7 @@ class TestBingXLSBot(unittest.TestCase):
 
     def test_demo_mode_never_sizes_from_vst_exchange_balance(self) -> None:
         """Safety invariant: VST Demo holds ~$100,000 virtual funds; Bot #4 MUST stay on $100 virtual_equity in DEMO."""
-        syn = _make_synthetic_universe(30, 360)
+        syn = _make_synthetic_universe(30, 750)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bot = BingXLSBot(
@@ -1094,6 +1094,38 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual([o["type"] for o in sent_orders], ["LIMIT"])
 
         asyncio.run(_run())
+
+    def test_of720_window_boundary_and_strict_720h_slice(self) -> None:
+        """Regression guard for B-plan (OF720): config invariants, 719 vs 720 bar boundary, and exact 720h window."""
+        self.assertEqual(cfg.OF_LOOKBACK_HOURS, 720)
+        self.assertEqual(cfg.KER_LOOKBACK_HOURS, 168)
+        self.assertEqual(cfg.FR_LOOKBACK_HOURS, 168)
+        self.assertGreaterEqual(cfg.MIN_REQUIRED_BARS, 720)
+        self.assertGreaterEqual(cfg.CANDLE_FETCH_HOURS, 740)
+        self.assertLessEqual(cfg.CANDLE_FETCH_HOURS, 1000)  # Single Binance klines API call invariant
+
+        syn = _make_synthetic_universe(10, 750, with_fr=True)
+        # Boundary test: ALT00 trimmed to 719 bars -> MUST be excluded; ALT01 trimmed to exactly 720 -> MUST be included
+        syn["ALT00-USDT"] = syn["ALT00-USDT"].iloc[-719:].reset_index(drop=True)
+        syn["ALT01-USDT"] = syn["ALT01-USDT"].iloc[-720:].reset_index(drop=True)
+
+        # Distinct 336h vs 720h orderflow on ALT05 + poison bars before -720 (indices 0..29)
+        df5 = syn["ALT05-USDT"].copy()
+        df5["quote_volume"] = 1_000_000.0
+        df5["delta_quote"] = 0.0
+        df5.loc[df5.index[:30], "quote_volume"] = 1_000_000_000.0  # Poison before 720h window (must be ignored)
+        df5.loc[df5.index[:30], "delta_quote"] = -900_000_000.0
+        # First 384 bars of the 720h window (indices 30..413): dr = +0.50; last 336 bars (indices 414..749): dr = -0.10
+        df5.loc[df5.index[30:414], "delta_quote"] = 500_000.0
+        df5.loc[df5.index[414:750], "delta_quote"] = -100_000.0
+        syn["ALT05-USDT"] = df5
+
+        feats = compute_symbol_features(syn)
+        self.assertNotIn("ALT00-USDT", feats)
+        self.assertIn("ALT01-USDT", feats)
+        self.assertIn("ALT05-USDT", feats)
+        expected_of720 = (384 * 500_000.0 + 336 * (-100_000.0)) / (720 * 1_000_000.0)
+        self.assertAlmostEqual(feats["ALT05-USDT"]["of_dr"], expected_of720, places=9)
 
 
 if __name__ == "__main__":

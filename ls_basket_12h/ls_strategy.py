@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Pure SSoT strategy core for BingX Bot #4: Next-Gen E6 (KER168 + OF336 + FR_CARRY168 / VT25 / Hyst 8->12 / 12h).
+"""Pure SSoT strategy core for BingX Bot #4: Next-Gen E6-OF720 (KER168 + OF720 + FR_CARRY168 / VT25 / Hyst 8->12 / 12h).
 
-100% identical mathematical definitions to the 6-year (2021-2026) real-FR & 5m-execution validated backtest:
+100% identical mathematical definitions to the 6-year (2021-2026) real-FR & 12-phase validated backtest:
   - ker_168       = sum_168h(ret_1h) / sum_168h(|ret_1h|)          (Kaufman Efficiency Ratio: trend smoothness)
-  - of_dr_336     = sum_336h(delta_quote) / sum_336h(quote_volume) (14d Orderflow taker-buy imbalance)
+  - of_dr_720     = sum_720h(delta_quote) / sum_720h(quote_volume) (30d Orderflow taker-buy imbalance)
   - fr_carry_168  = -sum_168h(funding_rate)                        (7d Funding Rate carry / anti-crowding)
-  - score         = mean(rank_unit(ker_168), rank_unit(of_dr_336), rank_unit(fr_carry_168)) in [-1, +1]
+  - score         = mean(rank_unit(ker_168), rank_unit(of_dr_720), rank_unit(fr_carry_168)) in [-1, +1]
                     (gracefully falls back to 2-factor mean if FR is unavailable across universe)
   - selection     = Hysteresis Top-K (enter top/bot K=8, retain while inside top/bot 12)
   - sizing        = Causal 14d VolTarget 25% (0.45x-1.20x) + inverse-72h-vol per side + min_leg_notional floor
@@ -92,7 +92,7 @@ def compute_symbol_features(
         ret_168 = (float(c[-1]) / float(c[-1 - eff_ker_h])) - 1.0
         mom_z = ret_168 / (vol_72 * math.sqrt(float(eff_ker_h)))
 
-        # Factor 2: OF_DR_336h = sum(delta_quote) / sum(quote_volume)
+        # Factor 2: OF_DR_720h (cfg.OF_LOOKBACK_HOURS) = sum(delta_quote) / sum(quote_volume)
         sum_qv = float(np.nansum(qv[-eff_of_h:]))
         sum_dq = float(np.nansum(dq[-eff_of_h:]))
         if not (np.isfinite(sum_qv) and sum_qv > 1e-9 and np.isfinite(sum_dq)):

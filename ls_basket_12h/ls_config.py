@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: Next-Gen E6 KER168+OF336+FR168 VT25 Hyst8->12 / 12h)."""
+"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: Next-Gen E6-OF720 KER168+OF720+FR168 VT25 Hyst8->12 / 12h)."""
 from __future__ import annotations
 
 import sys
@@ -20,9 +20,9 @@ BINANCE_FAPI_KLINES_URL: str = "https://fapi.binance.com/fapi/v1/klines"
 BINANCE_FAPI_FR_URL: str = "https://fapi.binance.com/fapi/v1/fundingRate"
 
 # ---------------------------------------------------------------------------
-# Strategy SSoT (2021-2026 6年・実測FR・5分足リアル執行検証済み E6)
+# Strategy SSoT (2021-2026 6年・全12位相・実測FR検証済み E6-OF720: MDD圧縮＆2026耐性強化版)
 # ---------------------------------------------------------------------------
-STRATEGY_NAME: str = "E6_KER168_OF336_FR168_VT25_Hyst8to12_12h"
+STRATEGY_NAME: str = "E6_KER168_OF720_FR168_VT25_Hyst8to12_12h"
 
 # 検証済み 59 アルト（BingX 本番 59/59 上場・VST デモ 58/59 上場；稼働先非上場銘柄は実行時に自動除外）
 UNIVERSE_SYMBOLS: List[str] = [
@@ -42,12 +42,12 @@ UNIVERSE_SYMBOLS: List[str] = [
 
 # 3因子直交ウィンドウ (完全因果・確定 1h 足 + 確定 FR)
 KER_LOOKBACK_HOURS: int = 168
-OF_LOOKBACK_HOURS: int = 336
+OF_LOOKBACK_HOURS: int = 720   # 30日累積オーダーフロー (全12位相MDD中央値 -31.5% -> -22.6%, 2026年中央値 +23.4% -> +46.0%)
 FR_LOOKBACK_HOURS: int = 168
 VOL_LOOKBACK_HOURS: int = 72
 MOM_LOOKBACK_HOURS: int = 168  # 補助ログ・後方互換参照用
-MIN_REQUIRED_BARS: int = 337
-CANDLE_FETCH_HOURS: int = 380  # 336h + 安全マージン
+MIN_REQUIRED_BARS: int = 721
+CANDLE_FETCH_HOURS: int = 760  # 720h + 安全マージン40本 (Binance limit=1000 内で追加APIコールゼロ)
 FR_FETCH_LIMIT: int = 60       # 4h周期銘柄でも直近168h(42件)以上を確実に網羅
 
 # ヒステリシス選定 (8L+8S, 12位圏内維持)
