@@ -303,6 +303,8 @@ Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11�
   - 起動時（日次送信枠 `Data/last_daily_14d_report_sent.json` は非消費）および毎日 `09:00 JST`（同日重複防止管理付き）に、直近14日間の理論BT（F7 C4 SSoT: `F7_30mNoEU_Amp2d_S8bNoExhDisp2d_WF90d`・時点1h地合い・2日振れ幅ゲート・2枠・CB `-$1.50`・往復 `0.08%` 手数料）と取引所 API 同期済み実運用 PnL の比較表＆白背景 (`#ffffff`) 2段比較チャート (`Data/daily_14d_bt_vs_live.png`) を送信する。
   - 毎月1日 `09:00 JST`（重複防止付き）に前月月次確定レポートと月次チャート (`monthly_performance_YYYYMM.png`) を配信する。
   - 毎日 `09:10 JST` および毎週日曜 `09:15 JST` に、独立読み取り専用スクリプト `unified_portfolio_summary.py` により 1・2・3号機の口座残高・共有枠（`/2`）・稼働異常検知・7日/30日合算損益を Discord へ配信する。
+- **ウォークスルー・検証レポートの Discord 音声 MP3 ＋ テキスト同時配信（テストチャンネル `test4_backtest`）**:
+  - ウォークスルーや長文の検証まとめをユーザーへ報告する際は、Google Drive を経由せず `bingx_credentials.json` の `webhooks.test4_backtest` へ **`edge-tts`（`ja-JP-NanamiNeural`, `+5%`）による自然な日本語ナレーション MP3（10MB 未満・`payload_json` 付き）** と、**直後にスマホで追いやすい整理テキスト（1通 `<=1,900` 文字に分割）** をセット送信する（画面オフのバックグラウンド再生と同一画面でのテキスト確認を両立）。
 
 ---
 
