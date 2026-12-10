@@ -993,11 +993,70 @@ class TestBingXLSBot(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_postonly_chase_timeout_ssot_close_5m_10s_and_open_10m_60s(self) -> None:
-        self.assertEqual(cfg.POSTONLY_CLOSE_MAX_WAIT_SECONDS, 300.0)
-        self.assertEqual(cfg.POSTONLY_CLOSE_CHASE_INTERVAL_SECONDS, 10.0)
-        self.assertEqual(cfg.POSTONLY_WAIT_SECONDS, 600.0)
-        self.assertEqual(cfg.POSTONLY_CHASE_INTERVAL_SECONDS, 60.0)
+    def test_market_execution_ssot_and_abnormal_spread_wait_guard(self) -> None:
+        self.assertEqual(cfg.EXECUTION_MODE, "MARKET")
+        self.assertAlmostEqual(cfg.MARKET_SPREAD_GUARD_PCT, 0.005, places=6)
+        self.assertEqual(cfg.MARKET_SPREAD_WAIT_MAX_SECONDS, 60.0)
+        self.assertEqual(cfg.MARKET_SPREAD_POLL_SECONDS, 3.0)
+
+        async def _run() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api.api_key = "k"
+            api.secret_key = "s"
+            api.get_spec = lambda _s: {"qty_precision": 2.0, "price_precision": 4.0, "min_qty": 0.01, "min_usdt": 5.0}  # type: ignore[method-assign]
+            api.ensure_leverage = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            api.cancel_all_orders = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+            sent_orders = []
+
+            async def _fake_req(method, endpoint, params=None, signed=False):
+                if endpoint == "/openApi/swap/v2/trade/order":
+                    sent_orders.append(dict(params or {}))
+                    return {"code": 0, "data": {"order": {"avgPrice": "10.01", "executedQty": str((params or {}).get("quantity", "1"))}}}
+                return {"code": 0, "data": {}}
+
+            api._request = _fake_req  # type: ignore[method-assign]
+
+            # 1) Normal spread (0.04% <= 0.5%) -> 0 wait, immediate MARKET OPEN
+            book_calls = [0]
+
+            def _normal_book(_sym):
+                book_calls[0] += 1
+                return 9.998, 10.002
+
+            api.fetch_book_ticker = _normal_book  # type: ignore[method-assign]
+            res_open = await api.place_market_order_guarded("LINK-USDT", "LONG", "OPEN", 2.0, 10.0)
+            self.assertTrue(res_open["ok"])
+            self.assertEqual(res_open["order_type"], "MARKET")
+            self.assertEqual(book_calls[0], 1)
+            self.assertEqual(sent_orders[-1]["type"], "MARKET")
+            self.assertEqual(sent_orders[-1]["side"], "BUY")
+
+            # 2) Abnormal spread (1.8% -> 0.9% -> 0.2%) -> waits until normalized then executes MARKET CLOSE
+            seq = iter([(9.91, 10.09), (9.955, 10.045), (9.99, 10.01)])
+            calls_2 = [0]
+
+            def _seq_book(_sym):
+                calls_2[0] += 1
+                return next(seq)
+
+            api.fetch_book_ticker = _seq_book  # type: ignore[method-assign]
+            with patch.object(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 2.0), patch.object(cfg, "MARKET_SPREAD_POLL_SECONDS", 0.02):
+                res_close = await api.close_position_market("LINK-USDT", "LONG", 2.0, 10.0)
+            self.assertTrue(res_close["ok"])
+            self.assertEqual(res_close["order_type"], "MARKET_CLOSE")
+            self.assertEqual(calls_2[0], 3)
+            self.assertEqual(sent_orders[-1]["type"], "MARKET")
+            self.assertEqual(sent_orders[-1]["side"], "SELL")
+
+            # 3) Persistent abnormal spread -> times out safely and executes MARKET (no hang)
+            api.fetch_book_ticker = lambda _s: (9.90, 10.10)  # 2.0% > 0.5%  # type: ignore[method-assign]
+            mid_to, sp_to, is_norm = await api.wait_for_normal_spread("LINK-USDT", ref_price=10.0, max_wait_seconds=0.06, poll_seconds=0.02, max_spread_pct=0.005)
+            self.assertFalse(is_norm)
+            self.assertAlmostEqual(mid_to, 10.0, places=3)
+            self.assertGreater(sp_to, 0.01)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

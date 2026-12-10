@@ -613,27 +613,95 @@ class BingXLSAPI:
             }
         return {"ok": False, "msg": str(res_m.get("msg", "MARKET_ORDER_FAILED"))}
 
-    async def close_position_market(
+    async def wait_for_normal_spread(
+        self,
+        symbol: str,
+        ref_price: float = 0.0,
+        max_wait_seconds: Optional[float] = None,
+        poll_seconds: Optional[float] = None,
+        max_spread_pct: Optional[float] = None,
+    ) -> Tuple[float, float, bool]:
+        """Wait briefly if production bookTicker spread exceeds abnormal threshold before MARKET execution.
+
+        Returns (mid_price, spread_pct, is_normal). Normal spreads (>99% of cases) return immediately with 0 wait.
+        """
+        su = symbol.upper()
+        if self.is_air:
+            return float(ref_price), 0.0, True
+
+        eff_max_wait = max(0.0, float(getattr(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 60.0) if max_wait_seconds is None else max_wait_seconds))
+        eff_poll = max(0.05, float(getattr(cfg, "MARKET_SPREAD_POLL_SECONDS", 3.0) if poll_seconds is None else poll_seconds))
+        eff_thresh = max(0.0001, float(getattr(cfg, "MARKET_SPREAD_GUARD_PCT", 0.005) if max_spread_pct is None else max_spread_pct))
+
+        deadline = time.time() + eff_max_wait
+        last_mid = float(ref_price)
+        last_spread = 0.0
+        waited = False
+        while True:
+            bid, ask = self.fetch_book_ticker(su)
+            if bid and ask and bid > 0.0 and ask >= bid:
+                mid = 0.5 * (bid + ask)
+                sp_pct = (ask - bid) / mid if mid > 0.0 else 0.0
+                last_mid = float(mid)
+                last_spread = float(sp_pct)
+                if sp_pct <= eff_thresh:
+                    if waited:
+                        print(f"[BingX LS API] {su} spread normalized ({sp_pct*100:.2f}% <= {eff_thresh*100:.2f}%), proceeding with MARKET")
+                    return last_mid, last_spread, True
+                if not waited:
+                    print(f"[BingX LS API] {su} abnormal spread {sp_pct*100:.2f}% > {eff_thresh*100:.2f}%; waiting up to {eff_max_wait:.0f}s before MARKET")
+                    waited = True
+            else:
+                # Book ticker unavailable -> do not stall execution
+                return last_mid, last_spread, True
+
+            rem = deadline - time.time()
+            if rem <= 0.0:
+                print(f"[BingX LS API] {su} spread guard timeout ({last_spread*100:.2f}%); executing MARKET now")
+                return last_mid, last_spread, False
+            await asyncio.sleep(min(eff_poll, rem))
+
+    async def place_market_order_guarded(
         self,
         symbol: str,
         position_side: str,
+        action: str,
         qty: float,
         ref_price: float,
     ) -> Dict[str, Any]:
-        """Cancel open orders first (AGENTS.md rule), then close exact leg quantity at market."""
+        """Execute OPEN or CLOSE directly at MARKET after abnormal-spread settle guard."""
         su = symbol.upper()
         pside = position_side.upper()
-        order_side = "SELL" if pside == "LONG" else "BUY"
+        act = str(action or "OPEN").upper()
+        order_side = ("BUY" if pside == "LONG" else "SELL") if act == "OPEN" else ("SELL" if pside == "LONG" else "BUY")
         spec = self.get_spec(su)
         q_prec = int(spec.get("qty_precision", 2))
         q_val = quantize_decimal(qty, q_prec)
         if q_val <= 0.0:
-            return {"ok": True, "fill_price": float(ref_price), "qty": 0.0, "slippage_bps": 0.0}
+            return {
+                "ok": (act == "CLOSE"),
+                "fill_price": float(ref_price),
+                "qty": 0.0,
+                "order_type": "ALREADY_FLAT" if act == "CLOSE" else "QTY_ZERO",
+                "slippage_bps": 0.0,
+                "msg": "" if act == "CLOSE" else "QTY_ZERO",
+            }
 
         if self.is_air:
-            return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_CLOSE", "slippage_bps": 0.0}
+            return {
+                "ok": True,
+                "fill_price": float(ref_price),
+                "qty": q_val,
+                "order_type": "AIR_CLOSE" if act == "CLOSE" else "AIR_MARKET",
+                "slippage_bps": 0.0,
+            }
 
+        if act == "OPEN":
+            await self.ensure_leverage(su)
         await self.cancel_all_orders(su)
+        mid_px, sp_pct, _ = await self.wait_for_normal_spread(su, ref_price=float(ref_price))
+        ref_mid = mid_px if mid_px > 0.0 else float(ref_price)
+
         res = await self._request(
             "POST",
             "/openApi/swap/v2/trade/order",
@@ -648,15 +716,27 @@ class BingXLSAPI:
         )
         if res.get("code") == 0:
             od = (res.get("data") or {}).get("order") or res.get("data") or {}
-            avg_px = float(od.get("avgPrice") or ref_price)
+            avg_px = float(od.get("avgPrice") or ref_mid or ref_price)
+            exec_qty = float(od.get("executedQty") or q_val)
             return {
                 "ok": True,
                 "fill_price": avg_px,
-                "qty": q_val,
-                "order_type": "MARKET_CLOSE",
-                "slippage_bps": _calc_slippage_bps(avg_px, float(ref_price), order_side),
+                "qty": quantize_decimal(exec_qty if exec_qty > 0.0 else q_val, q_prec),
+                "order_type": "MARKET_CLOSE" if act == "CLOSE" else "MARKET",
+                "slippage_bps": _calc_slippage_bps(avg_px, ref_mid, order_side),
+                "spread_pct": round(sp_pct, 6),
             }
-        return {"ok": False, "msg": str(res.get("msg", "CLOSE_FAILED"))}
+        return {"ok": False, "msg": str(res.get("msg", "MARKET_ORDER_FAILED"))}
+
+    async def close_position_market(
+        self,
+        symbol: str,
+        position_side: str,
+        qty: float,
+        ref_price: float,
+    ) -> Dict[str, Any]:
+        """Cancel open orders first (AGENTS.md rule), wait out abnormal spread if any, then close at MARKET."""
+        return await self.place_market_order_guarded(symbol, position_side, "CLOSE", qty, ref_price)
 
     def _safe_best_maker_price(
         self,

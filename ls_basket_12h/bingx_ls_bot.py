@@ -589,9 +589,11 @@ class BingXLSBot:
             })
             close_meta[sym] = (act, pos, ref_px)
 
+        exec_mode = str(getattr(cfg, "EXECUTION_MODE", "MARKET")).upper()
         use_parallel_close = (
             (not self.is_air)
-            and bool(getattr(cfg, "POSTONLY_PARALLEL_MAKER_CLOSE", True))
+            and (exec_mode != "MARKET")
+            and bool(getattr(cfg, "POSTONLY_PARALLEL_MAKER_CLOSE", False))
             and hasattr(self.api, "execute_parallel_maker_batch")
             and ("close_position_market" not in getattr(self.api, "__dict__", {}))
         )
@@ -724,6 +726,7 @@ class BingXLSBot:
 
             use_parallel_open = (
                 (not self.is_air)
+                and (exec_mode != "MARKET")
                 and hasattr(self.api, "execute_parallel_maker_batch")
                 and ("place_entry_order" not in getattr(self.api, "__dict__", {}))
                 and ("close_position_market" not in getattr(self.api, "__dict__", {}))
@@ -741,19 +744,30 @@ class BingXLSBot:
                         heartbeat_cb=lambda: _refresh_rebal_heartbeat("REBALANCING_OPEN_MAKER"),
                     )
                 else:
+                    use_direct_market_open = (
+                        (not self.is_air)
+                        and (exec_mode == "MARKET")
+                        and hasattr(self.api, "place_market_order_guarded")
+                        and ("place_entry_order" not in getattr(self.api, "__dict__", {}))
+                    )
                     batch_results = {}
                     for t in combined_tasks:
                         su_t = t["symbol"]
                         if t["action"] == "OPEN":
-                            batch_results[su_t] = await self.api.place_entry_order(
-                                su_t, t["position_side"], t["qty"], t["ref_price"], market_fallback=True,
-                            )
+                            if use_direct_market_open:
+                                batch_results[su_t] = await self.api.place_market_order_guarded(
+                                    su_t, t["position_side"], "OPEN", t["qty"], t["ref_price"],
+                                )
+                            else:
+                                batch_results[su_t] = await self.api.place_entry_order(
+                                    su_t, t["position_side"], t["qty"], t["ref_price"], market_fallback=True,
+                                )
                         else:
                             batch_results[su_t] = await self.api.close_position_market(
                                 su_t, t["position_side"], t["qty"], t["ref_price"],
                             )
                         if not self.is_air:
-                            await asyncio.sleep(0.4)
+                            await asyncio.sleep(0.25)
 
                 # Apply OPEN results
                 for sym, (act, qty, ref_px) in open_meta.items():
@@ -865,8 +879,11 @@ class BingXLSBot:
             f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
         ]
         if total_n > 0:
-            maker_pct = (maker_n / total_n) * 100.0
-            msg_lines.append(f"- **執行品質**: Maker {maker_n}/{total_n} ({maker_pct:.0f}%) | 平均スリッページ `{avg_slip:+.2f} bps` | 所要 `{exec_elapsed_s:.0f}秒`")
+            if exec_mode == "MARKET" and maker_n == 0:
+                msg_lines.append(f"- **執行品質**: 全成行 {total_n}/{total_n} | 平均スリッページ `{avg_slip:+.2f} bps` | 所要 `{exec_elapsed_s:.0f}秒`")
+            else:
+                maker_pct = (maker_n / total_n) * 100.0
+                msg_lines.append(f"- **執行品質**: Maker {maker_n}/{total_n} ({maker_pct:.0f}%) | 平均スリッページ `{avg_slip:+.2f} bps` | 所要 `{exec_elapsed_s:.0f}秒`")
         msg_lines.append(f"- **今回確定損益**: `{realized_sum:+.2f} USDT` | **当日累計**: `{self.state['daily_realized_pnl']:+.2f} USDT`")
         self.notifier.send("\n".join(msg_lines), force_send=True)
         return {
@@ -1022,11 +1039,17 @@ class BingXLSBot:
 
     async def run_forever(self) -> None:
         cross_note = "AIR" if self.is_air else "ON_DEMAND_CROSSED"
-        open_chase_s = int(round(float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0))))
-        open_m = int(round(float(getattr(cfg, "POSTONLY_WAIT_SECONDS", 600.0)) / 60.0))
-        close_chase_s = int(round(float(getattr(cfg, "POSTONLY_CLOSE_CHASE_INTERVAL_SECONDS", 10.0))))
-        close_m = int(round(float(getattr(cfg, "POSTONLY_CLOSE_MAX_WAIT_SECONDS", 300.0)) / 60.0))
-        exec_lbl = f"並列PostOnly(決済:{close_chase_s}s追随/最大{close_m}m・新規:{open_chase_s}s追随/最大{open_m}m)"
+        exec_mode = str(getattr(cfg, "EXECUTION_MODE", "MARKET")).upper()
+        if exec_mode == "MARKET":
+            sp_pct = float(getattr(cfg, "MARKET_SPREAD_GUARD_PCT", 0.005)) * 100.0
+            sp_wait = int(round(float(getattr(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 60.0))))
+            exec_lbl = f"全成行MARKET(異常スプレッド>{sp_pct:.1f}%時最大{sp_wait}s待機)"
+        else:
+            open_chase_s = int(round(float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0))))
+            open_m = int(round(float(getattr(cfg, "POSTONLY_WAIT_SECONDS", 600.0)) / 60.0))
+            close_chase_s = int(round(float(getattr(cfg, "POSTONLY_CLOSE_CHASE_INTERVAL_SECONDS", 10.0))))
+            close_m = int(round(float(getattr(cfg, "POSTONLY_CLOSE_MAX_WAIT_SECONDS", 300.0)) / 60.0))
+            exec_lbl = f"並列PostOnly(決済:{close_chase_s}s追随/最大{close_m}m・新規:{open_chase_s}s追随/最大{open_m}m)"
         self.notifier.send(
             f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}` + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
             f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `{exec_lbl}` | リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",

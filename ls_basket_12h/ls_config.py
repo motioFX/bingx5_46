@@ -86,14 +86,18 @@ VOL_TARGET_MAX_SIDE_LEV: float = 1.20
 
 MAKER_FEE_RATE: float = 0.0002
 TAKER_FEE_RATE: float = 0.0006
+EXECUTION_MODE: str = "MARKET"                        # "MARKET": 決済・新規とも即成行統一 / "POSTONLY": 並列PostOnly追随
+MARKET_SPREAD_GUARD_PCT: float = 0.005                # 異常スプレッド閾値 (0.5% = 50bps 超の板荒れ時は少し落ち着くまで待機)
+MARKET_SPREAD_WAIT_MAX_SECONDS: float = 60.0          # 異常スプレッド時の最大待機時間 (60秒) ➔ 収束後または上限で成行執行
+MARKET_SPREAD_POLL_SECONDS: float = 3.0               # 異常スプレッド監視ポーリング間隔 (3秒)
 POSTONLY_MAX_RETRIES: int = 3
-POSTONLY_WAIT_SECONDS: float = 600.0              # 新規フェーズの並列 PostOnly 追随上限 (10分) ➔ 未約定分のみ成行フォールバック
-POSTONLY_CHASE_INTERVAL_SECONDS: float = 60.0     # 新規フェーズ: 60秒ごとに最新最良気配 (best_bid/best_ask) へ自動追随
-POSTONLY_CLOSE_MAX_WAIT_SECONDS: float = 300.0    # 決済フェーズの並列 PostOnly 追随上限 (5分) ➔ 未約定分のみ成行決済
-POSTONLY_CLOSE_CHASE_INTERVAL_SECONDS: float = 10.0  # 決済フェーズ: 10秒ごとに最新最良気配へ高速追随
-POSTONLY_POLL_SECONDS: float = 10.0               # 10秒ごとに取引所実建玉差分で約定完了を一括監視
-POSTONLY_MAX_SPREAD_PCT: float = 0.02             # 板スプレッド 2% 超の異常気配ガード
-POSTONLY_PARALLEL_MAKER_CLOSE: bool = True        # 決済側にも並列 Maker 追随を適用 (往復 4bps 狙い)
+POSTONLY_WAIT_SECONDS: float = 600.0                  # POSTONLYモード時の新規追随上限 (10分)
+POSTONLY_CHASE_INTERVAL_SECONDS: float = 60.0         # POSTONLYモード時の新規追随間隔 (60秒)
+POSTONLY_CLOSE_MAX_WAIT_SECONDS: float = 300.0        # POSTONLYモード時の決済追随上限 (5分)
+POSTONLY_CLOSE_CHASE_INTERVAL_SECONDS: float = 10.0   # POSTONLYモード時の決済追随間隔 (10秒)
+POSTONLY_POLL_SECONDS: float = 10.0                   # POSTONLYモード時の約定監視間隔 (10秒)
+POSTONLY_MAX_SPREAD_PCT: float = 0.02                 # 板スプレッド 2% 超の異常気配ガード
+POSTONLY_PARALLEL_MAKER_CLOSE: bool = False           # MARKET統一時は False (POSTONLY切替時のみ有効)
 
 # リスク管理 (6年監査の反例に基づき単銘柄-15% SLは標準無効化、ポートフォリオ全体CB+VT25で制御)
 DAILY_CB_LOSS_PCT: float = 0.10           # 当日確定損失 <= -10% (基準$100なら -$10.0) でリバランス一時停止
