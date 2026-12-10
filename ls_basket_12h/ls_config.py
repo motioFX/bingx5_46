@@ -56,8 +56,8 @@ HYST_EXIT_K: int = 12
 MIN_VALID_SYMBOLS: int = 24
 DYNAMIC_F7_LOCK: bool = True
 
-# 12h リバランス時刻 (00:05 UTC = 09:05 JST / 12:05 UTC = 21:05 JST)
-REBALANCE_UTC_HOURS: Tuple[int, ...] = (0, 12)
+# 12h リバランス時刻 (05:05 / 17:05 UTC = 14:05 / 02:05 JST: ロンドンクローズ直後プラトー帯)
+REBALANCE_UTC_HOURS: Tuple[int, ...] = (5, 17)
 REBALANCE_UTC_MINUTE: int = 5
 LOOP_POLL_SECONDS: int = 60
 HOURLY_REPORT_ENABLED: bool = False  # 毎時通知は unified_portfolio_summary.py --hourly へ一本化
@@ -87,9 +87,10 @@ VOL_TARGET_MAX_SIDE_LEV: float = 1.20
 MAKER_FEE_RATE: float = 0.0002
 TAKER_FEE_RATE: float = 0.0006
 EXECUTION_MODE: str = "MARKET"                        # "MARKET": 決済・新規とも即成行統一 / "POSTONLY": 並列PostOnly追随
-MARKET_SPREAD_GUARD_PCT: float = 0.005                # 異常スプレッド閾値 (0.5% = 50bps 超の板荒れ時は少し落ち着くまで待機)
-MARKET_SPREAD_WAIT_MAX_SECONDS: float = 60.0          # 異常スプレッド時の最大待機時間 (60秒) ➔ 収束後または上限で成行執行
-MARKET_SPREAD_POLL_SECONDS: float = 3.0               # 異常スプレッド監視ポーリング間隔 (3秒)
+MARKET_SPREAD_GUARD_PCT: float = 0.005                # 異常スプレッド閾値 (0.5% = 50bps 超時は最良PostOnly指値で待機)
+MARKET_SPREAD_GUARD_USE_LIMIT: bool = True            # 異常スプレッド待機中に最良指値(PostOnly)を置いて約定を狙う
+MARKET_SPREAD_WAIT_MAX_SECONDS: float = 60.0          # 異常スプレッド時の最大待機時間 (60秒) ➔ 収束後または上限で未約定残を成行執行
+MARKET_SPREAD_POLL_SECONDS: float = 3.0               # 異常スプレッド監視＆最良指値更新間隔 (3秒)
 POSTONLY_MAX_RETRIES: int = 3
 POSTONLY_WAIT_SECONDS: float = 600.0                  # POSTONLYモード時の新規追随上限 (10分)
 POSTONLY_CHASE_INTERVAL_SECONDS: float = 60.0         # POSTONLYモード時の新規追随間隔 (60秒)

@@ -110,10 +110,20 @@ def collect_bot1_locked_symbols(
 
 def current_rebalance_slot_id(now_utc: datetime) -> Optional[str]:
     """Return 'YYYY-MM-DDTHH' slot ID when inside a valid 12h rebalance window (>= HH:05 UTC)."""
-    slot_hr = 12 if now_utc.hour >= 12 else 0
-    if now_utc.hour == slot_hr and now_utc.minute < cfg.REBALANCE_UTC_MINUTE:
+    hours = sorted({int(h) % 24 for h in (cfg.REBALANCE_UTC_HOURS or (5, 17))})
+    minute_req = int(cfg.REBALANCE_UTC_MINUTE)
+    cur_h = now_utc.hour
+    cur_m = now_utc.minute
+    if cur_h in hours and cur_m < minute_req:
         return None
-    return f"{now_utc.strftime('%Y-%m-%d')}T{slot_hr:02d}"
+    eligible = [h for h in hours if h <= cur_h]
+    if eligible:
+        slot_hr = eligible[-1]
+        slot_day = now_utc
+    else:
+        slot_hr = hours[-1]
+        slot_day = now_utc - timedelta(days=1)
+    return f"{slot_day.strftime('%Y-%m-%d')}T{slot_hr:02d}"
 
 
 def _fmt_px(px: float) -> str:
@@ -130,13 +140,14 @@ def _fmt_px(px: float) -> str:
 
 
 def _next_rebalance_jst_label(now_jst: datetime) -> str:
-    """Return next 12h rebalance time label in JST (09:05 or 21:05 JST)."""
+    """Return next 12h rebalance time label in JST derived dynamically from cfg.REBALANCE_UTC_HOURS."""
+    jst_hours = sorted({(int(h) + 9) % 24 for h in (cfg.REBALANCE_UTC_HOURS or (5, 17))})
+    minute_req = int(cfg.REBALANCE_UTC_MINUTE)
     mins = now_jst.hour * 60 + now_jst.minute
-    if mins < (9 * 60 + cfg.REBALANCE_UTC_MINUTE):
-        return f"09:{cfg.REBALANCE_UTC_MINUTE:02d} JST"
-    if mins < (21 * 60 + cfg.REBALANCE_UTC_MINUTE):
-        return f"21:{cfg.REBALANCE_UTC_MINUTE:02d} JST"
-    return f"翌09:{cfg.REBALANCE_UTC_MINUTE:02d} JST"
+    for jh in jst_hours:
+        if mins < (jh * 60 + minute_req):
+            return f"{jh:02d}:{minute_req:02d} JST"
+    return f"翌{jst_hours[0]:02d}:{minute_req:02d} JST"
 
 
 class BingXLSBot:
@@ -867,7 +878,11 @@ class BingXLSBot:
         self._save_trades()
         self._write_heartbeat("REBALANCE_PARTIAL_RETRY" if has_failures and int(self.state.get("slot_retry_count", 0)) < 3 else "REBALANCED")
 
-        maker_n = sum(1 for t in exec_order_types if t in ("MAKER", "MAKER_PARTIAL", "MAKER_CLOSE", "AIR_MAKER", "AIR_MAKER_CLOSE"))
+        maker_n = sum(
+            1
+            for t in exec_order_types
+            if t in ("MAKER", "MAKER_PARTIAL", "MAKER_CLOSE", "AIR_MAKER", "AIR_MAKER_CLOSE", "SPREAD_GUARD_MAKER", "SPREAD_GUARD_MAKER_CLOSE")
+        )
         total_n = len(exec_order_types)
         avg_slip = round(sum(slippages_bps) / len(slippages_bps), 2) if slippages_bps else 0.0
         exec_elapsed_s = round(time.time() - exec_started_ts, 1)
@@ -1043,16 +1058,22 @@ class BingXLSBot:
         if exec_mode == "MARKET":
             sp_pct = float(getattr(cfg, "MARKET_SPREAD_GUARD_PCT", 0.005)) * 100.0
             sp_wait = int(round(float(getattr(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 60.0))))
-            exec_lbl = f"全成行MARKET(異常スプレッド>{sp_pct:.1f}%時最大{sp_wait}s待機)"
+            sp_lim = "最良PostOnly待機" if bool(getattr(cfg, "MARKET_SPREAD_GUARD_USE_LIMIT", True)) else "待機"
+            exec_lbl = f"全成行MARKET(異常スプレッド>{sp_pct:.1f}%時{sp_lim}最大{sp_wait}s)"
         else:
             open_chase_s = int(round(float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0))))
             open_m = int(round(float(getattr(cfg, "POSTONLY_WAIT_SECONDS", 600.0)) / 60.0))
             close_chase_s = int(round(float(getattr(cfg, "POSTONLY_CLOSE_CHASE_INTERVAL_SECONDS", 10.0))))
             close_m = int(round(float(getattr(cfg, "POSTONLY_CLOSE_MAX_WAIT_SECONDS", 300.0)) / 60.0))
             exec_lbl = f"並列PostOnly(決済:{close_chase_s}s追随/最大{close_m}m・新規:{open_chase_s}s追随/最大{open_m}m)"
+        utc_hrs = sorted({int(h) % 24 for h in (cfg.REBALANCE_UTC_HOURS or (5, 17))})
+        jst_hrs = sorted({(h + 9) % 24 for h in utc_hrs})
+        m_req = int(cfg.REBALANCE_UTC_MINUTE)
+        utc_lbl = " / ".join(f"{h:02d}:{m_req:02d}" for h in utc_hrs)
+        jst_lbl = " / ".join(f"{h:02d}:{m_req:02d}" for h in jst_hrs)
         self.notifier.send(
             f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}` + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
-            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `{exec_lbl}` | リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
+            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `{exec_lbl}` | リバランス: `{utc_lbl} UTC` (`{jst_lbl} JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )
         last_emg_ts = 0.0

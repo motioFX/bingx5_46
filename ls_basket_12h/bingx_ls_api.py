@@ -669,13 +669,22 @@ class BingXLSAPI:
         qty: float,
         ref_price: float,
     ) -> Dict[str, Any]:
-        """Execute OPEN or CLOSE directly at MARKET after abnormal-spread settle guard."""
+        """Execute OPEN or CLOSE directly at MARKET.
+
+        - Normal spread (<= MARKET_SPREAD_GUARD_PCT, >99% of cases): 0s wait, immediate MARKET.
+        - Abnormal spread (> MARKET_SPREAD_GUARD_PCT): place best-quote PostOnly limit while waiting
+          for spread normalization (up to MARKET_SPREAD_WAIT_MAX_SECONDS), checking real exchange
+          position delta before any fallback MARKET order to prevent double fills.
+        """
         su = symbol.upper()
         pside = position_side.upper()
         act = str(action or "OPEN").upper()
         order_side = ("BUY" if pside == "LONG" else "SELL") if act == "OPEN" else ("SELL" if pside == "LONG" else "BUY")
         spec = self.get_spec(su)
         q_prec = int(spec.get("qty_precision", 2))
+        p_prec = int(spec.get("price_precision", 4))
+        tick = 10.0 ** (-p_prec)
+        tol = 0.5 * (10.0 ** (-q_prec))
         q_val = quantize_decimal(qty, q_prec)
         if q_val <= 0.0:
             return {
@@ -699,9 +708,202 @@ class BingXLSAPI:
         if act == "OPEN":
             await self.ensure_leverage(su)
         await self.cancel_all_orders(su)
-        mid_px, sp_pct, _ = await self.wait_for_normal_spread(su, ref_price=float(ref_price))
-        ref_mid = mid_px if mid_px > 0.0 else float(ref_price)
 
+        eff_thresh = max(0.0001, float(getattr(cfg, "MARKET_SPREAD_GUARD_PCT", 0.005)))
+        eff_max_wait = max(0.0, float(getattr(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 60.0)))
+        eff_poll = max(0.05, float(getattr(cfg, "MARKET_SPREAD_POLL_SECONDS", 3.0)))
+        use_guard_limit = bool(getattr(cfg, "MARKET_SPREAD_GUARD_USE_LIMIT", True))
+
+        bid, ask = self.fetch_book_ticker(su)
+        mid_px = float(ref_price)
+        sp_pct = 0.0
+        is_abnormal = False
+        if bid and ask and bid > 0.0 and ask >= bid:
+            mid_px = 0.5 * (bid + ask)
+            sp_pct = (ask - bid) / mid_px if mid_px > 0.0 else 0.0
+            is_abnormal = sp_pct > eff_thresh
+
+        filled_maker_qty = 0.0
+        maker_px_sum = 0.0
+        maker_qty_sum = 0.0
+        rem_q = q_val
+        initial_mid = mid_px if mid_px > 0.0 else float(ref_price)
+
+        if is_abnormal and eff_max_wait > 0.0:
+            pre_legs = await self.get_all_positions_by_leg() if use_guard_limit else None
+            if use_guard_limit and pre_legs is not None:
+                pre_info = pre_legs.get((su, pside))
+                pre_qty = float(pre_info.get("qty", 0.0)) if pre_info else 0.0
+                if act == "CLOSE":
+                    q_val = quantize_decimal(min(q_val, pre_qty), q_prec)
+                    rem_q = q_val
+                    if q_val <= 0.0:
+                        return {
+                            "ok": True,
+                            "fill_price": initial_mid,
+                            "qty": 0.0,
+                            "order_type": "ALREADY_FLAT",
+                            "slippage_bps": 0.0,
+                        }
+
+                def _delta_q(legs_map: Dict[Tuple[str, str], Dict[str, Any]]) -> Tuple[float, float]:
+                    info = legs_map.get((su, pside))
+                    cq = float(info.get("qty", 0.0)) if info else 0.0
+                    if act == "OPEN":
+                        return max(0.0, cq - pre_qty), cq
+                    return max(0.0, pre_qty - cq), cq
+
+                best_px = float(bid if order_side == "BUY" else ask)
+                print(
+                    f"[BingX LS API] {su} abnormal spread {sp_pct*100:.2f}% > {eff_thresh*100:.2f}%; "
+                    f"posting best PostOnly ({best_px}) for up to {eff_max_wait:.0f}s"
+                )
+                placed = await self._place_single_postonly_limit(su, order_side, pside, rem_q, best_px, spec)
+                if placed.get("filled"):
+                    fpx = float(placed.get("price") or best_px)
+                    fqty = float(placed.get("exec_qty") or rem_q)
+                    return {
+                        "ok": True,
+                        "fill_price": fpx,
+                        "qty": quantize_decimal(fqty, q_prec),
+                        "order_type": "SPREAD_GUARD_MAKER_CLOSE" if act == "CLOSE" else "SPREAD_GUARD_MAKER",
+                        "slippage_bps": _calc_slippage_bps(fpx, initial_mid, order_side),
+                        "spread_pct": round(sp_pct, 6),
+                    }
+
+                order_id = str(placed.get("order_id", ""))
+                placed_px = float(placed.get("price") or best_px)
+                prev_checked_filled = 0.0
+                deadline = time.time() + eff_max_wait
+
+                while time.time() < deadline:
+                    rem_time = deadline - time.time()
+                    if rem_time <= 0.0:
+                        break
+                    await asyncio.sleep(min(eff_poll, rem_time))
+
+                    cur_legs = await self.get_all_positions_by_leg()
+                    if cur_legs is not None:
+                        fq, cq = _delta_q(cur_legs)
+                        inc = max(0.0, fq - prev_checked_filled)
+                        if inc > 0.0 and placed_px > 0.0:
+                            maker_px_sum += inc * placed_px
+                            maker_qty_sum += inc
+                            prev_checked_filled = fq
+                        filled_maker_qty = max(filled_maker_qty, fq)
+                        if filled_maker_qty >= (q_val - tol) or (act == "CLOSE" and cq <= tol):
+                            await self.cancel_all_orders(su)
+                            avg_mk = (maker_px_sum / maker_qty_sum) if maker_qty_sum > 0.0 else placed_px
+                            if order_id:
+                                od_st = await self.get_order_status(su, order_id)
+                                if float(od_st.get("avg_price") or 0.0) > 0.0:
+                                    avg_mk = float(od_st["avg_price"])
+                            print(f"[BingX LS API] {su} filled via spread-guard PostOnly @ {avg_mk}")
+                            return {
+                                "ok": True,
+                                "fill_price": avg_mk,
+                                "qty": quantize_decimal(min(filled_maker_qty, q_val) if act == "CLOSE" else filled_maker_qty, q_prec),
+                                "order_type": "SPREAD_GUARD_MAKER_CLOSE" if act == "CLOSE" else "SPREAD_GUARD_MAKER",
+                                "slippage_bps": _calc_slippage_bps(avg_mk, initial_mid, order_side),
+                                "spread_pct": round(sp_pct, 6),
+                            }
+
+                    nb, na = self.fetch_book_ticker(su)
+                    if nb and na and nb > 0.0 and na >= nb:
+                        mid_px = 0.5 * (nb + na)
+                        sp_pct = (na - nb) / mid_px if mid_px > 0.0 else 0.0
+                        if sp_pct <= eff_thresh:
+                            print(f"[BingX LS API] {su} spread normalized ({sp_pct*100:.2f}%); switching remaining to MARKET")
+                            break
+                        new_best = float(nb if order_side == "BUY" else na)
+                        if (not order_id) or abs(new_best - placed_px) >= (tick * 0.5):
+                            if order_id:
+                                await self.cancel_all_orders(su)
+                                fresh_legs = await self.get_all_positions_by_leg()
+                                if fresh_legs is None:
+                                    order_id = ""
+                                    continue
+                                fq, cq = _delta_q(fresh_legs)
+                                inc = max(0.0, fq - prev_checked_filled)
+                                if inc > 0.0 and placed_px > 0.0:
+                                    maker_px_sum += inc * placed_px
+                                    maker_qty_sum += inc
+                                    prev_checked_filled = fq
+                                filled_maker_qty = max(filled_maker_qty, fq)
+                                rem_q = quantize_decimal(max(0.0, q_val - filled_maker_qty), q_prec)
+                                if act == "CLOSE":
+                                    rem_q = quantize_decimal(min(rem_q, cq), q_prec)
+                                if filled_maker_qty >= (q_val - tol) or rem_q <= tol or (act == "CLOSE" and cq <= tol):
+                                    avg_mk = (maker_px_sum / maker_qty_sum) if maker_qty_sum > 0.0 else placed_px
+                                    return {
+                                        "ok": True,
+                                        "fill_price": avg_mk,
+                                        "qty": quantize_decimal(filled_maker_qty, q_prec),
+                                        "order_type": "SPREAD_GUARD_MAKER_CLOSE" if act == "CLOSE" else "SPREAD_GUARD_MAKER",
+                                        "slippage_bps": _calc_slippage_bps(avg_mk, initial_mid, order_side),
+                                        "spread_pct": round(sp_pct, 6),
+                                    }
+                            re_p = await self._place_single_postonly_limit(su, order_side, pside, rem_q, new_best, spec)
+                            if re_p.get("filled"):
+                                fpx = float(re_p.get("price") or new_best)
+                                fqty = float(re_p.get("exec_qty") or rem_q)
+                                maker_px_sum += fqty * fpx
+                                maker_qty_sum += fqty
+                                filled_maker_qty += fqty
+                                avg_mk = (maker_px_sum / maker_qty_sum) if maker_qty_sum > 0.0 else fpx
+                                return {
+                                    "ok": True,
+                                    "fill_price": avg_mk,
+                                    "qty": quantize_decimal(filled_maker_qty, q_prec),
+                                    "order_type": "SPREAD_GUARD_MAKER_CLOSE" if act == "CLOSE" else "SPREAD_GUARD_MAKER",
+                                    "slippage_bps": _calc_slippage_bps(avg_mk, initial_mid, order_side),
+                                    "spread_pct": round(sp_pct, 6),
+                                }
+                            order_id = str(re_p.get("order_id", ""))
+                            placed_px = float(re_p.get("price") or new_best)
+
+                # Cancel any resting spread-guard limit and verify exact exchange position delta before MARKET
+                await self.cancel_all_orders(su)
+                post_legs = await self.get_all_positions_by_leg()
+                if post_legs is None:
+                    return {"ok": False, "msg": "POST_SPREAD_GUARD_POS_UNKNOWN"}
+                fq, cq = _delta_q(post_legs)
+                inc = max(0.0, fq - prev_checked_filled)
+                if inc > 0.0 and placed_px > 0.0:
+                    maker_px_sum += inc * placed_px
+                    maker_qty_sum += inc
+                filled_maker_qty = max(filled_maker_qty, fq)
+                rem_q = quantize_decimal(max(0.0, q_val - filled_maker_qty), q_prec)
+                if act == "CLOSE":
+                    rem_q = quantize_decimal(min(rem_q, cq), q_prec)
+                if rem_q <= tol or (act == "CLOSE" and cq <= tol):
+                    avg_mk = (maker_px_sum / maker_qty_sum) if maker_qty_sum > 0.0 else placed_px
+                    return {
+                        "ok": True,
+                        "fill_price": avg_mk,
+                        "qty": quantize_decimal(filled_maker_qty, q_prec),
+                        "order_type": "SPREAD_GUARD_MAKER_CLOSE" if act == "CLOSE" else "SPREAD_GUARD_MAKER",
+                        "slippage_bps": _calc_slippage_bps(avg_mk, initial_mid, order_side),
+                        "spread_pct": round(sp_pct, 6),
+                    }
+                min_usdt = float(spec.get("min_usdt", 5.0))
+                min_qty = float(spec.get("min_qty", 0.0))
+                if act == "OPEN" and filled_maker_qty > 0.0 and (
+                    (min_qty > 0.0 and rem_q < min_qty) or (rem_q * max(mid_px, ref_price) < min_usdt)
+                ):
+                    avg_mk = (maker_px_sum / maker_qty_sum) if maker_qty_sum > 0.0 else placed_px
+                    return {
+                        "ok": True,
+                        "fill_price": avg_mk,
+                        "qty": quantize_decimal(filled_maker_qty, q_prec),
+                        "order_type": "SPREAD_GUARD_MAKER",
+                        "slippage_bps": _calc_slippage_bps(avg_mk, initial_mid, order_side),
+                        "spread_pct": round(sp_pct, 6),
+                    }
+            else:
+                mid_px, sp_pct, _ = await self.wait_for_normal_spread(su, ref_price=float(ref_price))
+
+        ref_mid = mid_px if mid_px > 0.0 else float(ref_price)
         res = await self._request(
             "POST",
             "/openApi/swap/v2/trade/order",
@@ -710,20 +912,32 @@ class BingXLSAPI:
                 "side": order_side,
                 "positionSide": pside,
                 "type": "MARKET",
-                "quantity": q_val,
+                "quantity": rem_q,
             },
             signed=True,
         )
         if res.get("code") == 0:
             od = (res.get("data") or {}).get("order") or res.get("data") or {}
-            avg_px = float(od.get("avgPrice") or ref_mid or ref_price)
-            exec_qty = float(od.get("executedQty") or q_val)
+            m_px = float(od.get("avgPrice") or ref_mid or ref_price)
+            m_qty = float(od.get("executedQty") or rem_q)
+            if filled_maker_qty > 0.0:
+                avg_mk = (maker_px_sum / maker_qty_sum) if maker_qty_sum > 0.0 else initial_mid
+                tot_q = quantize_decimal(filled_maker_qty + m_qty, q_prec)
+                comb_px = ((avg_mk * filled_maker_qty) + (m_px * m_qty)) / max(1e-12, filled_maker_qty + m_qty)
+                return {
+                    "ok": True,
+                    "fill_price": comb_px,
+                    "qty": tot_q,
+                    "order_type": "PARTIAL_PLUS_MARKET",
+                    "slippage_bps": _calc_slippage_bps(comb_px, initial_mid, order_side),
+                    "spread_pct": round(sp_pct, 6),
+                }
             return {
                 "ok": True,
-                "fill_price": avg_px,
-                "qty": quantize_decimal(exec_qty if exec_qty > 0.0 else q_val, q_prec),
+                "fill_price": m_px,
+                "qty": quantize_decimal(m_qty if m_qty > 0.0 else rem_q, q_prec),
                 "order_type": "MARKET_CLOSE" if act == "CLOSE" else "MARKET",
-                "slippage_bps": _calc_slippage_bps(avg_px, ref_mid, order_side),
+                "slippage_bps": _calc_slippage_bps(m_px, ref_mid, order_side),
                 "spread_pct": round(sp_pct, 6),
             }
         return {"ok": False, "msg": str(res.get("msg", "MARKET_ORDER_FAILED"))}

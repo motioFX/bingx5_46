@@ -514,7 +514,7 @@ class TestBingXLSBot(unittest.TestCase):
                     self.assertIn("ISO", msg)
                     self.assertIn("CROSS", msg)
                     self.assertNotIn("NCCOGOLD", msg)
-                    self.assertIn("21:05 JST", msg)
+                    self.assertIn("翌02:05 JST", msg)
 
                     # Same hour 19:35 JST -> deduplicated
                     t_1935 = datetime(2026, 12, 6, 10, 35, 0, tzinfo=timezone.utc)
@@ -993,11 +993,28 @@ class TestBingXLSBot(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_market_execution_ssot_and_abnormal_spread_wait_guard(self) -> None:
+    def test_market_execution_ssot_schedule_05_17_and_spread_guard_best_limit(self) -> None:
+        from bingx_ls_bot import current_rebalance_slot_id, _next_rebalance_jst_label
+
+        self.assertEqual(cfg.REBALANCE_UTC_HOURS, (5, 17))
+        self.assertEqual(cfg.REBALANCE_UTC_MINUTE, 5)
         self.assertEqual(cfg.EXECUTION_MODE, "MARKET")
         self.assertAlmostEqual(cfg.MARKET_SPREAD_GUARD_PCT, 0.005, places=6)
+        self.assertTrue(cfg.MARKET_SPREAD_GUARD_USE_LIMIT)
         self.assertEqual(cfg.MARKET_SPREAD_WAIT_MAX_SECONDS, 60.0)
         self.assertEqual(cfg.MARKET_SPREAD_POLL_SECONDS, 3.0)
+
+        # Boundary tests for 05:05 / 17:05 UTC (14:05 / 02:05 JST) slot resolver
+        self.assertEqual(current_rebalance_slot_id(datetime(2026, 12, 10, 0, 10, tzinfo=timezone.utc)), "2026-12-09T17")
+        self.assertEqual(current_rebalance_slot_id(datetime(2026, 12, 10, 4, 59, tzinfo=timezone.utc)), "2026-12-09T17")
+        self.assertIsNone(current_rebalance_slot_id(datetime(2026, 12, 10, 5, 4, tzinfo=timezone.utc)))
+        self.assertEqual(current_rebalance_slot_id(datetime(2026, 12, 10, 5, 5, tzinfo=timezone.utc)), "2026-12-10T05")
+        self.assertEqual(current_rebalance_slot_id(datetime(2026, 12, 10, 16, 59, tzinfo=timezone.utc)), "2026-12-10T05")
+        self.assertIsNone(current_rebalance_slot_id(datetime(2026, 12, 10, 17, 4, tzinfo=timezone.utc)))
+        self.assertEqual(current_rebalance_slot_id(datetime(2026, 12, 10, 17, 5, tzinfo=timezone.utc)), "2026-12-10T17")
+        self.assertEqual(_next_rebalance_jst_label(datetime(2026, 12, 10, 1, 30)), "02:05 JST")
+        self.assertEqual(_next_rebalance_jst_label(datetime(2026, 12, 10, 2, 10)), "14:05 JST")
+        self.assertEqual(_next_rebalance_jst_label(datetime(2026, 12, 10, 14, 10)), "翌02:05 JST")
 
         async def _run() -> None:
             api = BingXLSAPI(mode="demo", is_air=False)
@@ -1006,55 +1023,75 @@ class TestBingXLSBot(unittest.TestCase):
             api.get_spec = lambda _s: {"qty_precision": 2.0, "price_precision": 4.0, "min_qty": 0.01, "min_usdt": 5.0}  # type: ignore[method-assign]
             api.ensure_leverage = AsyncMock(return_value=True)  # type: ignore[method-assign]
             api.cancel_all_orders = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            api.get_order_status = AsyncMock(return_value={"status": "FILLED", "avg_price": 10.09})  # type: ignore[method-assign]
 
             sent_orders = []
 
             async def _fake_req(method, endpoint, params=None, signed=False):
                 if endpoint == "/openApi/swap/v2/trade/order":
-                    sent_orders.append(dict(params or {}))
-                    return {"code": 0, "data": {"order": {"avgPrice": "10.01", "executedQty": str((params or {}).get("quantity", "1"))}}}
+                    p = dict(params or {})
+                    sent_orders.append(p)
+                    if p.get("type") == "LIMIT":
+                        return {"code": 0, "data": {"order": {"orderId": "LIM_SG_1", "status": "NEW"}}}
+                    return {"code": 0, "data": {"order": {"avgPrice": "10.01", "executedQty": str(p.get("quantity", "1"))}}}
                 return {"code": 0, "data": {}}
 
             api._request = _fake_req  # type: ignore[method-assign]
 
-            # 1) Normal spread (0.04% <= 0.5%) -> 0 wait, immediate MARKET OPEN
-            book_calls = [0]
-
-            def _normal_book(_sym):
-                book_calls[0] += 1
-                return 9.998, 10.002
-
-            api.fetch_book_ticker = _normal_book  # type: ignore[method-assign]
+            # 1) Normal spread (0.04% <= 0.5%) -> 0 wait, NO limit posted, immediate MARKET OPEN
+            api.fetch_book_ticker = lambda _s: (9.998, 10.002)  # type: ignore[method-assign]
             res_open = await api.place_market_order_guarded("LINK-USDT", "LONG", "OPEN", 2.0, 10.0)
             self.assertTrue(res_open["ok"])
             self.assertEqual(res_open["order_type"], "MARKET")
-            self.assertEqual(book_calls[0], 1)
+            self.assertEqual(len(sent_orders), 1)
             self.assertEqual(sent_orders[-1]["type"], "MARKET")
-            self.assertEqual(sent_orders[-1]["side"], "BUY")
 
-            # 2) Abnormal spread (1.8% -> 0.9% -> 0.2%) -> waits until normalized then executes MARKET CLOSE
-            seq = iter([(9.91, 10.09), (9.955, 10.045), (9.99, 10.01)])
-            calls_2 = [0]
+            # 2) Abnormal spread (1.8% > 0.5%) -> posts best PostOnly limit and fills during wait -> ZERO MARKET order!
+            sent_orders.clear()
+            api.fetch_book_ticker = lambda _s: (9.91, 10.09)  # type: ignore[method-assign]
+            # CLOSE LONG 2.0: pre=2.0 -> after 1 poll cur=0.0 (filled by spread-guard best ask limit!)
+            api.get_all_positions_by_leg = AsyncMock(side_effect=[
+                {("LINK-USDT", "LONG"): {"qty": 2.0}},
+                {},
+            ])  # type: ignore[method-assign]
+            with patch.object(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 1.0), patch.object(cfg, "MARKET_SPREAD_POLL_SECONDS", 0.02):
+                res_mk = await api.close_position_market("LINK-USDT", "LONG", 2.0, 10.0)
+            self.assertTrue(res_mk["ok"])
+            self.assertEqual(res_mk["order_type"], "SPREAD_GUARD_MAKER_CLOSE")
+            self.assertAlmostEqual(res_mk["fill_price"], 10.09, places=4)
+            self.assertEqual([o["type"] for o in sent_orders], ["LIMIT"])
+            self.assertEqual(sent_orders[0]["timeInForce"], "PostOnly")
+            self.assertEqual(sent_orders[0]["price"], 10.09)
 
-            def _seq_book(_sym):
-                calls_2[0] += 1
-                return next(seq)
+            # 3) Abnormal spread -> limit does NOT fill, spread normalizes -> cancels limit, checks delta, executes MARKET
+            sent_orders.clear()
+            book_seq = iter([(9.91, 10.09), (9.99, 10.01)])
+            api.fetch_book_ticker = lambda _s: next(book_seq)  # type: ignore[method-assign]
+            api.get_all_positions_by_leg = AsyncMock(side_effect=[
+                {("LINK-USDT", "LONG"): {"qty": 2.0}},
+                {("LINK-USDT", "LONG"): {"qty": 2.0}},
+                {("LINK-USDT", "LONG"): {"qty": 2.0}},
+            ])  # type: ignore[method-assign]
+            with patch.object(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 1.0), patch.object(cfg, "MARKET_SPREAD_POLL_SECONDS", 0.02):
+                res_norm = await api.close_position_market("LINK-USDT", "LONG", 2.0, 10.0)
+            self.assertTrue(res_norm["ok"])
+            self.assertEqual(res_norm["order_type"], "MARKET_CLOSE")
+            self.assertEqual([o["type"] for o in sent_orders], ["LIMIT", "MARKET"])
 
-            api.fetch_book_ticker = _seq_book  # type: ignore[method-assign]
-            with patch.object(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 2.0), patch.object(cfg, "MARKET_SPREAD_POLL_SECONDS", 0.02):
-                res_close = await api.close_position_market("LINK-USDT", "LONG", 2.0, 10.0)
-            self.assertTrue(res_close["ok"])
-            self.assertEqual(res_close["order_type"], "MARKET_CLOSE")
-            self.assertEqual(calls_2[0], 3)
-            self.assertEqual(sent_orders[-1]["type"], "MARKET")
-            self.assertEqual(sent_orders[-1]["side"], "SELL")
-
-            # 3) Persistent abnormal spread -> times out safely and executes MARKET (no hang)
-            api.fetch_book_ticker = lambda _s: (9.90, 10.10)  # 2.0% > 0.5%  # type: ignore[method-assign]
-            mid_to, sp_to, is_norm = await api.wait_for_normal_spread("LINK-USDT", ref_price=10.0, max_wait_seconds=0.06, poll_seconds=0.02, max_spread_pct=0.005)
-            self.assertFalse(is_norm)
-            self.assertAlmostEqual(mid_to, 10.0, places=3)
-            self.assertGreater(sp_to, 0.01)
+            # 4) Abnormal spread -> fills JUST BEFORE cancel when spread normalizes -> NO duplicate MARKET order!
+            sent_orders.clear()
+            book_seq2 = iter([(9.91, 10.09), (9.99, 10.01)])
+            api.fetch_book_ticker = lambda _s: next(book_seq2)  # type: ignore[method-assign]
+            api.get_all_positions_by_leg = AsyncMock(side_effect=[
+                {("LINK-USDT", "LONG"): {"qty": 2.0}},
+                {("LINK-USDT", "LONG"): {"qty": 2.0}},
+                {},  # filled right before cancel!
+            ])  # type: ignore[method-assign]
+            with patch.object(cfg, "MARKET_SPREAD_WAIT_MAX_SECONDS", 1.0), patch.object(cfg, "MARKET_SPREAD_POLL_SECONDS", 0.02):
+                res_race = await api.close_position_market("LINK-USDT", "LONG", 2.0, 10.0)
+            self.assertTrue(res_race["ok"])
+            self.assertEqual(res_race["order_type"], "SPREAD_GUARD_MAKER_CLOSE")
+            self.assertEqual([o["type"] for o in sent_orders], ["LIMIT"])
 
         asyncio.run(_run())
 
