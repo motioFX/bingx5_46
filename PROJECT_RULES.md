@@ -365,6 +365,7 @@ Binance 先物 5分足オーダーフローデータ（2021年1月〜2026年11�
 - **安全ガード ＆ 死活監視・毎時通知**:
   - `ALLOW_LIVE_TRADING = False` / `BINGX_IS_LIVE = False` 二重物理ロック（VST デモ実 API 標準）。
   - **単銘柄 `-15%` 緊急 SL の撤廃 (`EMERGENCY_SINGLE_LEG_SL_ENABLED = False`)**: 6 年監査で片側 SL はヘッジ崩れにより最大 DD を悪化させる反例が実証されたため標準無効化し、5 分間隔の Mark-to-Market 監視とポートフォリオ全体の `VT25`・日次確定損失 CB（`-$10.0 USDT` ＝ 基準残高の `-10%`）でリスクを統制する。
+  - **公式 Google Colab 検証ノートブック ＆ 実運用干ばつ許容基準**: リポジトリ [`notebooks/BingX_Bot4_E6_LS_Basket_Colab.ipynb`](file:///d:/python_bitcoin/motiobtc/bingx/bingx5_46/notebooks/BingX_Bot4_E6_LS_Basket_Colab.ipynb) および Google Drive `アンチグラビティ` フォルダ内 `BingX_Bot4_E6_OF720_0205_1405_Market_Colab.ipynb` を SSoT とする。6年保守コスト（片道 8.0bps）における正常干ばつ上限は **最大DD `-19.3%`・最悪7日間 `-13.9%`・最悪30日間 `-17.5%`・最大連続マイナス 10スロット（5.0日）** と定義し、短期の通常ノイズによる早計なロジック変更を防ぐ。
   - **全 4 ボット＋コレクター毎時統合 Discord 通知**: `unified_portfolio_summary.py --hourly --send`（Cron 毎時 `:02 JST`）および `ls_basket_12h/check_and_restart.sh`（5 分間隔 Cron）を継続維持する。
 
 ---
