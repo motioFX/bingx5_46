@@ -599,7 +599,7 @@ class BingXLSBot:
             if use_parallel_close:
                 close_results = await self.api.execute_parallel_maker_batch(
                     close_tasks,
-                    max_wait_seconds=float(getattr(cfg, "POSTONLY_CLOSE_MAX_WAIT_SECONDS", 1800.0)),
+                    max_wait_seconds=float(getattr(cfg, "POSTONLY_CLOSE_MAX_WAIT_SECONDS", 600.0)),
                     chase_interval_seconds=float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0)),
                     poll_interval_seconds=float(getattr(cfg, "POSTONLY_POLL_SECONDS", 10.0)),
                     market_fallback=True,
@@ -732,7 +732,7 @@ class BingXLSBot:
                 if use_parallel_open:
                     batch_results = await self.api.execute_parallel_maker_batch(
                         combined_tasks,
-                        max_wait_seconds=float(getattr(cfg, "POSTONLY_WAIT_SECONDS", 3600.0)),
+                        max_wait_seconds=float(getattr(cfg, "POSTONLY_WAIT_SECONDS", 600.0)),
                         chase_interval_seconds=float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0)),
                         poll_interval_seconds=float(getattr(cfg, "POSTONLY_POLL_SECONDS", 10.0)),
                         market_fallback=True,
@@ -1020,9 +1020,13 @@ class BingXLSBot:
 
     async def run_forever(self) -> None:
         cross_note = "AIR" if self.is_air else "ON_DEMAND_CROSSED"
+        chase_s = int(round(float(getattr(cfg, "POSTONLY_CHASE_INTERVAL_SECONDS", 60.0))))
+        open_m = int(round(float(getattr(cfg, "POSTONLY_WAIT_SECONDS", 600.0)) / 60.0))
+        close_m = int(round(float(getattr(cfg, "POSTONLY_CLOSE_MAX_WAIT_SECONDS", 600.0)) / 60.0))
+        cap_lbl = f"最大{open_m}m・決済&新規" if open_m == close_m else f"決済最大{close_m}m/新規最大{open_m}m"
         self.notifier.send(
             f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}` + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
-            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `並列PostOnly(60s追随/最大60m・決済&新規)` | リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
+            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `並列PostOnly({chase_s}s追随/{cap_lbl})` | リバランス: `00:05 / 12:05 UTC` (`09:05 / 21:05 JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )
         last_emg_ts = 0.0

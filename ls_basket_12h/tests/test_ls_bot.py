@@ -993,6 +993,11 @@ class TestBingXLSBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_postonly_chase_timeout_ssot_is_10m(self) -> None:
+        self.assertEqual(cfg.POSTONLY_WAIT_SECONDS, 600.0)
+        self.assertEqual(cfg.POSTONLY_CLOSE_MAX_WAIT_SECONDS, 600.0)
+        self.assertEqual(cfg.POSTONLY_CHASE_INTERVAL_SECONDS, 60.0)
+
 
 if __name__ == "__main__":
     unittest.main()
