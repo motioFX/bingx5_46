@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -43,11 +44,27 @@ class TeeLogger:
     """Dual logger writing cleanly to stdout, Data/bot_output.log, and daily archive."""
 
     def __init__(self, log_file: Path, orig_stdout: Any, max_bytes: int = 10 * 1024 * 1024) -> None:
-        self.log_file = log_file
-        self.daily_dir = log_file.parent / "logs"
+        self.log_file = Path(log_file)
+        self.daily_dir = self.log_file.parent / "logs"
         self.daily_dir.mkdir(parents=True, exist_ok=True)
         self.terminal = orig_stdout
         self.max_bytes = max_bytes
+        # Prevent dual-FD overlapping writes when shell already redirects stdout to log_file
+        self._skip_log_file_write = self._stdout_targets_log_file(orig_stdout, self.log_file)
+
+    @staticmethod
+    def _stdout_targets_log_file(orig_stdout: Any, log_file: Path) -> bool:
+        if orig_stdout is None or not hasattr(orig_stdout, "fileno"):
+            return False
+        try:
+            fd = orig_stdout.fileno()
+            if fd < 0 or not log_file.exists():
+                return False
+            st_out = os.fstat(fd)
+            st_log = os.stat(log_file)
+            return bool(st_out.st_ino and st_out.st_dev == st_log.st_dev and st_out.st_ino == st_log.st_ino)
+        except Exception:
+            return False
 
     def write(self, msg: str) -> None:
         if self.terminal:
@@ -56,11 +73,12 @@ class TeeLogger:
             except Exception:
                 pass
         try:
-            if self.log_file.exists() and self.log_file.stat().st_size > self.max_bytes:
-                tail = self.log_file.read_text(encoding="utf-8", errors="ignore")[-self.max_bytes // 2 :]
-                self.log_file.write_text(tail, encoding="utf-8")
-            with self.log_file.open("a", encoding="utf-8") as fp:
-                fp.write(msg)
+            if not self._skip_log_file_write:
+                if self.log_file.exists() and self.log_file.stat().st_size > self.max_bytes:
+                    tail = self.log_file.read_text(encoding="utf-8", errors="ignore")[-self.max_bytes // 2 :]
+                    self.log_file.write_text(tail, encoding="utf-8")
+                with self.log_file.open("a", encoding="utf-8") as fp:
+                    fp.write(msg)
             day_str = datetime.now(JST).strftime("%Y-%m-%d")
             with (self.daily_dir / f"bot_{day_str}.log").open("a", encoding="utf-8") as dp:
                 dp.write(msg)
@@ -326,7 +344,7 @@ class BingXGoldBot:
         need_backfill = (stored_rows < 200) or (gap_bars > (inc_bars - 4))
         fetch_bars = cfg.CANDLE_FETCH_BARS_15M if need_backfill else inc_bars
 
-        df_new = self.api.fetch_closed_15m_klines(bars=fetch_bars)
+        df_new = await asyncio.to_thread(self.api.fetch_closed_15m_klines, fetch_bars)
         if df_new is None or df_new.empty:
             self.latest_market_stats = stats
             return {"status": "no_data", "bars": 0}
@@ -337,7 +355,7 @@ class BingXGoldBot:
         snap_fn = getattr(self.api, "fetch_market_snapshot", None)
         if callable(snap_fn):
             try:
-                snap = snap_fn()
+                snap = await asyncio.to_thread(snap_fn)
                 if isinstance(snap, dict) and any(v is not None for v in snap.values()):
                     snap_saved = self.market_store.insert_snapshot(cfg.SYMBOL, snap, ts_utc=int(now_jst.timestamp()))
             except Exception as exc:
@@ -420,22 +438,33 @@ class BingXGoldBot:
             return await self.process_data_only_cycle(now_jst=now_jst, force=force)
         now_jst = now_jst or datetime.now(JST)
 
-        # ノーポジ・待機指値なし・コンテキスト構築済みかつ当該15m確定足を既に評価済みなら REST 呼び出し自体をスキップ
+        # 当該15m確定足を既に評価済みなら REST klines/snapshot 再取得を抑止（保有/待機中は軽量ライブ監視へ委譲）
         bar_ms_unit = 900_000
         expected_closed_open_ms = ((int(now_jst.timestamp() * 1000) // bar_ms_unit) - 1) * bar_ms_unit
-        if (
+        already_eval_bar = (
             (not force)
-            and self.state.get("position") is None
-            and self.state.get("pending_order") is None
             and bool(self.latest_context)
             and int(self.state.get("last_evaluated_bar_ms", 0) or 0) >= expected_closed_open_ms
-        ):
-            return {"status": "already_evaluated", "bar_ms": int(self.state["last_evaluated_bar_ms"])}
+        )
+        if already_eval_bar:
+            if (self.state.get("position") is None and self.state.get("pending_order") is None) or self.api.is_air:
+                return {"status": "already_evaluated", "bar_ms": int(self.state["last_evaluated_bar_ms"])}
+            return await self.poll_live_status(now_jst=now_jst)
 
-        spec = self.api.fetch_contract_spec()
-        bid, ask, _ = self.api.fetch_book_ticker()
-        df_15m = self._fetch_15m_candles_for_trade(now_jst)
+        spec = await asyncio.to_thread(self.api.fetch_contract_spec)
+        bid, ask, _ = await asyncio.to_thread(self.api.fetch_book_ticker)
+        df_15m = await asyncio.to_thread(self._fetch_15m_candles_for_trade, now_jst)
         if df_15m is None or df_15m.empty or len(df_15m) < 200:
+            # klines一時欠損時でも保有/待機指値のライブ約定・SL/TP監視を絶対に止めない
+            if (not self.api.is_air) and (
+                self.state.get("position") is not None or self.state.get("pending_order") is not None
+            ):
+                try:
+                    poll_res = await self.poll_live_status(now_jst=now_jst)
+                    if poll_res.get("status") in ("entered", "exchange_closed"):
+                        return poll_res
+                except Exception as exc:
+                    print(f"[Gold Fallback Poll Warning] {exc}")
             return {"status": "no_data", "bars": 0 if df_15m is None else len(df_15m)}
 
         ctx = compute_orb15m_context(
@@ -911,7 +940,7 @@ async def main() -> None:
         if (mod15 == 0 and now_jst.second >= cfg.EVAL_DELAY_SEC) or (1 <= mod15 <= 3):
             try:
                 res = await bot.process_15m_cycle(now_jst=now_jst)
-                if res.get("status") not in ("already_evaluated", "flat_skip", "hold", "pending_waiting"):
+                if res.get("status") not in ("already_evaluated", "flat_skip", "hold", "pending_waiting", "active_ok"):
                     print(f"[{now_jst.strftime('%Y-%m-%d %H:%M:%S')} JST] 15m Cycle: {res}")
             except Exception as exc:
                 bot.notifier.send(f"⚠️ 15m判定サイクル例外: {exc}", force_send=True)

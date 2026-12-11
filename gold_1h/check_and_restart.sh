@@ -29,7 +29,8 @@ restart_bot() {
         ls -t "$BOT_DIR/Data"/bot_output_prev_*.log 2>/dev/null | tail -n +6 | xargs -r rm --
     fi
     touch "$HEARTBEAT_FILE" "$LOG_FILE" 2>/dev/null
-    nohup nice -n 10 "$PYTHON_BIN" -u "$BOT_DIR/$PROCESS_NAME" --demo --loop > "$LOG_FILE" 2>&1 &
+    : > "$LOG_FILE"
+    nohup nice -n 10 "$PYTHON_BIN" -u "$BOT_DIR/$PROCESS_NAME" --demo --loop >> "$LOG_FILE" 2>&1 &
     sleep 5
     if pgrep -f "python.*$PROCESS_NAME" >/dev/null; then
         echo "[OK] $PROCESS_NAME restarted."

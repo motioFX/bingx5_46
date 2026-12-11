@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import signal
 import sys
 import time
@@ -92,17 +93,52 @@ class GoldPublicFetcher:
         path: str,
         params: Dict[str, Any],
         timeout_sec: float = 10.0,
+        max_retries: int = 4,
+        base_backoff: float = 0.45,
+        require_non_empty_data: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         url = f"{self.public_url}{path}"
-        try:
-            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_sec)) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json(content_type=None)
-                return data if isinstance(data, dict) else None
-        except Exception as exc:
-            print(f"[GoldCollector REST Warning] {path}: {exc}")
-            return None
+        attempts = max(1, int(max_retries))
+        need_data = path.endswith("/klines") if require_non_empty_data is None else bool(require_non_empty_data)
+        transient_codes = {100410, 109500, 100421, 100400, 80001}
+        transient_http = {429, 500, 502, 503, 504}
+        last_err: Any = None
+        for attempt in range(attempts):
+            try:
+                async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_sec)) as resp:
+                    if resp.status in transient_http:
+                        last_err = f"HTTP {resp.status}"
+                    elif resp.status != 200:
+                        return None
+                    else:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict):
+                            code = data.get("code")
+                            rows = data.get("data")
+                            if code == 0 and (not need_data or bool(rows)):
+                                return data
+                            try:
+                                code_i = int(code)
+                            except (TypeError, ValueError):
+                                code_i = -1
+                            msg = str(data.get("msg") or "").lower()
+                            is_transient = (
+                                (code_i in transient_codes)
+                                or (code == 0 and need_data and not rows)
+                                or any(k in msg for k in ("busy", "try again", "too many", "rate limit", "稍后重试"))
+                            )
+                            if not is_transient:
+                                return data
+                            last_err = data
+                        else:
+                            last_err = f"unexpected payload: {type(data).__name__}"
+            except Exception as exc:
+                last_err = exc
+            if attempt + 1 < attempts:
+                delay = (base_backoff * (2 ** attempt)) + random.uniform(0.05, 0.25)
+                await asyncio.sleep(delay)
+        print(f"[GoldCollector REST Warning] {path}: {last_err}")
+        return None
 
     async def fetch_closed_15m_rows(
         self,

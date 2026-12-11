@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import random
 import sys
 import time
 import urllib.parse
@@ -19,6 +20,14 @@ import requests
 
 import gold_config as cfg
 from config_loader import load_api_keys
+
+# BingX transient busy / rate-limit error codes (pre-execution rejections safe to retry)
+TRANSIENT_BINGX_CODES: Set[int] = {100410, 109500, 100421, 100400, 80001}
+TRANSIENT_HTTP_STATUSES: Set[int] = {429, 500, 502, 503, 504}
+IDEMPOTENT_POST_ENDPOINTS: Set[str] = {
+    "/openApi/swap/v2/trade/marginType",
+    "/openApi/swap/v2/trade/leverage",
+}
 
 
 def _load_directional_slot_filters(
@@ -160,11 +169,64 @@ class BingXGoldAPI:
         self.secret_key = creds.get("secret_key", "")
         self._spec_cache: Optional[Dict[str, float]] = None
         self._spec_cache_ts: float = 0.0
+        self._http = requests.Session()
 
     def _is_live_trade_blocked(self, base_url: str, endpoint: str) -> bool:
         is_trade = "/openApi/swap/v2/trade/" in endpoint
         is_live_base = ("open-api.bingx.com" in base_url) and ("open-api-vst.bingx.com" not in base_url)
         return is_trade and is_live_base and (not cfg.ALLOW_LIVE_TRADING or self.is_air)
+
+    @staticmethod
+    def _is_transient_code(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        try:
+            code = int(payload.get("code"))
+        except (TypeError, ValueError):
+            return False
+        if code in TRANSIENT_BINGX_CODES:
+            return True
+        msg = str(payload.get("msg") or "").lower()
+        return any(k in msg for k in ("busy", "try again", "too many", "rate limit", "稍后重试"))
+
+    def _public_get_json(
+        self,
+        endpoint: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+        max_retries: int = 4,
+        base_backoff: float = 0.45,
+        require_non_empty_data: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Execute production public GET with exponential backoff on BingX 100410/109500 & HTTP 429/5xx."""
+        url = f"{self.public_url}{endpoint}"
+        attempts = max(1, int(max_retries))
+        last_err: Any = None
+        for attempt in range(attempts):
+            try:
+                resp = self._http.get(url, params=params, timeout=timeout)
+                if resp.status_code in TRANSIENT_HTTP_STATUSES:
+                    last_err = f"HTTP {resp.status_code}"
+                else:
+                    payload = resp.json()
+                    if isinstance(payload, dict):
+                        code = payload.get("code")
+                        data = payload.get("data")
+                        if code == 0 and (not require_non_empty_data or bool(data)):
+                            return payload
+                        if self._is_transient_code(payload) or (code == 0 and require_non_empty_data and not data):
+                            last_err = payload
+                        else:
+                            return payload
+                    else:
+                        last_err = f"unexpected payload type: {type(payload).__name__}"
+            except Exception as exc:
+                last_err = exc
+            if attempt + 1 < attempts:
+                delay = (base_backoff * (2 ** attempt)) + random.uniform(0.05, 0.25)
+                time.sleep(delay)
+        print(f"[BingX API] public GET exhausted ({endpoint} / {self.symbol}): {last_err}")
+        return None
 
     async def _request(
         self,
@@ -174,6 +236,8 @@ class BingXGoldAPI:
         base_url: Optional[str] = None,
         signed: bool = False,
         timeout: int = 10,
+        max_retries: int = 3,
+        base_backoff: float = 0.5,
     ) -> Dict[str, Any]:
         target_base = base_url or self.base_url
         if self.data_only and "/openApi/swap/v2/trade/" in endpoint:
@@ -183,25 +247,59 @@ class BingXGoldAPI:
         if self.is_air and "/openApi/swap/v2/trade/" in endpoint:
             return {"code": 0, "msg": "MOCK_ORDER_AIR_MODE", "data": {"orderId": "MOCK_AIR"}}
 
-        q = dict(params or {})
+        method_up = str(method).upper()
+        # Never retry network-level exceptions for non-idempotent POST order placement (prevents duplicate orders)
+        network_retry_safe = (method_up in ("GET", "DELETE")) or (endpoint in IDEMPOTENT_POST_ENDPOINTS)
+        attempts = max(1, int(max_retries))
         headers = {"X-BX-APIKEY": self.api_key} if (signed and self.api_key) else {}
-        if signed:
-            if not self.api_key or not self.secret_key:
-                return {"code": -1, "msg": "API credentials not configured"}
-            q["timestamp"] = int(time.time() * 1000)
-            query_str = urllib.parse.urlencode(sorted(q.items()))
-            sig = sign_bingx(self.secret_key, query_str)
-            url = f"{target_base}{endpoint}?{query_str}&signature={sig}"
-        else:
-            query_str = urllib.parse.urlencode(q) if q else ""
-            url = f"{target_base}{endpoint}" + (f"?{query_str}" if query_str else "")
+        if signed and (not self.api_key or not self.secret_key):
+            return {"code": -1, "msg": "API credentials not configured"}
 
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.request(method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                    return await resp.json(content_type=None)
-        except Exception as exc:
-            return {"code": -1, "msg": str(exc)}
+        last_res: Dict[str, Any] = {"code": -1, "msg": "request failed"}
+        async with aiohttp.ClientSession() as session:
+            for attempt in range(attempts):
+                q = dict(params or {})
+                if signed:
+                    q["timestamp"] = int(time.time() * 1000)
+                    query_str = urllib.parse.urlencode(sorted(q.items()))
+                    sig = sign_bingx(self.secret_key, query_str)
+                    url = f"{target_base}{endpoint}?{query_str}&signature={sig}"
+                else:
+                    query_str = urllib.parse.urlencode(q) if q else ""
+                    url = f"{target_base}{endpoint}" + (f"?{query_str}" if query_str else "")
+
+                retryable = False
+                try:
+                    async with session.request(
+                        method_up,
+                        url,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        if resp.status in TRANSIENT_HTTP_STATUSES:
+                            last_res = {"code": -int(resp.status), "msg": f"HTTP {resp.status}"}
+                            retryable = network_retry_safe or (resp.status == 429)
+                        else:
+                            payload = await resp.json(content_type=None)
+                            if isinstance(payload, dict):
+                                last_res = payload
+                                if payload.get("code") == 0:
+                                    return payload
+                                # Explicit BingX busy/rate-limit rejection before execution is safe to retry
+                                retryable = self._is_transient_code(payload)
+                            else:
+                                last_res = {"code": -1, "msg": f"invalid json response: {type(payload).__name__}"}
+                                retryable = network_retry_safe
+                except Exception as exc:
+                    last_res = {"code": -1, "msg": str(exc)}
+                    retryable = network_retry_safe
+
+                if retryable and (attempt + 1 < attempts):
+                    delay = (base_backoff * (2 ** attempt)) + random.uniform(0.05, 0.25)
+                    await asyncio.sleep(delay)
+                    continue
+                return last_res
+        return last_res
 
     # -------------------- Public Market Data (Production SSoT) --------------------
 
@@ -211,9 +309,8 @@ class BingXGoldAPI:
         if not force and self._spec_cache and (now - self._spec_cache_ts) < 300:
             return self._spec_cache
         try:
-            resp = requests.get(f"{self.public_url}/openApi/swap/v2/quote/contracts", timeout=10)
-            data = resp.json()
-            if data.get("code") == 0:
+            data = self._public_get_json("/openApi/swap/v2/quote/contracts", timeout=10.0, max_retries=3)
+            if isinstance(data, dict) and data.get("code") == 0:
                 for c in data.get("data", []):
                     if str(c.get("symbol", "")).upper() == self.symbol.upper():
                         self._spec_cache = {
@@ -240,12 +337,14 @@ class BingXGoldAPI:
     def fetch_book_ticker(self) -> Tuple[Optional[float], Optional[float], float]:
         """Fetch best bid, best ask, and absolute spread from production API."""
         try:
-            resp = requests.get(
-                f"{self.public_url}/openApi/swap/v2/quote/bookTicker?symbol={self.symbol}",
-                timeout=5,
+            data = self._public_get_json(
+                "/openApi/swap/v2/quote/bookTicker",
+                params={"symbol": self.symbol},
+                timeout=5.0,
+                max_retries=3,
+                base_backoff=0.3,
             )
-            data = resp.json()
-            if data.get("code") == 0:
+            if isinstance(data, dict) and data.get("code") == 0:
                 t = data.get("data", {})
                 if isinstance(t, dict) and "book_ticker" in t:
                     t = t["book_ticker"]
@@ -260,12 +359,13 @@ class BingXGoldAPI:
     def fetch_closed_1h_klines(self, limit: int = cfg.CANDLE_FETCH_LIMIT) -> pd.DataFrame:
         """Fetch closed 1h OHLCV candles from production API, dropping active unclosed bar."""
         try:
-            resp = requests.get(
-                f"{self.public_url}/openApi/swap/v3/quote/klines",
+            payload = self._public_get_json(
+                "/openApi/swap/v3/quote/klines",
                 params={"symbol": self.symbol, "interval": "1h", "limit": int(limit)},
-                timeout=10,
+                timeout=10.0,
+                max_retries=4,
+                require_non_empty_data=True,
             )
-            payload = resp.json()
             rows = payload.get("data", []) if isinstance(payload, dict) else []
             if not rows:
                 return pd.DataFrame()
@@ -284,7 +384,7 @@ class BingXGoldAPI:
             return pd.DataFrame()
 
     def fetch_closed_15m_klines(self, bars: int = cfg.CANDLE_FETCH_BARS_15M) -> pd.DataFrame:
-        """本番公開 API から過去 `bars` 本分の確定 15m 足をページネーションで取得する（未確定足除外）."""
+        """本番公開 API から過去 `bars` 本分の確定 15m 足をページネーションで取得する（未確定足除外・リトライ付き）."""
         target_bars = max(1, int(bars))
         now_ms = int(time.time() * 1000)
         cur_end = now_ms
@@ -294,17 +394,18 @@ class BingXGoldAPI:
         max_pages = 1 if single_page else max(1, (target_bars // 900) + 2)
         try:
             for _ in range(max_pages):
-                resp = requests.get(
-                    f"{self.public_url}/openApi/swap/v3/quote/klines",
+                payload = self._public_get_json(
+                    "/openApi/swap/v3/quote/klines",
                     params={
                         "symbol": self.symbol,
                         "interval": "15m",
                         "endTime": int(cur_end),
                         "limit": int(req_limit),
                     },
-                    timeout=12,
+                    timeout=12.0,
+                    max_retries=4,
+                    require_non_empty_data=True,
                 )
-                payload = resp.json()
                 rows = payload.get("data", []) if isinstance(payload, dict) else []
                 if not rows:
                     break
@@ -315,7 +416,7 @@ class BingXGoldAPI:
                 if len(rows) < 200 or len(all_rows) >= target_bars + 200:
                     break
                 cur_end = min_t - 1
-                time.sleep(0.1)
+                time.sleep(0.15)
             if not all_rows:
                 return pd.DataFrame()
             df = pd.DataFrame(all_rows)
@@ -349,11 +450,13 @@ class BingXGoldAPI:
             "open_interest": None,
         }
         try:
-            r_prem = requests.get(
-                f"{self.public_url}/openApi/swap/v2/quote/premiumIndex",
+            r_prem = self._public_get_json(
+                "/openApi/swap/v2/quote/premiumIndex",
                 params={"symbol": self.symbol},
-                timeout=6,
-            ).json()
+                timeout=6.0,
+                max_retries=2,
+                base_backoff=0.3,
+            )
             if isinstance(r_prem, dict) and r_prem.get("code") == 0:
                 d = r_prem.get("data") or {}
                 if isinstance(d, list) and d:
@@ -369,11 +472,13 @@ class BingXGoldAPI:
             print(f"[BingX API] premiumIndex error ({self.symbol}): {exc}")
 
         try:
-            r_oi = requests.get(
-                f"{self.public_url}/openApi/swap/v2/quote/openInterest",
+            r_oi = self._public_get_json(
+                "/openApi/swap/v2/quote/openInterest",
                 params={"symbol": self.symbol},
-                timeout=6,
-            ).json()
+                timeout=6.0,
+                max_retries=2,
+                base_backoff=0.3,
+            )
             if isinstance(r_oi, dict) and r_oi.get("code") == 0:
                 d = r_oi.get("data") or {}
                 if isinstance(d, dict) and d.get("openInterest") is not None:

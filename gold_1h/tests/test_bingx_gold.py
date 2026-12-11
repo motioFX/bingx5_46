@@ -18,9 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import bingx_gold_api
 import gold_config as cfg
 from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty, resolve_data_only_mode
-from bingx_gold_bot import BingXGoldBot
+from bingx_gold_bot import BingXGoldBot, TeeLogger
 from discord_notifier import GoldDiscordNotifier
 from gold_market_store import GoldMarketStore
 from gold_orderflow_store import GoldOrderflowStore
@@ -571,6 +572,250 @@ class TestBingXGoldOrb15m(unittest.TestCase):
             res = asyncio.run(bot.process_15m_cycle(now_jst=t_thu_16, force=True))
             self.assertEqual(res["status"], "limit_placed")
             self.assertEqual(len(placed_limits), 1)
+
+    def test_public_klines_retries_on_100410_109500_http429_and_empty_data(self):
+        api = BingXGoldAPI(mode="demo", is_air=False, data_only=False)
+        now_ms = int(time.time() * 1000)
+        closed_ms = ((now_ms // BAR_15M_MS) - 1) * BAR_15M_MS
+        valid_rows = [
+            {
+                "time": closed_ms - (2 - i) * BAR_15M_MS,
+                "open": "3700.0",
+                "high": "3710.0",
+                "low": "3695.0",
+                "close": "3705.0",
+                "volume": "100.0",
+            }
+            for i in range(3)
+        ]
+
+        class _FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        responses = [
+            _FakeResp(200, {"code": 100410, "msg": "请稍后重试"}),
+            _FakeResp(429, {"code": 100410, "msg": "too many requests"}),
+            _FakeResp(200, {"code": 0, "data": []}),
+            _FakeResp(200, {"code": 0, "data": valid_rows}),
+        ]
+        calls = []
+
+        class _FakeSession:
+            def get(self, url, params=None, timeout=None):
+                calls.append((url, params))
+                return responses.pop(0)
+
+        api._http = _FakeSession()  # type: ignore[assignment]
+        orig_sleep = bingx_gold_api.time.sleep
+        bingx_gold_api.time.sleep = lambda _s: None
+        try:
+            df = api.fetch_closed_15m_klines(bars=10)
+        finally:
+            bingx_gold_api.time.sleep = orig_sleep
+
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(df), 3)
+        self.assertEqual(int(df["time_ms"].iloc[-1]), closed_ms)
+
+    def test_private_request_retries_busy_109500_and_never_retries_post_order_timeout(self):
+        api = BingXGoldAPI(mode="demo", is_air=False, data_only=False)
+        api.api_key = "k"
+        api.secret_key = "s"
+
+        class _MockRespCtx:
+            def __init__(self, status, payload=None, exc=None):
+                self.status = status
+                self._payload = payload
+                self._exc = exc
+
+            async def __aenter__(self):
+                if self._exc is not None:
+                    raise self._exc
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def json(self, content_type=None):
+                return self._payload
+
+        orig_client_session = bingx_gold_api.aiohttp.ClientSession
+        orig_sleep = bingx_gold_api.asyncio.sleep
+
+        async def _fast_sleep(_s):
+            return None
+
+        # Case 1: GET /positions hits 109500 twice then succeeds
+        seq_get = [
+            _MockRespCtx(200, {"code": 109500, "msg": "The current system is busy, please try again later", "data": {}}),
+            _MockRespCtx(200, {"code": 100410, "msg": "请稍后重试"}),
+            _MockRespCtx(200, {"code": 0, "data": []}),
+        ]
+        get_calls = []
+
+        class _SessGet:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def request(self, method, url, headers=None, timeout=None):
+                get_calls.append((method, url))
+                return seq_get.pop(0)
+
+        bingx_gold_api.aiohttp.ClientSession = _SessGet  # type: ignore[assignment]
+        bingx_gold_api.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            pos = asyncio.run(api.get_position())
+        finally:
+            bingx_gold_api.aiohttp.ClientSession = orig_client_session
+            bingx_gold_api.asyncio.sleep = orig_sleep
+
+        self.assertIsNone(pos)
+        self.assertEqual(len(get_calls), 3)
+
+        # Case 2: POST /trade/order timeout MUST NOT retry (prevents duplicate order)
+        post_calls = []
+
+        class _SessPostTimeout:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def request(self, method, url, headers=None, timeout=None):
+                post_calls.append((method, url))
+                return _MockRespCtx(200, exc=TimeoutError("network timeout after send"))
+
+        bingx_gold_api.aiohttp.ClientSession = _SessPostTimeout  # type: ignore[assignment]
+        bingx_gold_api.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            res_post = asyncio.run(api._request("POST", "/openApi/swap/v2/trade/order", {"symbol": cfg.SYMBOL}, signed=True))
+        finally:
+            bingx_gold_api.aiohttp.ClientSession = orig_client_session
+            bingx_gold_api.asyncio.sleep = orig_sleep
+
+        self.assertEqual(res_post.get("code"), -1)
+        self.assertEqual(len(post_calls), 1)
+
+    def test_pending_order_does_not_spam_klines_and_still_protects_during_no_data(self):
+        t_bar_close = datetime(2026, 12, 3, 16, 15, 10, tzinfo=JST)
+        # Closed bar open time = 16:00 JST when now_jst = 16:15:10 JST
+        df = _make_15m_series(t_bar_close - timedelta(minutes=15), trend="up", tokyo_hi=3700.0, tokyo_lo=3680.0, last_close=3708.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            mstore = GoldMarketStore(tdir / "gold_market_data.db")
+            mstore.upsert_candles_15m(cfg.SYMBOL, df)
+
+            class _PendingAPI:
+                is_air = False
+                mode = "demo"
+
+                def __init__(self):
+                    self.kline_calls = 0
+                    self.snapshot_calls = 0
+                    self.return_empty_klines = False
+                    self.live_pos = None
+                    self.placed_stops = []
+                    self.placed_tps = []
+
+                def fetch_contract_spec(self):
+                    return {"qty_precision": 4.0, "price_precision": 2.0, "min_qty": 0.0006, "maker_fee": 0.0002, "taker_fee": 0.0005}
+
+                def fetch_book_ticker(self):
+                    return 3707.5, 3708.0, 0.5
+
+                def fetch_closed_15m_klines(self, bars=3840):
+                    self.kline_calls += 1
+                    if self.return_empty_klines:
+                        return pd.DataFrame()
+                    return df.tail(bars).reset_index(drop=True)
+
+                def fetch_market_snapshot(self):
+                    self.snapshot_calls += 1
+                    return {"bid": 3707.5, "ask": 3708.0, "spread_abs": 0.5, "spread_bps": 1.35}
+
+                async def get_position(self):
+                    return self.live_pos
+
+                async def count_other_account_positions(self, ls_state_file=None):
+                    return 0
+
+                async def set_leverage(self, leverage=10):
+                    return True
+
+                async def cancel_all_orders(self):
+                    return True
+
+                async def place_maker_limit_entry(self, side, qty, limit_price):
+                    return True, "ORD_PEND_1", limit_price
+
+                async def place_stop_market(self, side, qty, stop_price, prev_order_id=None):
+                    self.placed_stops.append(stop_price)
+                    return "ORD_SL_P1"
+
+                async def place_take_profit_market(self, side, qty, tp_price, prev_order_id=None):
+                    self.placed_tps.append(tp_price)
+                    return "ORD_TP_P1"
+
+            papi = _PendingAPI()
+            bot = BingXGoldBot(
+                api=papi,
+                notifier=GoldDiscordNotifier(enabled=False),
+                state_file=tdir / "state.json",
+                history_file=tdir / "hist.json",
+                heartbeat_file=tdir / "hb.json",
+                parent_heartbeat_file=tdir / "parent_hb.json",
+                data_only=False,
+                market_store=mstore,
+            )
+
+            # 1) Bar 16:00 closes at 16:15:10 -> fetches klines ONCE and places pending limit
+            r1 = asyncio.run(bot.process_15m_cycle(now_jst=t_bar_close))
+            self.assertEqual(r1["status"], "limit_placed")
+            self.assertEqual(papi.kline_calls, 1)
+            self.assertEqual(papi.snapshot_calls, 1)
+
+            # 2) Subsequent 15s ticks within same 15m window (16:15:25 .. 16:18:45) MUST NOT refetch klines/snapshots
+            for sec_offset in (15, 30, 60, 120, 180):
+                r_dup = asyncio.run(bot.process_15m_cycle(now_jst=t_bar_close + timedelta(seconds=sec_offset)))
+                self.assertEqual(r_dup["status"], "active_ok")
+            self.assertEqual(papi.kline_calls, 1)
+            self.assertEqual(papi.snapshot_calls, 1)
+
+            # 3) Next 15m boundary (16:30:10) has klines outage (no_data), BUT exchange filled pending limit!
+            #    process_15m_cycle MUST STILL run live fill protection & attach SL/TP!
+            papi.return_empty_klines = True
+            papi.live_pos = {"symbol": cfg.SYMBOL, "side": "long", "qty": 0.0041, "avg_price": 3700.0}
+            r_outage_fill = asyncio.run(bot.process_15m_cycle(now_jst=t_bar_close + timedelta(minutes=15)))
+            self.assertEqual(r_outage_fill["status"], "entered")
+            self.assertIsNone(bot.state["pending_order"])
+            self.assertIsNotNone(bot.state["position"])
+            self.assertEqual(len(papi.placed_stops), 1)
+            self.assertEqual(len(papi.placed_tps), 1)
+
+    def test_tee_logger_avoids_duplicate_write_when_stdout_points_to_same_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "bot_output.log"
+            with log_path.open("w", encoding="utf-8") as redirect_fp:
+                tee = TeeLogger(log_path, redirect_fp)
+                self.assertTrue(tee._skip_log_file_write)
+                tee.write("line-one\n")
+                tee.write("line-two\n")
+                tee.flush()
+            content = log_path.read_text(encoding="utf-8")
+            self.assertEqual(content, "line-one\nline-two\n")
+            daily_logs = list((Path(tmp) / "logs").glob("bot_*.log"))
+            self.assertEqual(len(daily_logs), 1)
+            self.assertEqual(daily_logs[0].read_text(encoding="utf-8"), "line-one\nline-two\n")
 
 
 if __name__ == "__main__":

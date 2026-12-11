@@ -150,6 +150,60 @@ class TestGoldDataCollector(unittest.TestCase):
             self.assertEqual(disk_hb["snapshots_rows"], 2)
             self.assertAlmostEqual(disk_hb["last_close"], 3797.25, places=2)
 
+    def test_fetcher_get_json_retries_bingx_100410_rate_limit(self) -> None:
+        import gold_data_collector as gdc
+
+        fetcher = GoldPublicFetcher(symbol=cfg.SYMBOL)
+
+        class _FakeResp:
+            def __init__(self, status: int, payload: dict) -> None:
+                self.status = status
+                self._payload = payload
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return self._payload
+
+        seq = [
+            _FakeResp(200, {"code": 100410, "msg": "请稍后重试"}),
+            _FakeResp(429, {"code": 100410, "msg": "rate limit"}),
+            _FakeResp(200, {"code": 0, "data": [{"time": 12345}]}),
+        ]
+        calls = 0
+
+        class _FakeSess:
+            def get(self, url, params=None, timeout=None):
+                nonlocal calls
+                calls += 1
+                return seq.pop(0)
+
+        orig_sleep = gdc.asyncio.sleep
+
+        async def _fast_sleep(_s: float) -> None:
+            return None
+
+        gdc.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            res = asyncio.run(
+                fetcher._get_json(
+                    _FakeSess(),  # type: ignore[arg-type]
+                    "/openApi/swap/v3/quote/klines",
+                    {"symbol": cfg.SYMBOL},
+                    require_non_empty_data=True,
+                )
+            )
+        finally:
+            gdc.asyncio.sleep = orig_sleep
+
+        self.assertEqual(calls, 3)
+        self.assertIsNotNone(res)
+        self.assertEqual(res.get("code"), 0)  # type: ignore[union-attr]
+
 
 if __name__ == "__main__":
     unittest.main()
