@@ -19,9 +19,10 @@ SP500_DIR = Path(__file__).resolve().parents[1]
 if str(SP500_DIR) not in sys.path:
     sys.path.insert(0, str(SP500_DIR))
 
+import bingx_sp500_api
 import sp500_config as cfg
 from bingx_sp500_api import BingXSP500API, compute_fixed_notional_qty
-from bingx_sp500_bot import BingXSP500Bot
+from bingx_sp500_bot import BingXSP500Bot, TeeLogger
 from discord_notifier import SP500DiscordNotifier
 from sp500_strategy import (
     compute_loss_streak,
@@ -374,6 +375,203 @@ class TestBingXSP500Bot(unittest.TestCase):
                 self.assertEqual(len(placed_limits), 1)
 
         asyncio.run(_run())
+
+    def test_public_1d_klines_retries_on_100410_http429_and_empty_data(self) -> None:
+        api = BingXSP500API(mode="demo", is_air=False)
+        day_ms = 86_400_000
+        now_ms = int(time.time() * 1000)
+        closed_ms = ((now_ms // day_ms) - 1) * day_ms
+        valid_rows = [
+            {
+                "time": closed_ms - (2 - i) * day_ms,
+                "open": "7000.0",
+                "high": "7050.0",
+                "low": "6980.0",
+                "close": "7020.0",
+                "volume": "1000.0",
+            }
+            for i in range(3)
+        ]
+
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: Dict[str, Any]) -> None:
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self) -> Dict[str, Any]:
+                return self._payload
+
+        responses = [
+            _FakeResp(200, {"code": 100410, "msg": "请稍后重试"}),
+            _FakeResp(429, {"code": 100410, "msg": "too many requests"}),
+            _FakeResp(200, {"code": 0, "data": []}),
+            _FakeResp(200, {"code": 0, "data": valid_rows}),
+        ]
+        calls = 0
+
+        class _FakeSession:
+            def get(self, url, params=None, timeout=None):
+                nonlocal calls
+                calls += 1
+                return responses.pop(0)
+
+        api._http = _FakeSession()  # type: ignore[assignment]
+        orig_sleep = bingx_sp500_api.time.sleep
+        bingx_sp500_api.time.sleep = lambda _s: None
+        try:
+            df = api.fetch_closed_1d_klines(limit=200)
+        finally:
+            bingx_sp500_api.time.sleep = orig_sleep
+
+        self.assertEqual(calls, 4)
+        self.assertEqual(len(df), 3)
+        self.assertEqual(int(df["time_ms"].iloc[-1]), closed_ms)
+
+    def test_private_request_retries_busy_109500_and_never_retries_post_order_timeout(self) -> None:
+        api = BingXSP500API(mode="demo", is_air=False)
+        api.api_key = "k"
+        api.secret_key = "s"
+
+        class _MockRespCtx:
+            def __init__(self, status: int, payload: Optional[Dict[str, Any]] = None, exc: Optional[Exception] = None) -> None:
+                self.status = status
+                self._payload = payload
+                self._exc = exc
+
+            async def __aenter__(self):
+                if self._exc is not None:
+                    raise self._exc
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return self._payload
+
+        orig_sess = bingx_sp500_api.aiohttp.ClientSession
+        orig_sleep = bingx_sp500_api.asyncio.sleep
+
+        async def _fast_sleep(_s: float) -> None:
+            return None
+
+        seq_get = [
+            _MockRespCtx(200, {"code": 109500, "msg": "The current system is busy, please try again later", "data": {}}),
+            _MockRespCtx(200, {"code": 100410, "msg": "请稍后重试"}),
+            _MockRespCtx(200, {"code": 0, "data": []}),
+        ]
+        get_calls = 0
+
+        class _SessGet:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def request(self, method, url, headers=None, timeout=None):
+                nonlocal get_calls
+                get_calls += 1
+                return seq_get.pop(0)
+
+        bingx_sp500_api.aiohttp.ClientSession = _SessGet  # type: ignore[assignment]
+        bingx_sp500_api.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            pos = asyncio.run(api.get_position())
+        finally:
+            bingx_sp500_api.aiohttp.ClientSession = orig_sess
+            bingx_sp500_api.asyncio.sleep = orig_sleep
+
+        self.assertIsNone(pos)
+        self.assertEqual(get_calls, 3)
+
+        post_calls = 0
+
+        class _SessPostTimeout:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def request(self, method, url, headers=None, timeout=None):
+                nonlocal post_calls
+                post_calls += 1
+                return _MockRespCtx(200, exc=TimeoutError("network timeout after send"))
+
+        bingx_sp500_api.aiohttp.ClientSession = _SessPostTimeout  # type: ignore[assignment]
+        bingx_sp500_api.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            res_post = asyncio.run(api._request("POST", "/openApi/swap/v2/trade/order", {"symbol": cfg.SYMBOL}, signed=True))
+        finally:
+            bingx_sp500_api.aiohttp.ClientSession = orig_sess
+            bingx_sp500_api.asyncio.sleep = orig_sleep
+
+        self.assertEqual(res_post.get("code"), -1)
+        self.assertEqual(post_calls, 1)
+
+    def test_daily_cycle_skips_redundant_rest_on_already_evaluated_bar_and_weekend(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                df = make_synthetic_1d(days=220, dip_last_2=False)
+                # Ensure final weekday bar is Friday UTC -> check Sat & Sun JST both skip REST!
+                wd = filter_weekday_daily_bars(df, skip_weekend=True)
+                last_wd_dt = wd["timestamp"].iloc[-1].to_pydatetime()
+                # Shift all timestamps so last weekday bar lands on Friday 2026-12-11 00:00 UTC
+                target_fri = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+                delta = target_fri - last_wd_dt
+                df["timestamp"] = df["timestamp"] + delta
+                df["time_ms"] = (df["timestamp"].astype("int64") // 1_000_000).astype("int64")
+
+                kline_calls = 0
+                api = FakeBingXSP500API(df, is_air=False)
+                orig_fetch = api.fetch_closed_1d_klines
+
+                def _counting_fetch(limit: int = 320) -> pd.DataFrame:
+                    nonlocal kline_calls
+                    kline_calls += 1
+                    return orig_fetch(limit=limit)
+
+                api.fetch_closed_1d_klines = _counting_fetch  # type: ignore[method-assign]
+                bot = BingXSP500Bot(
+                    api=api,
+                    notifier=SP500DiscordNotifier(enabled=False),
+                    state_file=tmp_p / "state_sp500.json",
+                    history_file=tmp_p / "trades.json",
+                    heartbeat_file=tmp_p / "hb.json",
+                    parent_heartbeat_file=tmp_p / "p.json",
+                    gold_state_file=tmp_p / "g.json",
+                )
+
+                # Saturday 09:00:10 JST -> evaluates Friday's closed bar ONCE
+                t_sat_09 = datetime(2026, 12, 12, 9, 0, 10, tzinfo=JST)
+                r1 = await bot.process_daily_cycle(now_jst=t_sat_09)
+                self.assertEqual(r1["status"], "flat_skip")
+                self.assertEqual(kline_calls, 1)
+
+                # Saturday 09:01:00 JST & Sunday 09:01:00 JST -> 0 additional REST calls!
+                r2 = await bot.process_daily_cycle(now_jst=datetime(2026, 12, 12, 9, 1, 0, tzinfo=JST))
+                r3 = await bot.process_daily_cycle(now_jst=datetime(2026, 12, 13, 9, 1, 0, tzinfo=JST))
+                self.assertEqual(r2["status"], "already_evaluated")
+                self.assertEqual(r3["status"], "already_evaluated")
+                self.assertEqual(kline_calls, 1)
+
+        asyncio.run(_run())
+
+    def test_tee_logger_avoids_duplicate_write_when_stdout_points_to_same_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "bot_output.log"
+            with log_path.open("w", encoding="utf-8") as redirect_fp:
+                tee = TeeLogger(log_path, redirect_fp)
+                self.assertTrue(tee._skip_log_file_write)
+                tee.write("sp500-line-1\n")
+                tee.write("sp500-line-2\n")
+                tee.flush()
+            self.assertEqual(log_path.read_text(encoding="utf-8"), "sp500-line-1\nsp500-line-2\n")
+            daily_logs = list((Path(tmp) / "logs").glob("bot_*.log"))
+            self.assertEqual(len(daily_logs), 1)
+            self.assertEqual(daily_logs[0].read_text(encoding="utf-8"), "sp500-line-1\nsp500-line-2\n")
 
 
 if __name__ == "__main__":

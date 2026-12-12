@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -40,11 +41,27 @@ class TeeLogger:
     """Dual logger writing cleanly to stdout, Data/bot_output.log, and daily archive."""
 
     def __init__(self, log_file: Path, orig_stdout: Any, max_bytes: int = 10 * 1024 * 1024) -> None:
-        self.log_file = log_file
-        self.daily_dir = log_file.parent / "logs"
+        self.log_file = Path(log_file)
+        self.daily_dir = self.log_file.parent / "logs"
         self.daily_dir.mkdir(parents=True, exist_ok=True)
         self.terminal = orig_stdout
         self.max_bytes = max_bytes
+        # Prevent dual-FD overlapping writes when shell already redirects stdout to log_file
+        self._skip_log_file_write = self._stdout_targets_log_file(orig_stdout, self.log_file)
+
+    @staticmethod
+    def _stdout_targets_log_file(orig_stdout: Any, log_file: Path) -> bool:
+        if orig_stdout is None or not hasattr(orig_stdout, "fileno"):
+            return False
+        try:
+            fd = orig_stdout.fileno()
+            if fd < 0 or not log_file.exists():
+                return False
+            st_out = os.fstat(fd)
+            st_log = os.stat(log_file)
+            return bool(st_out.st_ino and st_out.st_dev == st_log.st_dev and st_out.st_ino == st_log.st_ino)
+        except Exception:
+            return False
 
     def write(self, msg: str) -> None:
         if self.terminal:
@@ -53,11 +70,12 @@ class TeeLogger:
             except Exception:
                 pass
         try:
-            if self.log_file.exists() and self.log_file.stat().st_size > self.max_bytes:
-                tail = self.log_file.read_text(encoding="utf-8", errors="ignore")[-self.max_bytes // 2 :]
-                self.log_file.write_text(tail, encoding="utf-8")
-            with self.log_file.open("a", encoding="utf-8") as fp:
-                fp.write(msg)
+            if not self._skip_log_file_write:
+                if self.log_file.exists() and self.log_file.stat().st_size > self.max_bytes:
+                    tail = self.log_file.read_text(encoding="utf-8", errors="ignore")[-self.max_bytes // 2 :]
+                    self.log_file.write_text(tail, encoding="utf-8")
+                with self.log_file.open("a", encoding="utf-8") as fp:
+                    fp.write(msg)
             day_str = datetime.now(JST).strftime("%Y-%m-%d")
             with (self.daily_dir / f"bot_{day_str}.log").open("a", encoding="utf-8") as dp:
                 dp.write(msg)
@@ -356,6 +374,16 @@ class BingXSP500Bot:
 
         return {"status": "live_hold"}
 
+    @staticmethod
+    def _expected_latest_closed_bar_ms(now_jst: datetime, skip_weekend: bool = True) -> int:
+        """Compute UTC open_ms of the latest closed daily bar (stepping back over Sat/Sun when skip_weekend=True)."""
+        now_utc = now_jst.astimezone(timezone.utc)
+        closed_day = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc) - timedelta(days=1)
+        if skip_weekend:
+            while closed_day.weekday() >= 5:
+                closed_day -= timedelta(days=1)
+        return int(closed_day.timestamp() * 1000)
+
     async def process_daily_cycle(
         self,
         now_jst: Optional[datetime] = None,
@@ -365,10 +393,22 @@ class BingXSP500Bot:
         """確定平日日足評価サイクル（JST 09:00確定後に1回実行、保有中EMA5決済・新規押し目エントリー）."""
         now_jst = now_jst or datetime.now(JST)
         now_val = time.time() if now_ts is None else float(now_ts)
-        spec = self.api.fetch_contract_spec()
-        bid, ask, _ = self.api.fetch_book_ticker()
-        df_1d = self.api.fetch_closed_1d_klines(limit=cfg.CANDLE_FETCH_DAYS)
-        if df_1d.empty:
+
+        # ノーポジ・待機指値なし・コンテキスト構築済みかつ最新確定平日足を既に評価済みなら REST 取得を抑止
+        expected_bar_ms = self._expected_latest_closed_bar_ms(now_jst, skip_weekend=cfg.SKIP_WEEKEND_BARS)
+        if (
+            (not force)
+            and self.state.get("position") is None
+            and self.state.get("pending_order") is None
+            and bool(self.latest_context.get("ready"))
+            and int(self.state.get("last_evaluated_bar_ms", 0) or 0) >= expected_bar_ms
+        ):
+            return {"status": "already_evaluated", "bar_ms": int(self.state["last_evaluated_bar_ms"])}
+
+        spec = await asyncio.to_thread(self.api.fetch_contract_spec)
+        bid, ask, _ = await asyncio.to_thread(self.api.fetch_book_ticker)
+        df_1d = await asyncio.to_thread(self.api.fetch_closed_1d_klines, cfg.CANDLE_FETCH_DAYS)
+        if df_1d is None or df_1d.empty:
             return {"status": "no_data", "bars": 0}
 
         ctx = compute_sp500_dip_context(
