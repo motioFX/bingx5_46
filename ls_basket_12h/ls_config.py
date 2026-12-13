@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: Next-Gen E7 Asymmetric L:OF720 / S:+VKER720 VT25 Hyst6->9 / 12h)."""
+"""Fixed SSoT configuration for BingX Bot #4 (ls_basket_12h: Next-Gen E7 Asymmetric Equal-Weight L:OF720 / S:+VKER720 VT25 Hyst6->9 / 12h)."""
 from __future__ import annotations
 
 import sys
@@ -20,9 +20,10 @@ BINANCE_FAPI_KLINES_URL: str = "https://fapi.binance.com/fapi/v1/klines"
 BINANCE_FAPI_FR_URL: str = "https://fapi.binance.com/fapi/v1/fundingRate"
 
 # ---------------------------------------------------------------------------
-# Strategy SSoT (2021-2026 6年・全12位相6/6全勝・2026後半12/12全勝検証済み E7 非対称ショート防御)
+# Strategy SSoT (2021-2026 6年・全12位相6/6全勝・2026後半12/12全勝・完全等金額検証済み E7-ASYM-EQ)
 # ---------------------------------------------------------------------------
-STRATEGY_NAME: str = "E7_ASYM_L_OF720_S_VKER720_VT25_Hyst6to9_12h"
+STRATEGY_NAME: str = "E7_ASYM_EQ_L_OF720_S_VKER720_VT25_Hyst6to9_12h"
+WEIGHT_SCHEME: str = "EQUAL"  # "EQUAL": 完全等金額(1/K=16.7%, 単一銘柄偏重ゼロ) / "INV_VOL": 旧逆ボラ加重(比較互換用)
 
 # 検証済み 59 アルト（BingX 本番 59/59 上場・VST デモ 58/59 上場；稼働先非上場銘柄は実行時に自動除外）
 UNIVERSE_SYMBOLS: List[str] = [
@@ -68,12 +69,14 @@ HOURLY_REPORT_ENABLED: bool = False  # 毎時通知は unified_portfolio_summary
 HOURLY_REPORT_JST_MINUTE: int = 1
 
 # ---------------------------------------------------------------------------
-# Position Sizing ($100 基準残高連動 + VT25 動的ボラターゲット), Costs & Safety Guards
+# Position Sizing ($100 基準残高連動 + 初期実弾上限 $100 + VT25 動的ボラターゲット + 完全等金額), Costs & Safety Guards
 # ---------------------------------------------------------------------------
 BASE_EQUITY_USDT: float = 100.0           # スタート基準資金 $100 (VSTデモ/AIR複利追跡の初期残高)
 LIVE_SYNC_EXCHANGE_EQUITY: bool = True    # 本番(LIVE)稼働時のみ口座実残高(USDT)へ建玉サイズ・CB基準を自動連動 (DEMO/AIRでは無効)
-LIVE_EQUITY_CAP_USDT: float = 0.0         # 本番サイズ計算の上限キャップ(0.0=上限なし・実残高そのまま使用)
-DEFAULT_SIDE_LEVERAGE: float = 0.90       # VT25 ウォームアップ中の標準片側レバ (片側 $90 = 8L平均 $11.25)
+LIVE_EQUITY_CAP_USDT: float = 100.0       # 本番初期実弾の安全上限キャップ ($100.0; 0.0で上限解除)
+SYNC_EXCHANGE_FUNDING_FEE: bool = True    # リバランス時に BingX /user/income から 4号機保有銘柄の確定 FUNDING_FEE を自動同期
+GRADUATION_TARGET_SLOTS: int = 28         # 本番卒業観察目標スロット数 (14日間 x 2回/日 = 28スロット)
+DEFAULT_SIDE_LEVERAGE: float = 0.90       # VT25 ウォームアップ中の標準片側レバ (片側 $90 = 6L均一 $15.0)
 SIDE_NOTIONAL_USDT: float = 90.0          # 後方互換デフォルト基準値
 MIN_LEG_NOTIONAL_USDT: float = 5.5        # BingX 全59銘柄最小注文額($2-$5)クリア保証
 RESIZE_DIFF_THRESHOLD_USDT: float = 2.5   # 継続保有銘柄の最小リサイズ絶対閾値

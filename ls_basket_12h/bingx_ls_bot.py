@@ -198,6 +198,14 @@ class BingXLSBot:
             "slot_base_returns": [],
             "fr_coverage_pct": None,
             "last_hourly_report_hour_jst": "",
+            "graduation_start_slot": "",
+            "graduation_start_utc": "",
+            "graduation_slots_completed": 0,
+            "last_fr_sync_ms": 0,
+            "seen_fr_tran_ids": [],
+            "cum_funding_pnl_usdt": 0.0,
+            "last_slot_funding_pnl_usdt": 0.0,
+            "prev_active_symbols": [],
             "positions": {},  # {SYMBOL: {side, qty, entry_price, notional_usdt, opened_at_jst, score}}
             "active_symbols": [],
             "pending_symbols": [],
@@ -206,8 +214,23 @@ class BingXLSBot:
         loaded = _load_json(self.state_path, default_state)
         if not isinstance(loaded, dict):
             return default_state
+        prev_strategy = str(loaded.get("strategy") or "")
         for k, v in default_state.items():
             loaded.setdefault(k, v)
+        if prev_strategy and prev_strategy != cfg.STRATEGY_NAME:
+            # Strategy version upgraded (e.g. E7 1/vol -> E7-ASYM-EQ):
+            # reset VT25 return buffer & 14-day graduation counter cleanly while preserving open positions
+            loaded["slot_base_returns"] = []
+            loaded["realized_ann_vol"] = None
+            loaded["current_side_lev"] = float(cfg.DEFAULT_SIDE_LEVERAGE)
+            loaded["last_slot_side_lev"] = float(cfg.DEFAULT_SIDE_LEVERAGE)
+            loaded["graduation_start_slot"] = ""
+            loaded["graduation_start_utc"] = ""
+            loaded["graduation_slots_completed"] = 0
+            loaded["cum_funding_pnl_usdt"] = 0.0
+            loaded["last_slot_funding_pnl_usdt"] = 0.0
+            loaded["last_fr_sync_ms"] = 0
+            loaded["seen_fr_tran_ids"] = []
         loaded["strategy"] = cfg.STRATEGY_NAME
         return loaded
 
@@ -267,9 +290,83 @@ class BingXLSBot:
             "current_side_lev": round(float(self.state.get("current_side_lev", cfg.DEFAULT_SIDE_LEVERAGE) or cfg.DEFAULT_SIDE_LEVERAGE), 3),
             "realized_ann_vol": self.state.get("realized_ann_vol"),
             "fr_coverage_pct": self.state.get("fr_coverage_pct"),
+            "cum_funding_pnl_usdt": round(float(self.state.get("cum_funding_pnl_usdt", 0.0) or 0.0), 4),
+            "graduation_start_slot": self.state.get("graduation_start_slot", ""),
+            "graduation_slots_completed": int(self.state.get("graduation_slots_completed", 0) or 0),
+            "graduation_target_slots": int(getattr(cfg, "GRADUATION_TARGET_SLOTS", 28)),
             "note": note,
         }
         _atomic_write_json(self.heartbeat_path, payload)
+
+    async def _sync_exchange_funding_fees(
+        self,
+        now_utc: datetime,
+        owned_pos: Dict[str, Dict[str, Any]],
+    ) -> float:
+        """Idempotently sync newly settled BingX FUNDING_FEE for Bot #4's held symbols into virtual_equity_usdt."""
+        if (
+            self.is_air
+            or self.dry_run
+            or (not bool(getattr(cfg, "SYNC_EXCHANGE_FUNDING_FEE", True)))
+            or (not hasattr(self.api, "get_income_history"))
+        ):
+            return 0.0
+        now_ms = int(now_utc.timestamp() * 1000)
+        last_ms = int(self.state.get("last_fr_sync_ms", 0) or 0)
+        if last_ms <= 0:
+            # First run / strategy reset: establish watermark without retroactively crediting legacy FR
+            self.state["last_fr_sync_ms"] = now_ms
+            self.state["last_slot_funding_pnl_usdt"] = 0.0
+            return 0.0
+
+        # Filter strictly to symbols owned by Bot #4 in the current or previous slot (never interfere with Bot #1)
+        held_union: Set[str] = {str(s).strip().upper() for s in (owned_pos or {}).keys()}
+        held_union |= {str(s).strip().upper() for s in (self.state.get("prev_active_symbols") or [])}
+        if not held_union:
+            self.state["last_fr_sync_ms"] = now_ms
+            self.state["last_slot_funding_pnl_usdt"] = 0.0
+            return 0.0
+
+        rows = await self.api.get_income_history(start_ms=max(0, last_ms - 60_000), end_ms=now_ms)
+        if rows is None:
+            return 0.0
+
+        seen_list: List[str] = [str(x) for x in (self.state.get("seen_fr_tran_ids") or [])]
+        seen_set: Set[str] = set(seen_list)
+        fr_delta = 0.0
+        max_seen_ms = last_ms
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("incomeType") or "").strip().upper() != "FUNDING_FEE":
+                continue
+            sym = str(r.get("symbol") or "").strip().upper()
+            if sym not in held_union:
+                continue
+            t_ms = int(r.get("time") or 0)
+            raw_tid = str(r.get("tranId") or "").strip()
+            dedup_id = raw_tid if raw_tid else f"{t_ms}:{sym}:{r.get('income')}"
+            if dedup_id in seen_set:
+                continue
+            try:
+                val = float(r.get("income") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            fr_delta += val
+            seen_set.add(dedup_id)
+            seen_list.append(dedup_id)
+            if t_ms > max_seen_ms:
+                max_seen_ms = t_ms
+
+        self.state["seen_fr_tran_ids"] = seen_list[-500:]
+        self.state["last_fr_sync_ms"] = max(now_ms, max_seen_ms)
+        self.state["last_slot_funding_pnl_usdt"] = round(fr_delta, 4)
+        if abs(fr_delta) > 1e-9:
+            cur_veq = float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT)
+            self.state["virtual_equity_usdt"] = round(max(10.0, cur_veq + fr_delta), 4)
+            cum_fr = float(self.state.get("cum_funding_pnl_usdt", 0.0) or 0.0)
+            self.state["cum_funding_pnl_usdt"] = round(cum_fr + fr_delta, 4)
+        return round(fr_delta, 4)
 
     def _reset_daily_cb_if_needed(self, now_utc: datetime) -> None:
         today = now_utc.strftime("%Y-%m-%d")
@@ -502,6 +599,9 @@ class BingXLSBot:
         if live_equity is not None and (not prev_slot_id) and (not owned_pos):
             self.state["virtual_equity_usdt"] = round(live_equity, 4)
             self.state["last_slot_equity_usdt"] = round(live_equity, 4)
+
+        # Idempotently sync real settled BingX FUNDING_FEE for Bot #4's held legs BEFORE MTM/VT25 calculation
+        slot_fr_pnl = await self._sync_exchange_funding_fees(now_utc, owned_pos)
 
         mtm_equity = max(10.0, float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT)) + upnl_now)
         # In LIVE mode, size positions strictly from actual exchange equity while preserving pure Bot #4 VT25 return tracking
@@ -865,11 +965,19 @@ class BingXLSBot:
                     force_send=True,
                 )
         else:
+            is_new_slot = (self.state.get("last_rebalance_slot") != slot_id)
             self.state["last_rebalance_slot"] = slot_id
             self.state["last_rebalance_utc"] = now_utc.isoformat()
             self.state["slot_base_returns"] = slot_hist
             self.state["last_slot_equity_usdt"] = round(mtm_equity, 4)
             self.state["last_slot_side_lev"] = side_lev
+            self.state["prev_active_symbols"] = sorted(owned_pos.keys())
+            if not self.state.get("graduation_start_slot"):
+                self.state["graduation_start_slot"] = slot_id
+                self.state["graduation_start_utc"] = now_utc.isoformat()
+                self.state["graduation_slots_completed"] = 1
+            elif is_new_slot:
+                self.state["graduation_slots_completed"] = int(self.state.get("graduation_slots_completed", 0) or 0) + 1
             self.state["slot_retry_slot"] = ""
             self.state["slot_retry_count"] = 0
             self.state["slot_last_retry_ts"] = 0.0
@@ -886,9 +994,13 @@ class BingXLSBot:
         total_n = len(exec_order_types)
         avg_slip = round(sum(slippages_bps) / len(slippages_bps), 2) if slippages_bps else 0.0
         exec_elapsed_s = round(time.time() - exec_started_ts, 1)
+        grad_done = int(self.state.get("graduation_slots_completed", 0) or 0)
+        grad_tgt = int(getattr(cfg, "GRADUATION_TARGET_SLOTS", 28))
+        cum_fr = float(self.state.get("cum_funding_pnl_usdt", 0.0) or 0.0)
+        w_lbl = "等金額1/K" if str(getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).upper() == "EQUAL" else "逆ボラ"
         msg_lines = [
-            f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | F7排他: {lock_str})",
-            f"- **資金/VT25**: 基準残高 `${sizing_equity:.2f}`{'(実口座連動)' if live_equity is not None else ''} | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S`)",
+            f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | 卒業進捗 `{grad_done}/{grad_tgt}` | F7排他: {lock_str})",
+            f"- **資金/VT25**: 基準残高 `${sizing_equity:.2f}`{'(実口座連動)' if live_equity is not None else ''} | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S` / {w_lbl})",
             f"- **LONG ({len(sel['long_targets'])}枠)**: {l_str}",
             f"- **SHORT ({len(sel['short_targets'])}枠)**: {s_str}",
             f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
@@ -899,7 +1011,9 @@ class BingXLSBot:
             else:
                 maker_pct = (maker_n / total_n) * 100.0
                 msg_lines.append(f"- **執行品質**: Maker {maker_n}/{total_n} ({maker_pct:.0f}%) | 平均スリッページ `{avg_slip:+.2f} bps` | 所要 `{exec_elapsed_s:.0f}秒`")
-        msg_lines.append(f"- **今回確定損益**: `{realized_sum:+.2f} USDT` | **当日累計**: `{self.state['daily_realized_pnl']:+.2f} USDT`")
+        msg_lines.append(
+            f"- **今回確定損益**: `{realized_sum:+.2f} USDT` | **実FR同期**: `{slot_fr_pnl:+.4f}` (累計 `{cum_fr:+.4f}`) | **当日累計**: `{self.state['daily_realized_pnl']:+.2f} USDT`"
+        )
         self.notifier.send("\n".join(msg_lines), force_send=True)
         return {
             "executed": True,
@@ -1071,8 +1185,11 @@ class BingXLSBot:
         m_req = int(cfg.REBALANCE_UTC_MINUTE)
         utc_lbl = " / ".join(f"{h:02d}:{m_req:02d}" for h in utc_hrs)
         jst_lbl = " / ".join(f"{h:02d}:{m_req:02d}" for h in jst_hrs)
+        w_lbl = "完全等金額(1/K)" if str(getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).upper() == "EQUAL" else "逆ボラ加重"
+        cap_val = float(getattr(cfg, "LIVE_EQUITY_CAP_USDT", 0.0) or 0.0)
+        cap_lbl = f" / 本番上限`${cap_val:.0f}`" if cap_val > 0.0 else ""
         self.notifier.send(
-            f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}` + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
+            f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 配分: `{w_lbl}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}`{cap_lbl} + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
             f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `{exec_lbl}` | リバランス: `{utc_lbl} UTC` (`{jst_lbl} JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )

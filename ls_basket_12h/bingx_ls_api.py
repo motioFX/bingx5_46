@@ -325,6 +325,56 @@ class BingXLSAPI:
             return None
         return {"equity": equity, "available_margin": avail}
 
+    async def get_income_history(
+        self,
+        start_ms: int,
+        end_ms: Optional[int] = None,
+        limit: int = 1000,
+        max_pages: int = 10,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Read-only paginated fetch of /openApi/swap/v2/user/income (returns None on API error, [] in AIR)."""
+        if self.is_air:
+            return []
+        cur_start = max(0, int(start_ms))
+        eff_end = int(end_ms) if end_ms is not None else int(time.time() * 1000)
+        if eff_end <= cur_start:
+            return []
+        eff_limit = max(1, min(int(limit), 1000))
+        out: List[Dict[str, Any]] = []
+        seen: set[tuple] = set()
+        for page in range(max(1, int(max_pages))):
+            res = await self._request(
+                "GET",
+                "/openApi/swap/v2/user/income",
+                params={"startTime": cur_start, "endTime": eff_end, "limit": eff_limit},
+                signed=True,
+                timeout=15,
+            )
+            if res.get("code") != 0:
+                print(f"[BingX LS API] get_income_history error: {res.get('msg')}")
+                return None if page == 0 else out
+            rows = res.get("data") or []
+            if not isinstance(rows, list) or not rows:
+                break
+            added = 0
+            max_t = cur_start
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                key = (r.get("tranId"), r.get("time"), r.get("symbol"), r.get("incomeType"), r.get("income"))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(r)
+                    added += 1
+                t_val = int(r.get("time") or 0)
+                if t_val > max_t:
+                    max_t = t_val
+            if len(rows) < eff_limit or added == 0 or max_t <= cur_start:
+                break
+            cur_start = max_t + 1
+            await asyncio.sleep(0.15)
+        return out
+
     async def get_all_positions_by_leg(self) -> Optional[Dict[Tuple[str, str], Dict[str, Any]]]:
         """Return {(SYMBOL, SIDE): {symbol, side, qty, entry_price (avgPrice), unrealized_pnl}} or None on error."""
         if self.is_air:

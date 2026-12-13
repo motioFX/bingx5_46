@@ -328,13 +328,13 @@ class TestBingXLSBot(unittest.TestCase):
                 self.assertTrue(res["executed"])
                 self.assertNotIn("ALT29-USDT", bot.state["positions"])
 
-        # Explicit 2-step water-filling cascade check (previously oscillated below min_leg_notional)
+        # Explicit 2-step water-filling cascade check (legacy INV_VOL mode)
         cascade_feats = {
             f"C{i}-USDT": {"score": float(i), "inv_vol": iv, "ret_168h_pct": 0.0, "of_dr": 0.0, "close": 10.0}
             for i, iv in enumerate([10.0, 15.0, 200.0, 200.0])
         }
         from ls_strategy import _normalize_side_weights
-        w_map = _normalize_side_weights(list(cascade_feats.keys()), cascade_feats, 30.0, 5.5)
+        w_map = _normalize_side_weights(list(cascade_feats.keys()), cascade_feats, 30.0, 5.5, weight_scheme="INV_VOL")
         self.assertAlmostEqual(sum(w_map.values()), 30.0, delta=0.05)
         for nv in w_map.values():
             self.assertGreaterEqual(nv, 5.5)
@@ -758,7 +758,8 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual(res1["top_k"], cfg.TOP_K)
             self.assertAlmostEqual(bot.state["virtual_equity_usdt"], 89.0, places=2)
 
-            # Simulate user depositing +$51 later -> live equity becomes $140, but Bot #4's own PnL is flat (~0%)
+            # Simulate user depositing +$51 later -> live equity becomes $140
+            # With default LIVE_EQUITY_CAP_USDT = $100, sizing MUST stay safely capped at $100.0!
             bot.state["last_rebalance_slot"] = "2026-12-08T00"
             bot.api.get_account_balance = AsyncMock(return_value={"equity": 140.0, "available_margin": 120.0})  # type: ignore[method-assign]
             ex_legs = {
@@ -766,17 +767,29 @@ class TestBingXLSBot(unittest.TestCase):
                 for s, p in bot.state["positions"].items()
             }
             bot.api.get_all_positions_by_leg = AsyncMock(return_value=ex_legs)  # type: ignore[method-assign]
+            bot.api.get_income_history = AsyncMock(return_value=[])  # type: ignore[method-assign]
             with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
                  patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
                  patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
                 res2 = asyncio.run(bot.run_rebalance_cycle(force=True))
 
             self.assertTrue(res2["executed"])
-            self.assertAlmostEqual(res2["sizing_equity"], 140.0, places=2)
-            self.assertAlmostEqual(res2["side_notional"], 126.0, places=1)
+            self.assertAlmostEqual(res2["sizing_equity"], 100.0, places=2)
+            self.assertAlmostEqual(res2["side_notional"], 90.0, places=1)
             # VT25 slot_base_returns must NOT contain a fake +57% deposit jump
             self.assertEqual(len(bot.state["slot_base_returns"]), 1)
             self.assertLess(abs(bot.state["slot_base_returns"][0]), 0.05)
+
+            # When LIVE_EQUITY_CAP_USDT is set to 0.0 (uncapped), sizing scales cleanly to full $140
+            bot.state["last_rebalance_slot"] = "2026-12-08T12"
+            with patch.object(cfg, "LIVE_EQUITY_CAP_USDT", 0.0), \
+                 patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res3 = asyncio.run(bot.run_rebalance_cycle(force=True))
+            self.assertTrue(res3["executed"])
+            self.assertAlmostEqual(res3["sizing_equity"], 140.0, places=2)
+            self.assertAlmostEqual(res3["side_notional"], 126.0, places=1)
 
     def test_demo_mode_never_sizes_from_vst_exchange_balance(self) -> None:
         """Safety invariant: VST Demo holds ~$100,000 virtual funds; Bot #4 MUST stay on $100 virtual_equity in DEMO."""
@@ -1218,6 +1231,159 @@ class TestBingXLSBot(unittest.TestCase):
         target_syms = set(sel_new["long_targets"].keys()) | set(sel_new["short_targets"].keys())
         self.assertGreaterEqual(len(closed_syms), 4)
         self.assertTrue(closed_syms.isdisjoint(target_syms))
+
+    def test_equal_weight_ssot_zero_trx_concentration_and_small_equity_invariants(self) -> None:
+        """Regression for 2026-12-12 TRX 51.4% concentration incident:
+        Equal-weight SSoT guarantees exact 1/K allocation even with 100x vol disparity & clears $5.5 min lot at VT min."""
+        self.assertEqual(cfg.WEIGHT_SCHEME, "EQUAL")
+        self.assertEqual(cfg.LIVE_EQUITY_CAP_USDT, 100.0)
+        self.assertEqual(cfg.GRADUATION_TARGET_SLOTS, 28)
+
+        # Extreme 100x vol disparity (TRX ultra-low vol vs memecoins)
+        feats = {}
+        for i in range(24):
+            sym = "TRX-USDT" if i == 23 else f"COIN{i:02d}-USDT"
+            feats[sym] = {
+                "score": float(i),
+                "score_long": float(i),
+                "score_short": float(i),
+                "inv_vol": 5000.0 if sym == "TRX-USDT" else 50.0,
+                "ret_168h_pct": 0.0,
+                "of_dr": 0.0,
+                "vker_720": 0.0,
+                "close": 1.0,
+            }
+        sel = select_rebalance_targets(feats, top_k=6, hyst_exit_k=9, side_notional=90.0, min_leg_notional=5.5)
+        self.assertTrue(sel["ready"])
+        self.assertIn("TRX-USDT", sel["long_targets"])
+        # TRX must receive exact $15.0 (16.67%), NEVER $43+!
+        for leg in list(sel["long_targets"].values()) + list(sel["short_targets"].values()):
+            self.assertAlmostEqual(leg["notional_usdt"], 15.0, places=2)
+
+        # Even at VT25 minimum 0.45x on $100 ($45/side), all 6 legs get exact $7.50 >= $5.50
+        sz_min = compute_effective_basket_sizing(100.0, 0.45, max_top_k=6, hyst_exit_k=9, min_leg_notional=5.5, n_valid=58)
+        self.assertEqual(sz_min["top_k"], 6)
+        sel_min = select_rebalance_targets(
+            feats, top_k=sz_min["top_k"], hyst_exit_k=sz_min["hyst_exit_k"],
+            side_notional=sz_min["side_notional_usdt"], min_leg_notional=5.5,
+        )
+        for leg in sel_min["long_targets"].values():
+            self.assertAlmostEqual(leg["notional_usdt"], 7.50, places=2)
+
+        # Property test: 50 random odd side_notionals preserve exact penny sum & <= 0.01 spread across legs
+        rng = np.random.default_rng(1213)
+        for _ in range(50):
+            snot = round(float(rng.uniform(35.0, 500.0)), 2)
+            sel_r = select_rebalance_targets(feats, top_k=6, hyst_exit_k=9, side_notional=snot, min_leg_notional=5.5)
+            vals = [v["notional_usdt"] for v in sel_r["long_targets"].values()]
+            self.assertAlmostEqual(sum(vals), snot, places=2)
+            self.assertLessEqual(max(vals) - min(vals), 0.0101)
+
+    def test_strategy_upgrade_resets_vt25_graduation_preserving_positions_and_idempotent_fr_sync(self) -> None:
+        """Upgrading strategy cleanly resets VT25/graduation without touching open legs; FR sync is idempotent & isolated."""
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
+                st_path.write_text(json.dumps({
+                    "strategy": "E7_ASYM_L_OF720_S_VKER720_VT25_Hyst6to9_12h",  # old 1/vol strategy name
+                    "mode": "DEMO",
+                    "virtual_equity_usdt": 95.0,
+                    "slot_base_returns": [-0.01, -0.02, 0.01],
+                    "realized_ann_vol": 0.30,
+                    "graduation_slots_completed": 5,
+                    "positions": {
+                        "TRX-USDT": {"side": "LONG", "qty": 150.0, "entry_price": 0.27, "notional_usdt": 40.5}
+                    },
+                }), encoding="utf-8")
+
+                bot = BingXLSBot(mode="demo", is_air=False, dry_run=False, state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
+                # VT25 & graduation reset, open positions & virtual_equity preserved!
+                self.assertEqual(bot.state["strategy"], cfg.STRATEGY_NAME)
+                self.assertEqual(bot.state["slot_base_returns"], [])
+                self.assertIsNone(bot.state["realized_ann_vol"])
+                self.assertEqual(bot.state["graduation_slots_completed"], 0)
+                self.assertIn("TRX-USDT", bot.state["positions"])
+                self.assertAlmostEqual(bot.state["virtual_equity_usdt"], 95.0, places=4)
+
+                # First FR sync sets watermark only (zero retroactive credit)
+                t1 = datetime(2026, 12, 13, 5, 5, tzinfo=timezone.utc)
+                bot.api.get_income_history = AsyncMock(return_value=[
+                    {"tranId": "OLD1", "time": int(t1.timestamp() * 1000) - 3600_000, "symbol": "TRX-USDT", "incomeType": "FUNDING_FEE", "income": "0.50"}
+                ])  # type: ignore[method-assign]
+                fr0 = await bot._sync_exchange_funding_fees(t1, bot.state["positions"])
+                self.assertEqual(fr0, 0.0)
+                self.assertAlmostEqual(bot.state["virtual_equity_usdt"], 95.0, places=4)
+
+                # Next slot FR sync credits ONLY Bot #4 held symbol FUNDING_FEE (ignores external/Bot1/REALIZED_PNL)
+                t2 = datetime(2026, 12, 13, 17, 5, tzinfo=timezone.utc)
+                t2_ms = int(t2.timestamp() * 1000)
+                bot.api.get_income_history = AsyncMock(return_value=[
+                    {"tranId": "FR1", "time": t2_ms - 1000, "symbol": "TRX-USDT", "incomeType": "FUNDING_FEE", "income": "0.1234"},
+                    {"tranId": "FR_EXT", "time": t2_ms - 1000, "symbol": "NCCOGOLD2USD-USDT", "incomeType": "FUNDING_FEE", "income": "5.0000"},
+                    {"tranId": "FR_OTHER", "time": t2_ms - 1000, "symbol": "SOL-USDT", "incomeType": "FUNDING_FEE", "income": "9.0000"},
+                    {"tranId": "PNL1", "time": t2_ms - 1000, "symbol": "TRX-USDT", "incomeType": "REALIZED_PNL", "income": "-2.0000"},
+                ])  # type: ignore[method-assign]
+                fr1 = await bot._sync_exchange_funding_fees(t2, bot.state["positions"])
+                self.assertAlmostEqual(fr1, 0.1234, places=4)
+                self.assertAlmostEqual(bot.state["virtual_equity_usdt"], 95.1234, places=4)
+                self.assertAlmostEqual(bot.state["cum_funding_pnl_usdt"], 0.1234, places=4)
+
+                # Repeating the exact same call MUST be strictly idempotent (zero double-counting!)
+                fr2 = await bot._sync_exchange_funding_fees(t2, bot.state["positions"])
+                self.assertEqual(fr2, 0.0)
+                self.assertAlmostEqual(bot.state["virtual_equity_usdt"], 95.1234, places=4)
+
+        asyncio.run(_run())
+
+    def test_audit_bt_vs_live_parser_and_4gate_verdicts(self) -> None:
+        from audit_bt_vs_live import evaluate_graduation_gates, parse_rebalance_log_blocks
+
+        sample_log = """
+⚖️ [BingX L/S 4号機/DEMO]
+🔄 **12h リバランス完了** (`2026-12-13T05 UTC` | 対象 `58/58` 銘柄 | FR `100%` | 卒業進捗 `1/28` | F7排他: なし)
+- **資金/VT25**: 基準残高 `$100.00` | 動的片側レバ `0.90x (ウォームアップ 1/14)` | 片側 `$90.0` (`6L+6S` / 等金額1/K)
+- **LONG (6枠)**: PORTAL($15.0), 1000BONK($15.0), APE($15.0), BCH($15.0), TRX($15.0), JUP($15.0)
+- **SHORT (6枠)**: PENGU($15.0), FIL($15.0), ZRO($15.0), BNB($15.0), ETHFI($15.0), FARTCOIN($15.0)
+- **執行品質**: 全成行 6/6 | 平均スリッページ `+2.10 bps` | 所要 `9秒`
+"""
+        parsed = parse_rebalance_log_blocks(sample_log)
+        self.assertIn("2026-12-13T05", parsed)
+        self.assertEqual(len(parsed["2026-12-13T05"]["longs"]), 6)
+        self.assertAlmostEqual(parsed["2026-12-13T05"]["longs"]["TRX-USDT"], 15.0, places=2)
+        self.assertAlmostEqual(parsed["2026-12-13T05"]["avg_slip_bps"], 2.10, places=2)
+
+        state_prog = {
+            "strategy": cfg.STRATEGY_NAME,
+            "graduation_start_slot": "2026-12-13T05",
+            "last_rebalance_slot": "2026-12-13T05",
+            "graduation_slots_completed": 1,
+            "realized_ann_vol": None,
+            "slot_base_returns": [],
+            "current_side_lev": 0.90,
+            "positions": {
+                f"L{i}-USDT": {"side": "LONG", "notional_usdt": 15.0} for i in range(6)
+            },
+        }
+        res_prog = evaluate_graduation_gates(
+            state_prog, parsed,
+            income_summary={"insurance_clear_count": 0},
+            bt_reconcile={"slots_checked": 1, "symbol_match_pct": 100.0},
+        )
+        self.assertEqual(res_prog["gate1_stability"]["status"], "IN_PROGRESS")
+        self.assertEqual(res_prog["gate2_reproducibility"]["status"], "IN_PROGRESS")
+        self.assertAlmostEqual(res_prog["gate2_reproducibility"]["est_one_way_cost_bps"], 7.10, places=2)
+        self.assertEqual(res_prog["gate3_sizing_and_isolation"]["status"], "IN_PROGRESS")
+        self.assertAlmostEqual(res_prog["gate3_sizing_and_isolation"]["max_leg_weight_pct"], 16.7, places=1)
+
+        # Concentration violation (>25%) must FAIL Gate 3
+        state_bad = dict(state_prog)
+        state_bad["positions"] = {
+            "TRX-USDT": {"side": "LONG", "notional_usdt": 45.0},
+            "APE-USDT": {"side": "LONG", "notional_usdt": 15.0},
+        }
+        res_bad = evaluate_graduation_gates(state_bad, parsed, income_summary={"insurance_clear_count": 0})
+        self.assertEqual(res_bad["gate3_sizing_and_isolation"]["status"], "FAIL")
 
 
 if __name__ == "__main__":

@@ -126,7 +126,7 @@ class TestLivePreflightAndSummaryMode(unittest.TestCase):
         self.assertFalse(cap89["recommended_ok"])
         self.assertAlmostEqual(cap89["daily_cb_bot4_usdt"], 8.9, places=2)
         self.assertAlmostEqual(cap89["scenarios"]["vt_init_0.90x"]["side_notional_usdt"], 80.1, places=1)
-        self.assertEqual(cap89["scenarios"]["vt_init_0.90x"]["top_k"], 8)
+        self.assertEqual(cap89["scenarios"]["vt_init_0.90x"]["top_k"], 6)
         self.assertEqual(cap89["scenarios"]["vt_min_0.45x"]["top_k"], 6)
 
         # Dual-file mismatch detection on Bot #1
@@ -178,8 +178,14 @@ class TestLivePreflightAndSummaryMode(unittest.TestCase):
             sub_path = str(ROOT_DIR / sub_dir)
             if sub_path not in sys.path:
                 sys.path.insert(0, sub_path)
-            cfg_m = importlib.import_module(cfg_mod_name)
-            api_m = importlib.import_module(api_mod_name)
+            saved_cl = sys.modules.pop("config_loader", None)
+            sys.modules.pop(api_mod_name, None)
+            try:
+                cfg_m = importlib.import_module(cfg_mod_name)
+                api_m = importlib.import_module(api_mod_name)
+            finally:
+                if saved_cl is not None:
+                    sys.modules["config_loader"] = saved_cl
             api_cls = getattr(api_m, cls_name)
 
             # 1) ALLOW_LIVE_TRADING=False physically blocks --live

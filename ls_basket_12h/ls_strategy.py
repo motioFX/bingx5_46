@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Pure SSoT strategy core for BingX Bot #4: Next-Gen E7 Asymmetric Short-Guard
-(Long: KER168 + OF720 + FR_CARRY168 / Short: + VKER720 / VT25 / Hyst 6->9 / 12h).
+"""Pure SSoT strategy core for BingX Bot #4: Next-Gen E7 Asymmetric Equal-Weight Short-Guard
+(Long: KER168 + OF720 + FR_CARRY168 / Short: + VKER720 / Equal Weight 1/K / VT25 / Hyst 6->9 / 12h).
 
 100% identical mathematical definitions to the 6-year (2021-2026) real-FR & 12-phase validated backtest:
   - ker_168       = sum_168h(ret_1h) / sum_168h(|ret_1h|)          (7d Kaufman Efficiency Ratio)
@@ -10,7 +10,7 @@
   - score_long    = mean(rk_ker, rk_of, rk_fr)                     (falls back to 2-factor if FR missing)
   - score_short   = mean(rk_ker, rk_of, rk_fr, rk_vker)            (asymmetric short-squeeze guard; 3-factor if FR missing)
   - selection     = Asymmetric Hysteresis Top-K (enter top/bot K=6, retain inside top/bot 9, strictly disjoint)
-  - sizing        = Causal 14d VolTarget 25% (0.45x-1.20x) + inverse-72h-vol per side + min_leg_notional floor
+  - sizing        = Causal 14d VolTarget 25% (0.45x-1.20x) + Equal-Weight (1/K=16.7%, zero single-leg concentration)
   - dynamic F7 exclusion lock: skip symbols currently held/pending in Bot #1
 """
 from __future__ import annotations
@@ -258,11 +258,25 @@ def _normalize_side_weights(
     features: Dict[str, Dict[str, float]],
     side_notional: float,
     min_leg_notional: float,
+    weight_scheme: Optional[str] = None,
 ) -> Dict[str, float]:
-    """Inverse-vol dollar allocation preserving exact side_notional and >= min_leg_notional floor."""
+    """Allocate side_notional across selected legs (EQUAL 1/K default; INV_VOL supported for legacy comparison)."""
     k = len(syms)
     if k == 0 or side_notional <= 0.0:
         return {}
+    scheme = str(weight_scheme or getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).strip().upper()
+    if scheme == "EQUAL":
+        per_leg = float(side_notional) / float(k)
+        # Distribute exact rounded cents so sum(alloc) == round(side_notional, 2) with zero drift
+        base_cents = int(math.floor(round(per_leg * 100.0, 6)))
+        total_cents = int(round(float(side_notional) * 100.0))
+        rem_cents = max(0, total_cents - base_cents * k)
+        out: Dict[str, float] = {}
+        for i, s in enumerate(syms):
+            c_i = base_cents + (1 if i < rem_cents else 0)
+            out[s] = round(c_i / 100.0, 2)
+        return out
+
     inv_vols = np.array([max(1e-9, float(features[s]["inv_vol"])) for s in syms], dtype=np.float64)
     w = inv_vols / float(inv_vols.sum())
     alloc = w * float(side_notional)
@@ -293,8 +307,9 @@ def select_rebalance_targets(
     side_notional: float = cfg.SIDE_NOTIONAL_USDT,
     min_leg_notional: float = cfg.MIN_LEG_NOTIONAL_USDT,
     min_valid_symbols: int = cfg.MIN_VALID_SYMBOLS,
+    weight_scheme: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Select target Long/Short basket using Asymmetric Hysteresis (6->9) and inverse-vol weighting."""
+    """Select target Long/Short basket using Asymmetric Hysteresis (6->9) and configured weighting (default EQUAL 1/K)."""
     n_valid = len(features)
     min_req = max(int(min_valid_symbols), 6)
     if n_valid < min_req:
@@ -341,8 +356,9 @@ def select_rebalance_targets(
     final_long = kept_l[:k_eff]
     final_short = kept_s[:k_eff]
 
-    long_alloc = _normalize_side_weights(final_long, features, side_notional, min_leg_notional)
-    short_alloc = _normalize_side_weights(final_short, features, side_notional, min_leg_notional)
+    eff_scheme = str(weight_scheme or getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).strip().upper()
+    long_alloc = _normalize_side_weights(final_long, features, side_notional, min_leg_notional, weight_scheme=eff_scheme)
+    short_alloc = _normalize_side_weights(final_short, features, side_notional, min_leg_notional, weight_scheme=eff_scheme)
 
     def _build_leg(s: str, side: str, notional: float) -> Dict[str, Any]:
         f = features[s]
