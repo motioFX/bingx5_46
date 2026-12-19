@@ -83,6 +83,9 @@ RESIZE_DIFF_THRESHOLD_USDT: float = 2.5   # 継続保有銘柄の最小リサイ
 RESIZE_DIFF_PCT: float = 0.20             # 継続保有銘柄の比率リサイズ閾値 (20%未満スキップで回転費抑制)
 LEVERAGE: int = 10
 
+# 動的サイジングモード切替 ("VT25": 2週間卒業観察中の現行SSoT維持 / "PLAN3_EDGE": ★案3単体 0.78×BTC14d×Squeeze×Sh28)
+SIZING_MODE: str = "VT25"
+
 # 動的ボラティリティ・ターゲティング (VT25: 14日=28スロットの因果実現ボラで自動伸縮)
 VOL_TARGET_ENABLED: bool = True
 VOL_TARGET_ANNUAL: float = 0.25
@@ -90,6 +93,31 @@ VOL_TARGET_LOOKBACK_SLOTS: int = 28       # 14日間 (28 x 12h)
 VOL_TARGET_MIN_SLOTS: int = 14            # 7日間蓄積後から動的制御開始
 VOL_TARGET_MIN_SIDE_LEV: float = 0.45
 VOL_TARGET_MAX_SIDE_LEV: float = 1.20
+
+# 次期動的サイジング ★案3単体 (PLAN3_EDGE: 6年全12位相12/12全勝・CAGR 177.6%・DD 22.5%・Calmar 7.87 検証済み)
+# ※ 2週間テスト完了後に SIZING_MODE = "PLAN3_EDGE" へ1行切替で即時有効化可能
+PLAN3_BASE_LEV: float = 0.78
+PLAN3_MIN_SIDE_LEV: float = 0.35
+PLAN3_MAX_SIDE_LEV: float = 1.15
+PLAN3_BTC_SYMBOL: str = "BTC-USDT"
+PLAN3_BTC_LOOKBACK_HOURS: int = 336       # BTC 14日リターン (336h確定足)
+PLAN3_BTC_RET_LOW: float = -0.10
+PLAN3_BTC_RET_HIGH: float = 0.10
+PLAN3_BTC_MULT_LOW: float = 0.45
+PLAN3_BTC_MULT_HIGH: float = 1.30
+PLAN3_SQZ_RET24_LOW: float = 0.02         # 24h全アルト中央値リターン急反発ブレーキ開始 (+2%)
+PLAN3_SQZ_RET24_HIGH: float = 0.08        # 24h急反発ブレーキ最大 (+8%)
+PLAN3_SQZ_RET24_CUT: float = 0.35
+PLAN3_SQZ_FR24_LOW: float = -0.0010       # ショート候補最小24h累積FR警戒開始 (-0.10%)
+PLAN3_SQZ_FR24_HIGH: float = -0.0050      # ショート候補最小24h累積FR警戒最大 (-0.50%)
+PLAN3_SQZ_FR24_CUT: float = 0.35
+PLAN3_SQZ_FLOOR: float = 0.50
+PLAN3_SH_LOOKBACK_SLOTS: int = 28         # 直近14日 (28スロット) 実現Sharpe
+PLAN3_SH_MIN_SLOTS: int = 14              # 7日ウォームアップ未満は 1.0x 中立
+PLAN3_SH_LOW: float = -2.0
+PLAN3_SH_HIGH: float = 4.0
+PLAN3_SH_MULT_LOW: float = 0.70
+PLAN3_SH_MULT_HIGH: float = 1.25
 
 MAKER_FEE_RATE: float = 0.0002
 TAKER_FEE_RATE: float = 0.0006

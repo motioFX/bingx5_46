@@ -43,6 +43,7 @@ def _rank_unit_array(vals: np.ndarray) -> np.ndarray:
 def compute_symbol_features(
     ohlcv_by_sym: Dict[str, pd.DataFrame],
     fr_sum_by_sym: Optional[Dict[str, float]] = None,
+    fr_sum_24h_by_sym: Optional[Dict[str, float]] = None,
     ker_hours: int = cfg.KER_LOOKBACK_HOURS,
     of_hours: int = cfg.OF_LOOKBACK_HOURS,
     vol_hours: int = cfg.VOL_LOOKBACK_HOURS,
@@ -59,6 +60,7 @@ def compute_symbol_features(
 
     excl_set = {str(s).strip().upper() for s in (excluded_symbols or []) if str(s).strip()}
     fr_ext = {str(k).strip().upper(): float(v) for k, v in (fr_sum_by_sym or {}).items() if v is not None and math.isfinite(float(v))}
+    fr24_ext = {str(k).strip().upper(): float(v) for k, v in (fr_sum_24h_by_sym or {}).items() if v is not None and math.isfinite(float(v))}
     raw: Dict[str, Dict[str, float]] = {}
 
     min_bars = max(eff_ker_h + 1, eff_of_h, eff_vol_h + 1, (eff_vker_h + 1) if asym_short_vker else 0)
@@ -134,6 +136,26 @@ def compute_symbol_features(
             if np.any(np.isfinite(fr_arr)):
                 fr_sum_val = float(np.nansum(fr_arr))
 
+        # Trailing 24h return & 24h cumulative Funding Rate (causal inputs for PLAN3_EDGE Squeeze brake)
+        ret_24h: float = float("nan")
+        if len(c) >= 25 and np.isfinite(c[-25]) and c[-25] > 0.0:
+            ret_24h = float((float(c[-1]) / float(c[-25])) - 1.0)
+
+        fr_sum_24h_val: float = float("nan")
+        if su in fr24_ext:
+            fr_sum_24h_val = fr24_ext[su]
+        elif isinstance(getattr(df, "attrs", None), dict) and "fr_sum_24h" in df.attrs:
+            try:
+                cand_fr24 = float(df.attrs["fr_sum_24h"])
+                if math.isfinite(cand_fr24):
+                    fr_sum_24h_val = cand_fr24
+            except (TypeError, ValueError):
+                pass
+        elif "funding_rate" in df.columns:
+            fr24_arr = pd.to_numeric(df["funding_rate"], errors="coerce").to_numpy(dtype=np.float64)[-24:]
+            if np.any(np.isfinite(fr24_arr)):
+                fr_sum_24h_val = float(np.nansum(fr24_arr))
+
         last_ts = int(df["ts_utc"].iloc[-1]) if "ts_utc" in df.columns else 0
         raw[su] = {
             "ker_168": float(ker_val),
@@ -141,9 +163,11 @@ def compute_symbol_features(
             "of_dr": float(of_dr),
             "vker_720": float(vker_val),
             "fr_sum_168": float(fr_sum_val),
+            "fr_sum_24h": float(fr_sum_24h_val),
             "fr_carry": float(-fr_sum_val) if math.isfinite(fr_sum_val) else float("nan"),
             "vol_72": float(vol_72),
             "inv_vol": float(1.0 / vol_72),
+            "ret_24h": float(ret_24h),
             "ret_168h_pct": float(ret_168 * 100.0),
             "close": float(c[-1]),
             "last_ts_utc": float(last_ts),
@@ -225,6 +249,124 @@ def compute_vol_target_side_leverage(
     raw_lev = float(target_ann_vol) / ann_vol
     clipped = float(np.clip(raw_lev, float(min_lev), float(max_lev)))
     return round(clipped, 4), round(ann_vol, 4)
+
+
+def compute_plan3_market_inputs(
+    features: Dict[str, Dict[str, float]],
+    short_syms: Sequence[str],
+) -> Tuple[Optional[float], Optional[float]]:
+    """Extract strictly causal cross-sectional 24h median return and short-basket min 24h FR."""
+    r24_vals = [
+        float(f["ret_24h"])
+        for f in (features or {}).values()
+        if f.get("ret_24h") is not None and math.isfinite(float(f["ret_24h"]))
+    ]
+    xs_med_ret_24h: Optional[float] = float(np.median(r24_vals)) if r24_vals else None
+
+    fr_s_vals = []
+    for sym in (short_syms or []):
+        f = (features or {}).get(str(sym).strip().upper())
+        if not f:
+            continue
+        v = f.get("fr_sum_24h")
+        if v is not None and math.isfinite(float(v)):
+            fr_s_vals.append(float(v))
+    fr_short_min_24h: Optional[float] = float(min(fr_s_vals)) if fr_s_vals else None
+    return xs_med_ret_24h, fr_short_min_24h
+
+
+def compute_plan3_side_leverage(
+    slot_base_returns: Sequence[float],
+    btc_ret_336h: Optional[float] = None,
+    xs_med_ret_24h: Optional[float] = None,
+    fr_short_min_24h: Optional[float] = None,
+    rebal_hours: int = 12,
+    base_lev: float = cfg.PLAN3_BASE_LEV,
+    min_lev: float = cfg.PLAN3_MIN_SIDE_LEV,
+    max_lev: float = cfg.PLAN3_MAX_SIDE_LEV,
+    btc_ret_low: float = cfg.PLAN3_BTC_RET_LOW,
+    btc_ret_high: float = cfg.PLAN3_BTC_RET_HIGH,
+    btc_mult_low: float = cfg.PLAN3_BTC_MULT_LOW,
+    btc_mult_high: float = cfg.PLAN3_BTC_MULT_HIGH,
+    sqz_ret24_low: float = cfg.PLAN3_SQZ_RET24_LOW,
+    sqz_ret24_high: float = cfg.PLAN3_SQZ_RET24_HIGH,
+    sqz_ret24_cut: float = cfg.PLAN3_SQZ_RET24_CUT,
+    sqz_fr24_low: float = cfg.PLAN3_SQZ_FR24_LOW,
+    sqz_fr24_high: float = cfg.PLAN3_SQZ_FR24_HIGH,
+    sqz_fr24_cut: float = cfg.PLAN3_SQZ_FR24_CUT,
+    sqz_floor: float = cfg.PLAN3_SQZ_FLOOR,
+    sh_lookback_slots: int = cfg.PLAN3_SH_LOOKBACK_SLOTS,
+    sh_min_slots: int = cfg.PLAN3_SH_MIN_SLOTS,
+    sh_low: float = cfg.PLAN3_SH_LOW,
+    sh_high: float = cfg.PLAN3_SH_HIGH,
+    sh_mult_low: float = cfg.PLAN3_SH_MULT_LOW,
+    sh_mult_high: float = cfg.PLAN3_SH_MULT_HIGH,
+) -> Tuple[float, Dict[str, Any]]:
+    """Compute strictly causal Plan3 (0.78 * BTC14d * Squeeze * Sh28) dynamic side leverage.
+
+    Mathematically 100% identical to Colab Cell 9 (Plan3 0.78, 0.35-1.15x).
+    Any missing/NaN causal input safely falls back to neutral multiplier 1.0.
+    """
+    # 1) BTC 14d macro regime multiplier
+    btc_val: Optional[float] = None
+    if btc_ret_336h is not None and math.isfinite(float(btc_ret_336h)):
+        btc_val = float(btc_ret_336h)
+        span_b = max(1e-9, float(btc_ret_high) - float(btc_ret_low))
+        u_b = float(np.clip((btc_val - float(btc_ret_low)) / span_b, 0.0, 1.0))
+        btc_mult = float(btc_mult_low) + u_b * (float(btc_mult_high) - float(btc_mult_low))
+    else:
+        btc_mult = 1.0
+
+    # 2) Short-squeeze & alt-rebound brake (24h alt median jump + short-basket min 24h FR)
+    sqz_mult = 1.0
+    r24_val: Optional[float] = None
+    if xs_med_ret_24h is not None and math.isfinite(float(xs_med_ret_24h)):
+        r24_val = float(xs_med_ret_24h)
+        if r24_val > float(sqz_ret24_low):
+            span_r = max(1e-9, float(sqz_ret24_high) - float(sqz_ret24_low))
+            u_r = float(np.clip((r24_val - float(sqz_ret24_low)) / span_r, 0.0, 1.0))
+            sqz_mult *= (1.0 - float(sqz_ret24_cut) * u_r)
+
+    fr24_val: Optional[float] = None
+    if fr_short_min_24h is not None and math.isfinite(float(fr_short_min_24h)):
+        fr24_val = float(fr_short_min_24h)
+        if fr24_val < float(sqz_fr24_low):
+            span_f = max(1e-9, float(sqz_fr24_low) - float(sqz_fr24_high))
+            u_f = float(np.clip((float(sqz_fr24_low) - fr24_val) / span_f, 0.0, 1.0))
+            sqz_mult *= (1.0 - float(sqz_fr24_cut) * u_f)
+    sqz_mult = max(float(sqz_floor), sqz_mult)
+
+    # 3) Trailing 14d (28 slots) realized strategy Sharpe multiplier
+    clean = [float(x) for x in (slot_base_returns or []) if x is not None and math.isfinite(float(x))]
+    sh_val: Optional[float] = None
+    sh_mult = 1.0
+    if len(clean) >= max(2, int(sh_min_slots)):
+        win = np.array(clean[-int(sh_lookback_slots):], dtype=np.float64)
+        sd = float(np.std(win, ddof=1))
+        if math.isfinite(sd) and sd > 1e-9:
+            slots_per_year = 365.25 * (24.0 / max(1.0, float(rebal_hours)))
+            sh_val = (float(np.mean(win)) / sd) * math.sqrt(slots_per_year)
+            span_s = max(1e-9, float(sh_high) - float(sh_low))
+            u_s = float(np.clip((sh_val - float(sh_low)) / span_s, 0.0, 1.0))
+            sh_mult = float(sh_mult_low) + u_s * (float(sh_mult_high) - float(sh_mult_low))
+
+    raw_lev = float(base_lev) * btc_mult * sqz_mult * sh_mult
+    clipped = float(np.clip(raw_lev, float(min_lev), float(max_lev)))
+    meta: Dict[str, Any] = {
+        "mode": "PLAN3_EDGE",
+        "base_lev": round(float(base_lev), 4),
+        "btc_ret_336h": round(btc_val, 6) if btc_val is not None else None,
+        "btc_mult": round(btc_mult, 4),
+        "xs_med_ret_24h": round(r24_val, 6) if r24_val is not None else None,
+        "fr_short_min_24h": round(fr24_val, 6) if fr24_val is not None else None,
+        "sqz_mult": round(sqz_mult, 4),
+        "sh28": round(sh_val, 4) if sh_val is not None else None,
+        "sh_mult": round(sh_mult, 4),
+        "sh_slots": len(clean),
+        "raw_lev": round(raw_lev, 4),
+        "side_lev": round(clipped, 4),
+    }
+    return round(clipped, 4), meta
 
 
 def compute_effective_basket_sizing(

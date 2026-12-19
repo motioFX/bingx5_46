@@ -92,19 +92,19 @@ def fetch_closed_1h_orderflow_binance(
     return df
 
 
-def fetch_recent_funding_sum_binance(
+def fetch_recent_funding_sums_binance(
     symbol: str,
-    lookback_hours: int = cfg.FR_LOOKBACK_HOURS,
+    lookback_hours_list: Iterable[int] = (cfg.FR_LOOKBACK_HOURS, 24),
     limit: int = cfg.FR_FETCH_LIMIT,
     cutoff_ts_sec: Optional[int] = None,
     timeout: float = 10.0,
     retries: int = 3,
-) -> Optional[float]:
-    """Fetch strictly settled Funding Rate events within the trailing `lookback_hours` window and return their sum.
+) -> Dict[int, Optional[float]]:
+    """Fetch settled Funding Rate events once and aggregate multiple trailing windows strictly causally."""
+    windows = [int(h) for h in lookback_hours_list if int(h) > 0]
+    if not windows:
+        return {}
 
-    Handles both 8h-interval and 4h-interval contracts accurately by filtering on timestamp window.
-    Returns None safely on network/HTTP error so strategy falls back gracefully.
-    """
     bsym = to_binance_symbol(symbol)
     params = urllib.parse.urlencode({
         "symbol": bsym,
@@ -124,7 +124,7 @@ def fetch_recent_funding_sum_binance(
             if e.code in (429, 418):
                 time.sleep(1.5 * attempt)
             elif e.code in (400, 451):
-                return None
+                return {h: None for h in windows}
             elif attempt < retries:
                 time.sleep(0.5 * attempt)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
@@ -132,15 +132,16 @@ def fetch_recent_funding_sum_binance(
                 time.sleep(0.5 * attempt)
 
     if not isinstance(raw_data, list) or not raw_data:
-        return None
+        return {h: None for h in windows}
 
     end_ms = (int(cutoff_ts_sec) * 1000) if cutoff_ts_sec is not None else int(time.time() * 1000)
     # Allow +60s tolerance for Binance fundingTime timestamps like HH:00:00.003
     upper_ms = end_ms + 60_000
-    lower_ms = end_ms - int(lookback_hours) * 3_600_000 - 60_000
 
-    fr_sum = 0.0
-    cnt = 0
+    sums: Dict[int, float] = {h: 0.0 for h in windows}
+    cnts: Dict[int, int] = {h: 0 for h in windows}
+    lowers: Dict[int, int] = {h: end_ms - h * 3_600_000 - 60_000 for h in windows}
+
     for item in raw_data:
         if not isinstance(item, dict):
             continue
@@ -149,11 +150,60 @@ def fetch_recent_funding_sum_binance(
             fv = float(item["fundingRate"])
         except (KeyError, TypeError, ValueError):
             continue
-        if lower_ms <= ft_ms <= upper_ms:
-            fr_sum += fv
-            cnt += 1
+        if ft_ms > upper_ms:
+            continue
+        for h in windows:
+            if ft_ms >= lowers[h]:
+                sums[h] += fv
+                cnts[h] += 1
 
-    return float(fr_sum) if cnt > 0 else None
+    return {h: (float(sums[h]) if cnts[h] > 0 else None) for h in windows}
+
+
+def fetch_recent_funding_sum_binance(
+    symbol: str,
+    lookback_hours: int = cfg.FR_LOOKBACK_HOURS,
+    limit: int = cfg.FR_FETCH_LIMIT,
+    cutoff_ts_sec: Optional[int] = None,
+    timeout: float = 10.0,
+    retries: int = 3,
+) -> Optional[float]:
+    """Fetch strictly settled Funding Rate events within the trailing `lookback_hours` window and return their sum.
+
+    Handles both 8h-interval and 4h-interval contracts accurately by filtering on timestamp window.
+    Returns None safely on network/HTTP error so strategy falls back gracefully.
+    """
+    h = int(lookback_hours)
+    res = fetch_recent_funding_sums_binance(
+        symbol=symbol,
+        lookback_hours_list=(h,),
+        limit=limit,
+        cutoff_ts_sec=cutoff_ts_sec,
+        timeout=timeout,
+        retries=retries,
+    )
+    return res.get(h)
+
+
+def fetch_btc_return_binance(
+    symbol: str = cfg.PLAN3_BTC_SYMBOL,
+    lookback_hours: int = cfg.PLAN3_BTC_LOOKBACK_HOURS,
+    timeout: float = 12.0,
+    retries: int = 3,
+) -> Optional[float]:
+    """Fetch strictly closed BTC 1h candles and return causal `lookback_hours` simple return (None on error)."""
+    h = max(1, int(lookback_hours))
+    df = fetch_closed_1h_orderflow_binance(symbol, limit=h + 24, timeout=timeout, retries=retries)
+    if df.empty or len(df) < h + 1:
+        return None
+    try:
+        c0 = float(df["close"].iloc[-1 - h])
+        c1 = float(df["close"].iloc[-1])
+        if c0 > 0.0 and c1 > 0.0:
+            return float((c1 / c0) - 1.0)
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+    return None
 
 
 def _fetch_one_symbol(
@@ -169,9 +219,18 @@ def _fetch_one_symbol(
     if include_fr:
         # Strict causal cutoff: closed timestamp of latest 1h bar (ts_utc + 3600)
         cutoff_sec = int(df["ts_utc"].iloc[-1]) + 3600
-        fr_val = fetch_recent_funding_sum_binance(su, lookback_hours=fr_hours, cutoff_ts_sec=cutoff_sec)
+        h_main = int(fr_hours)
+        fr_map = fetch_recent_funding_sums_binance(
+            su,
+            lookback_hours_list=(h_main, 24) if h_main != 24 else (24,),
+            cutoff_ts_sec=cutoff_sec,
+        )
+        fr_val = fr_map.get(h_main)
         if fr_val is not None:
             df.attrs["fr_sum_168h"] = float(fr_val)
+        fr_24 = fr_map.get(24)
+        if fr_24 is not None:
+            df.attrs["fr_sum_24h"] = float(fr_24)
     return su, df
 
 

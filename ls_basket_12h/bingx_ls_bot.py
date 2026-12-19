@@ -28,9 +28,11 @@ if hasattr(sys.stdout, "reconfigure"):
 import ls_config as cfg
 from bingx_ls_api import BingXLSAPI, compute_qty_for_notional
 from discord_notifier import LSDiscordNotifier
-from ls_data import fetch_universe_1h_orderflow
+from ls_data import fetch_btc_return_binance, fetch_universe_1h_orderflow
 from ls_strategy import (
     compute_effective_basket_sizing,
+    compute_plan3_market_inputs,
+    compute_plan3_side_leverage,
     compute_symbol_features,
     compute_vol_target_side_leverage,
     plan_rebalance_actions,
@@ -161,6 +163,7 @@ class BingXLSBot:
         state_path: Path = cfg.STATE_PATH,
         trades_path: Path = cfg.TRADES_HISTORY_PATH,
         heartbeat_path: Path = cfg.HEARTBEAT_PATH,
+        sizing_mode: Optional[str] = None,
     ) -> None:
         self.mode = "live" if (mode == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
         self.is_air = bool(is_air)
@@ -168,6 +171,7 @@ class BingXLSBot:
         self.state_path = state_path
         self.trades_path = trades_path
         self.heartbeat_path = heartbeat_path
+        self._sizing_mode_override: Optional[str] = self._normalize_sizing_mode(sizing_mode) if sizing_mode else None
 
         self.api = BingXLSAPI(mode=self.mode, is_air=(self.is_air or self.dry_run))
         mode_tag = "AIR" if self.is_air else ("DRY" if self.dry_run else ("LIVE" if self.mode == "live" else "DEMO"))
@@ -178,6 +182,18 @@ class BingXLSBot:
         self.trades_history: List[Dict[str, Any]] = _load_json(self.trades_path, [])
         if not isinstance(self.trades_history, list):
             self.trades_history = []
+
+    @staticmethod
+    def _normalize_sizing_mode(raw_mode: Optional[str]) -> str:
+        val = str(raw_mode or "VT25").strip().upper()
+        if val in ("PLAN3", "PLAN3_EDGE", "EDGE", "P3"):
+            return "PLAN3_EDGE"
+        return "VT25"
+
+    def _resolve_sizing_mode(self) -> str:
+        if self._sizing_mode_override:
+            return self._sizing_mode_override
+        return self._normalize_sizing_mode(getattr(cfg, "SIZING_MODE", "VT25"))
 
     def _load_state(self) -> Dict[str, Any]:
         default_state = {
@@ -614,38 +630,106 @@ class BingXLSBot:
             slot_hist.append(round(float(slot_base_ret), 6))
             slot_hist = slot_hist[-max(int(cfg.VOL_TARGET_LOOKBACK_SLOTS) * 2, 60):]
 
-        side_lev, realized_vol = compute_vol_target_side_leverage(slot_hist)
-        sizing = compute_effective_basket_sizing(
-            equity_usdt=sizing_equity,
-            side_leverage=side_lev,
-            max_top_k=cfg.TOP_K,
-            hyst_exit_k=cfg.HYST_EXIT_K,
-            min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
-            n_valid=len(features),
-        )
-        eff_side_notional = float(sizing["side_notional_usdt"])
-        eff_top_k = int(sizing["top_k"])
-        eff_exit_k = int(sizing["hyst_exit_k"])
-        self.state["current_side_lev"] = side_lev
-        self.state["realized_ann_vol"] = realized_vol
-
         cur_longs = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "LONG"]
         cur_shorts = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "SHORT"]
+        min_valid_req = min(cfg.MIN_VALID_SYMBOLS, max(10, len(universe_pool) // 2))
 
-        sel = select_rebalance_targets(
-            features=features,
-            current_long_syms=cur_longs,
-            current_short_syms=cur_shorts,
-            top_k=eff_top_k,
-            hyst_exit_k=eff_exit_k,
-            side_notional=eff_side_notional,
-            min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
-            min_valid_symbols=min(cfg.MIN_VALID_SYMBOLS, max(10, len(universe_pool) // 2)),
-        )
-        if not sel.get("ready"):
-            self._write_heartbeat(f"SKIP:{sel.get('reason')}")
-            self.notifier.send(f"⚠️ リバランス見送り: {sel.get('reason')}", force_send=True)
-            return {"executed": False, "reason": sel.get("reason")}
+        eff_sizing_mode = self._resolve_sizing_mode()
+        realized_vol: Optional[float] = None
+        plan3_meta: Optional[Dict[str, Any]] = None
+
+        if eff_sizing_mode == "PLAN3_EDGE":
+            # Match Colab Cell 9 SSoT order: select preliminary 6L+6S basket -> evaluate short-basket FR24 & BTC14d -> size
+            pre_sel = select_rebalance_targets(
+                features=features,
+                current_long_syms=cur_longs,
+                current_short_syms=cur_shorts,
+                top_k=cfg.TOP_K,
+                hyst_exit_k=cfg.HYST_EXIT_K,
+                side_notional=cfg.SIDE_NOTIONAL_USDT,
+                min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
+                min_valid_symbols=min_valid_req,
+            )
+            if not pre_sel.get("ready"):
+                self._write_heartbeat(f"SKIP:{pre_sel.get('reason')}")
+                self.notifier.send(f"⚠️ リバランス見送り: {pre_sel.get('reason')}", force_send=True)
+                return {"executed": False, "reason": pre_sel.get("reason")}
+
+            btc_ret_336h = fetch_btc_return_binance(
+                symbol=cfg.PLAN3_BTC_SYMBOL,
+                lookback_hours=cfg.PLAN3_BTC_LOOKBACK_HOURS,
+            )
+            xs_med_ret_24h, fr_short_min_24h = compute_plan3_market_inputs(
+                features=features,
+                short_syms=list(pre_sel["short_targets"].keys()),
+            )
+            side_lev, plan3_meta = compute_plan3_side_leverage(
+                slot_base_returns=slot_hist,
+                btc_ret_336h=btc_ret_336h,
+                xs_med_ret_24h=xs_med_ret_24h,
+                fr_short_min_24h=fr_short_min_24h,
+            )
+            sizing = compute_effective_basket_sizing(
+                equity_usdt=sizing_equity,
+                side_leverage=side_lev,
+                max_top_k=cfg.TOP_K,
+                hyst_exit_k=cfg.HYST_EXIT_K,
+                min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
+                n_valid=len(features),
+            )
+            eff_side_notional = float(sizing["side_notional_usdt"])
+            eff_top_k = int(sizing["top_k"])
+            eff_exit_k = int(sizing["hyst_exit_k"])
+            self.state["sizing_mode"] = eff_sizing_mode
+            self.state["current_side_lev"] = side_lev
+            self.state["realized_ann_vol"] = None
+            self.state["plan3_sizing_meta"] = plan3_meta
+
+            sel = select_rebalance_targets(
+                features=features,
+                current_long_syms=cur_longs,
+                current_short_syms=cur_shorts,
+                top_k=eff_top_k,
+                hyst_exit_k=eff_exit_k,
+                side_notional=eff_side_notional,
+                min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
+                min_valid_symbols=min_valid_req,
+            )
+            if not sel.get("ready"):
+                self._write_heartbeat(f"SKIP:{sel.get('reason')}")
+                self.notifier.send(f"⚠️ リバランス見送り: {sel.get('reason')}", force_send=True)
+                return {"executed": False, "reason": sel.get("reason")}
+        else:
+            side_lev, realized_vol = compute_vol_target_side_leverage(slot_hist)
+            sizing = compute_effective_basket_sizing(
+                equity_usdt=sizing_equity,
+                side_leverage=side_lev,
+                max_top_k=cfg.TOP_K,
+                hyst_exit_k=cfg.HYST_EXIT_K,
+                min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
+                n_valid=len(features),
+            )
+            eff_side_notional = float(sizing["side_notional_usdt"])
+            eff_top_k = int(sizing["top_k"])
+            eff_exit_k = int(sizing["hyst_exit_k"])
+            self.state["sizing_mode"] = "VT25"
+            self.state["current_side_lev"] = side_lev
+            self.state["realized_ann_vol"] = realized_vol
+
+            sel = select_rebalance_targets(
+                features=features,
+                current_long_syms=cur_longs,
+                current_short_syms=cur_shorts,
+                top_k=eff_top_k,
+                hyst_exit_k=eff_exit_k,
+                side_notional=eff_side_notional,
+                min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
+                min_valid_symbols=min_valid_req,
+            )
+            if not sel.get("ready"):
+                self._write_heartbeat(f"SKIP:{sel.get('reason')}")
+                self.notifier.send(f"⚠️ リバランス見送り: {sel.get('reason')}", force_send=True)
+                return {"executed": False, "reason": sel.get("reason")}
 
         plan = plan_rebalance_actions(
             current_positions=owned_pos,
@@ -659,15 +743,27 @@ class BingXLSBot:
         l_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["long_targets"].items())
         s_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["short_targets"].items())
         lock_str = ", ".join(sorted(locked_syms)) if locked_syms else "なし"
-        vt_str = f"{side_lev:.2f}x (年率ボラ {realized_vol*100:.1f}%)" if realized_vol is not None else f"{side_lev:.2f}x (ウォームアップ {len(slot_hist)}/{cfg.VOL_TARGET_MIN_SLOTS})"
+        if eff_sizing_mode == "PLAN3_EDGE" and plan3_meta is not None:
+            b_pct = f"{plan3_meta['btc_ret_336h']*100:+.1f}%" if plan3_meta.get("btc_ret_336h") is not None else "N/A"
+            sh_lbl = f"{plan3_meta['sh28']:+.2f}" if plan3_meta.get("sh28") is not None else f"WU {plan3_meta['sh_slots']}/{cfg.PLAN3_SH_MIN_SLOTS}"
+            sizing_tag = "PLAN3"
+            vt_str = (
+                f"{side_lev:.2f}x ("
+                f"BTC14d {b_pct}->{plan3_meta['btc_mult']:.2f}x, "
+                f"Sqz {plan3_meta['sqz_mult']:.2f}x, "
+                f"Sh28 {sh_lbl}->{plan3_meta['sh_mult']:.2f}x)"
+            )
+        else:
+            sizing_tag = "VT25"
+            vt_str = f"{side_lev:.2f}x (年率ボラ {realized_vol*100:.1f}%)" if realized_vol is not None else f"{side_lev:.2f}x (ウォームアップ {len(slot_hist)}/{cfg.VOL_TARGET_MIN_SLOTS})"
 
         if self.dry_run:
-            print(f"[DRY-RUN] Strategy={cfg.STRATEGY_NAME} | Slot={slot_id} | Valid={sel['valid_symbols']}/{len(universe_pool)} | FR充足={fr_cov_pct:.0f}% | F7排他={lock_str}")
-            print(f"  Equity=${mtm_equity:.2f} | VT25={vt_str} | SideNotional=${eff_side_notional:.1f} ({eff_top_k}L+{eff_top_k}S)")
+            print(f"[DRY-RUN] Strategy={cfg.STRATEGY_NAME} | Sizing={sizing_tag} | Slot={slot_id} | Valid={sel['valid_symbols']}/{len(universe_pool)} | FR充足={fr_cov_pct:.0f}% | F7排他={lock_str}")
+            print(f"  Equity=${mtm_equity:.2f} | {sizing_tag}={vt_str} | SideNotional=${eff_side_notional:.1f} ({eff_top_k}L+{eff_top_k}S)")
             print(f"  LONG  ({len(sel['long_targets'])}枠): {l_str}")
             print(f"  SHORT ({len(sel['short_targets'])}枠): {s_str}")
             print(f"  Actions: close={len(plan['closes'])}, open={len(plan['opens'])}, resize={len(plan['resizes'])}, hold={len(plan['holds'])}")
-            return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms), "sizing": sizing}
+            return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms), "sizing": sizing, "sizing_mode": eff_sizing_mode, "plan3_meta": plan3_meta}
 
         # 3) Execute Phase 1: CLOSE removed/flipped legs first (Parallel PostOnly Maker Chase -> Market fallback)
         exec_started_ts = time.time()
@@ -1000,7 +1096,7 @@ class BingXLSBot:
         w_lbl = "等金額1/K" if str(getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).upper() == "EQUAL" else "逆ボラ"
         msg_lines = [
             f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | 卒業進捗 `{grad_done}/{grad_tgt}` | F7排他: {lock_str})",
-            f"- **資金/VT25**: 基準残高 `${sizing_equity:.2f}`{'(実口座連動)' if live_equity is not None else ''} | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S` / {w_lbl})",
+            f"- **資金/{sizing_tag}**: 基準残高 `${sizing_equity:.2f}`{'(実口座連動)' if live_equity is not None else ''} | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S` / {w_lbl})",
             f"- **LONG ({len(sel['long_targets'])}枠)**: {l_str}",
             f"- **SHORT ({len(sel['short_targets'])}枠)**: {s_str}",
             f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
@@ -1188,8 +1284,13 @@ class BingXLSBot:
         w_lbl = "完全等金額(1/K)" if str(getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).upper() == "EQUAL" else "逆ボラ加重"
         cap_val = float(getattr(cfg, "LIVE_EQUITY_CAP_USDT", 0.0) or 0.0)
         cap_lbl = f" / 本番上限`${cap_val:.0f}`" if cap_val > 0.0 else ""
+        eff_sm = self._resolve_sizing_mode()
+        if eff_sm == "PLAN3_EDGE":
+            sm_lbl = f"PLAN3_EDGE (`{cfg.PLAN3_MIN_SIDE_LEV:.2f}x〜{cfg.PLAN3_MAX_SIDE_LEV:.2f}x`, base `{cfg.PLAN3_BASE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`)"
+        else:
+            sm_lbl = f"VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`)"
         self.notifier.send(
-            f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 配分: `{w_lbl}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}`{cap_lbl} + VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`) | "
+            f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 配分: `{w_lbl}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}`{cap_lbl} + {sm_lbl} | "
             f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `{exec_lbl}` | リバランス: `{utc_lbl} UTC` (`{jst_lbl} JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )
@@ -1216,8 +1317,14 @@ async def _async_main() -> None:
     once = ("--once" in sys.argv) or dry_run
     force = "--force-rebalance" in sys.argv
     hourly_only = "--hourly-report" in sys.argv
+    sizing_mode_arg: Optional[str] = None
+    for idx_a, arg in enumerate(sys.argv[1:], start=1):
+        if arg.startswith("--sizing-mode="):
+            sizing_mode_arg = arg.split("=", 1)[1].strip()
+        elif arg == "--sizing-mode" and idx_a + 1 < len(sys.argv):
+            sizing_mode_arg = sys.argv[idx_a + 1].strip()
 
-    bot = BingXLSBot(mode=mode, is_air=is_air, dry_run=dry_run)
+    bot = BingXLSBot(mode=mode, is_air=is_air, dry_run=dry_run, sizing_mode=sizing_mode_arg)
     if hourly_only:
         await bot.maybe_send_hourly_status_report(force=True)
     elif once:

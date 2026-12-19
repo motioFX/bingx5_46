@@ -10,7 +10,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -1384,6 +1384,183 @@ class TestBingXLSBot(unittest.TestCase):
         }
         res_bad = evaluate_graduation_gates(state_bad, parsed, income_summary={"insurance_clear_count": 0})
         self.assertEqual(res_bad["gate3_sizing_and_isolation"]["status"], "FAIL")
+
+    def test_plan3_default_vt25_invariants_and_zero_extra_btc_fetch(self) -> None:
+        """2-week graduation test protection: default SIZING_MODE MUST stay VT25 and NEVER call BTC fetch."""
+        self.assertEqual(cfg.SIZING_MODE, "VT25")
+        self.assertFalse(cfg.ALLOW_LIVE_TRADING)
+
+        ohlcv_map = _make_synthetic_universe(n_syms=30, n_bars=750)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            bot = BingXLSBot(
+                mode="demo",
+                is_air=True,
+                dry_run=True,
+                state_path=td / "state.json",
+                trades_path=td / "trades.json",
+                heartbeat_path=td / "hb.json",
+            )
+            self.assertEqual(bot._resolve_sizing_mode(), "VT25")
+            btc_mock = MagicMock(side_effect=AssertionError("BTC fetch must NOT run in default VT25 mode"))
+            with (
+                patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=ohlcv_map),
+                patch("bingx_ls_bot.fetch_btc_return_binance", btc_mock),
+                patch.object(cfg, "BOT1_STATE_PATH", td / "bot1_state.json"),
+                patch.object(cfg, "BOT1_HEARTBEAT_PATH", td / "bot1_hb.json"),
+            ):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["sizing_mode"], "VT25")
+            self.assertIsNone(res["plan3_meta"])
+            btc_mock.assert_not_called()
+
+    def test_plan3_math_boundary_monotonicity_and_fail_safe(self) -> None:
+        """Verify Plan3 exact math, [0.35, 1.15] bounds, monotonicity, and NaN/None/warmup fail-safe."""
+        from ls_strategy import compute_plan3_side_leverage
+
+        # 1) All neutral/missing -> base_lev = 0.78
+        lev_wu, meta_wu = compute_plan3_side_leverage([], btc_ret_336h=None, xs_med_ret_24h=None, fr_short_min_24h=None)
+        self.assertAlmostEqual(lev_wu, 0.78, places=4)
+        self.assertAlmostEqual(meta_wu["btc_mult"], 1.0, places=4)
+        self.assertAlmostEqual(meta_wu["sqz_mult"], 1.0, places=4)
+        self.assertAlmostEqual(meta_wu["sh_mult"], 1.0, places=4)
+        self.assertIsNone(meta_wu["sh28"])
+
+        # 2) NaN & std==0 safety
+        lev_nan, meta_nan = compute_plan3_side_leverage(
+            [0.01] * 28,
+            btc_ret_336h=float("nan"),
+            xs_med_ret_24h=float("nan"),
+            fr_short_min_24h=float("nan"),
+        )
+        self.assertAlmostEqual(lev_nan, 0.78, places=4)
+        self.assertEqual(meta_nan["sh_mult"], 1.0)
+
+        # 3) Exact boundary points
+        # BTC = +10% -> 1.30x, no squeeze -> 1.0x, strong Sharpe (>=+4) -> 1.25x => 0.78*1.30*1.25 = 1.2675 -> clipped 1.15
+        strong_rets = [0.02 + (0.002 if i % 2 == 0 else -0.002) for i in range(28)]
+        lev_hi, meta_hi = compute_plan3_side_leverage(strong_rets, btc_ret_336h=0.10, xs_med_ret_24h=0.0, fr_short_min_24h=0.0005)
+        self.assertAlmostEqual(meta_hi["btc_mult"], 1.30, places=4)
+        self.assertAlmostEqual(meta_hi["sqz_mult"], 1.00, places=4)
+        self.assertAlmostEqual(meta_hi["sh_mult"], 1.25, places=4)
+        self.assertAlmostEqual(lev_hi, 1.15, places=4)
+
+        # BTC = -10% -> 0.45x, max squeeze (r24=+8% & fr=-0.50%) -> floor 0.50x, weak Sharpe (<=-2) -> 0.70x => clipped 0.35
+        weak_rets = [-0.02 + (0.002 if i % 2 == 0 else -0.002) for i in range(28)]
+        lev_lo, meta_lo = compute_plan3_side_leverage(weak_rets, btc_ret_336h=-0.10, xs_med_ret_24h=0.08, fr_short_min_24h=-0.0050)
+        self.assertAlmostEqual(meta_lo["btc_mult"], 0.45, places=4)
+        self.assertAlmostEqual(meta_lo["sqz_mult"], 0.50, places=4)
+        self.assertAlmostEqual(meta_lo["sh_mult"], 0.70, places=4)
+        self.assertAlmostEqual(lev_lo, 0.35, places=4)
+
+        # 4) Monotonicity across BTC 14d, 24h alt pump, and short min 24h FR
+        prev = 0.0
+        for r_btc in [-0.20, -0.10, -0.05, 0.0, 0.05, 0.10, 0.25]:
+            lv, _ = compute_plan3_side_leverage([], btc_ret_336h=r_btc, xs_med_ret_24h=0.0, fr_short_min_24h=0.0)
+            self.assertGreaterEqual(lv, prev)
+            self.assertGreaterEqual(lv, cfg.PLAN3_MIN_SIDE_LEV)
+            self.assertLessEqual(lv, cfg.PLAN3_MAX_SIDE_LEV)
+            prev = lv
+
+        prev_sq = 2.0
+        for r24 in [0.0, 0.02, 0.05, 0.08, 0.15]:
+            lv, _ = compute_plan3_side_leverage([], btc_ret_336h=0.05, xs_med_ret_24h=r24, fr_short_min_24h=0.0)
+            self.assertLessEqual(lv, prev_sq)
+            prev_sq = lv
+
+        prev_fr = 2.0
+        for fr24 in [0.001, -0.0010, -0.0030, -0.0050, -0.0200]:
+            lv, _ = compute_plan3_side_leverage([], btc_ret_336h=0.05, xs_med_ret_24h=0.0, fr_short_min_24h=fr24)
+            self.assertLessEqual(lv, prev_fr)
+            prev_fr = lv
+
+    def test_plan3_single_api_dual_window_fr_and_features_24h(self) -> None:
+        """Verify 168h & 24h FR aggregation from a single Binance FR call + 24h feature extraction."""
+        import ls_data
+        from ls_strategy import compute_plan3_market_inputs
+
+        cutoff_sec = 1_760_000_000
+        cutoff_ms = cutoff_sec * 1000
+        fake_events = [
+            {"fundingTime": cutoff_ms - 8 * 3_600_000, "fundingRate": "-0.0015"},     # inside 24h & 168h
+            {"fundingTime": cutoff_ms - 16 * 3_600_000, "fundingRate": "-0.0010"},    # inside 24h & 168h
+            {"fundingTime": cutoff_ms - 48 * 3_600_000, "fundingRate": "0.0005"},     # inside 168h only
+            {"fundingTime": cutoff_ms - 200 * 3_600_000, "fundingRate": "0.0999"},    # outside 168h (ignored)
+            {"fundingTime": cutoff_ms + 3_600_000, "fundingRate": "-0.5000"},         # future (MUST be ignored!)
+        ]
+
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(fake_events).encode("utf-8")
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp()) as m_open:
+            res = ls_data.fetch_recent_funding_sums_binance("MEME-USDT", (168, 24), cutoff_ts_sec=cutoff_sec)
+        self.assertEqual(m_open.call_count, 1)
+        self.assertAlmostEqual(res[24], -0.0025, places=6)
+        self.assertAlmostEqual(res[168], -0.0020, places=6)
+
+        ohlcv_map = _make_synthetic_universe(n_syms=20, n_bars=750)
+        for idx, (s, df) in enumerate(sorted(ohlcv_map.items())):
+            df.attrs["fr_sum_24h"] = -0.0040 if idx == 0 else 0.0002
+        feats = compute_symbol_features(ohlcv_map)
+        self.assertIn("ret_24h", next(iter(feats.values())))
+        self.assertIn("fr_sum_24h", next(iter(feats.values())))
+        xs_med, fr_min = compute_plan3_market_inputs(feats, [sorted(feats.keys())[0], sorted(feats.keys())[1]])
+        self.assertIsNotNone(xs_med)
+        self.assertAlmostEqual(fr_min, -0.0040, places=6)
+
+    def test_plan3_bot_end_to_end_rebalance_and_telemetry(self) -> None:
+        """Explicit PLAN3_EDGE mode scales leverage UP in risk-on and DOWN in BTC crash + squeeze."""
+        ohlcv_map = _make_synthetic_universe(n_syms=30, n_bars=750)
+        for s, df in ohlcv_map.items():
+            df.attrs["fr_sum_24h"] = 0.0002
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            bot = BingXLSBot(
+                mode="demo",
+                is_air=True,
+                dry_run=False,
+                state_path=td / "state.json",
+                trades_path=td / "trades.json",
+                heartbeat_path=td / "hb.json",
+                sizing_mode="PLAN3_EDGE",
+            )
+            bot.state["slot_base_returns"] = [0.015 + (0.002 if i % 2 == 0 else -0.002) for i in range(28)]
+            sent_msgs: List[str] = []
+            bot.notifier.send = lambda msg, **kw: (sent_msgs.append(msg), True)[1]  # type: ignore[method-assign]
+
+            # Risk-ON (BTC +10%, no squeeze, strong Sh28) -> clipped max 1.15x
+            with (
+                patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=ohlcv_map),
+                patch("bingx_ls_bot.fetch_btc_return_binance", return_value=0.10),
+                patch.object(cfg, "BOT1_STATE_PATH", td / "bot1_state.json"),
+                patch.object(cfg, "BOT1_HEARTBEAT_PATH", td / "bot1_hb.json"),
+            ):
+                r_on = asyncio.run(bot.run_rebalance_cycle(force=True))
+            self.assertTrue(r_on["executed"])
+            self.assertEqual(bot.state["sizing_mode"], "PLAN3_EDGE")
+            self.assertAlmostEqual(bot.state["current_side_lev"], 1.15, places=2)
+            self.assertTrue(any("資金/PLAN3" in m and "BTC14d +10.0%" in m for m in sent_msgs))
+
+            # Risk-OFF + Squeeze (BTC -12%, deep negative FR on shorts, weak Sh28) -> floor 0.35x
+            for s, df in ohlcv_map.items():
+                df.attrs["fr_sum_24h"] = -0.0060
+            bot.state["slot_base_returns"] = [-0.015 + (0.002 if i % 2 == 0 else -0.002) for i in range(28)]
+            bot.state["last_rebalance_slot"] = "2020-01-01T05"
+            with (
+                patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=ohlcv_map),
+                patch("bingx_ls_bot.fetch_btc_return_binance", return_value=-0.12),
+                patch.object(cfg, "BOT1_STATE_PATH", td / "bot1_state.json"),
+                patch.object(cfg, "BOT1_HEARTBEAT_PATH", td / "bot1_hb.json"),
+            ):
+                r_off = asyncio.run(bot.run_rebalance_cycle(force=True))
+            self.assertTrue(r_off["executed"])
+            self.assertAlmostEqual(bot.state["current_side_lev"], 0.35, places=2)
+            self.assertLess(r_off["side_notional"], r_on["side_notional"] * 0.5)
 
 
 if __name__ == "__main__":
