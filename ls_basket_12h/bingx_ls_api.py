@@ -43,6 +43,27 @@ def quantize_decimal_ceil(value: float, precision: int) -> float:
     return float(Decimal(str(value)).quantize(step, rounding=ROUND_CEILING))
 
 
+def quantize_price_to_tick(
+    price: float,
+    tick_size: float = 0.0,
+    price_precision: int = 4,
+) -> float:
+    """Quantize price strictly to exchange tickSize when available, else 10**(-price_precision)."""
+    px = float(price or 0.0)
+    if px <= 0.0:
+        return 0.0
+    ts = float(tick_size or 0.0)
+    if ts > 0.0:
+        d_px = Decimal(str(px))
+        d_ts = Decimal(str(ts))
+        steps = (d_px / d_ts).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if steps <= 0:
+            steps = Decimal("1")
+        q = float(steps * d_ts)
+        return quantize_decimal(q, max(int(price_precision), max(0, -d_ts.as_tuple().exponent)))
+    return quantize_decimal(max(10.0 ** (-int(price_precision)), px), int(price_precision))
+
+
 def _calc_slippage_bps(fill_price: float, ref_price: float, order_side: str) -> float:
     """Execution cost vs reference price in bps (positive = adverse slippage, negative = price improvement)."""
     if fill_price <= 0.0 or ref_price <= 0.0:
@@ -97,6 +118,30 @@ class BingXLSAPI:
         self._tradable_cache_ts: float = 0.0
         self._leverage_configured: set[str] = set()
         self._margin_configured: set[str] = set()
+        self._http_session: Optional[aiohttp.ClientSession] = None
+        self._http_session_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        """Return a reusable aiohttp.ClientSession bound to the current running event loop."""
+        cur_loop = asyncio.get_running_loop()
+        if (
+            self._http_session is None
+            or self._http_session.closed
+            or self._http_session_loop is not cur_loop
+        ):
+            self._http_session = aiohttp.ClientSession()
+            self._http_session_loop = cur_loop
+        return self._http_session
+
+    async def close(self) -> None:
+        """Close the reusable HTTP session cleanly."""
+        if self._http_session is not None and not self._http_session.closed:
+            try:
+                await self._http_session.close()
+            except Exception:
+                pass
+        self._http_session = None
+        self._http_session_loop = None
 
     def _is_live_trade_blocked(self, base_url: str, endpoint: str) -> bool:
         is_trade = "/openApi/swap/v2/trade/" in endpoint
@@ -138,10 +183,10 @@ class BingXLSAPI:
                 url = f"{target_base}{endpoint}" + (f"?{query_str}" if query_str else "")
 
             try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.request(method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                        data = await resp.json(content_type=None)
-                        last_res = data if isinstance(data, dict) else {"code": -1, "msg": str(data)}
+                session = await self._get_session()
+                async with session.request(method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    data = await resp.json(content_type=None)
+                    last_res = data if isinstance(data, dict) else {"code": -1, "msg": str(data)}
             except Exception as exc:
                 last_res = {"code": -1, "msg": str(exc)}
 
@@ -168,9 +213,18 @@ class BingXLSAPI:
                     sym = str(c.get("symbol", "")).upper()
                     if not sym:
                         continue
+                    p_prec = float(c.get("pricePrecision", 4))
+                    raw_tick = c.get("tickSize") or c.get("priceStep") or c.get("minPrice") or 0.0
+                    try:
+                        tick_sz = float(raw_tick)
+                    except (TypeError, ValueError):
+                        tick_sz = 0.0
+                    if tick_sz <= 0.0:
+                        tick_sz = 10.0 ** (-int(p_prec))
                     parsed[sym] = {
                         "qty_precision": float(c.get("quantityPrecision", 2)),
-                        "price_precision": float(c.get("pricePrecision", 4)),
+                        "price_precision": p_prec,
+                        "tick_size": tick_sz,
                         "min_qty": float(c.get("tradeMinQuantity", 0.0)),
                         "min_usdt": float(c.get("tradeMinUSDT", 5.0)),
                     }
@@ -183,7 +237,10 @@ class BingXLSAPI:
 
     def get_spec(self, symbol: str) -> Dict[str, float]:
         specs = self.fetch_all_contract_specs()
-        return specs.get(symbol.upper(), {"qty_precision": 2.0, "price_precision": 4.0, "min_qty": 0.0, "min_usdt": 5.0})
+        return specs.get(
+            symbol.upper(),
+            {"qty_precision": 2.0, "price_precision": 4.0, "tick_size": 0.0001, "min_qty": 0.0, "min_usdt": 5.0},
+        )
 
     def fetch_tradable_symbols(self, force: bool = False) -> set[str]:
         """Fetch active (status==1) tradable symbols on the actual execution endpoint (VST Demo or Live).
@@ -229,6 +286,76 @@ class BingXLSAPI:
         except Exception as exc:
             print(f"[BingX LS API] bookTicker error ({symbol}): {exc}")
         return None, None
+
+    async def fetch_book_ticker_async(self, symbol: str) -> Tuple[Optional[float], Optional[float]]:
+        """Non-blocking production bookTicker fetch using the persistent aiohttp session."""
+        if "fetch_book_ticker" in self.__dict__:
+            return self.fetch_book_ticker(symbol)
+        try:
+            session = await self._get_session()
+            url = f"{self.public_url}/openApi/swap/v2/quote/bookTicker"
+            async with session.get(
+                url,
+                params={"symbol": symbol.upper()},
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                data = await resp.json(content_type=None)
+            if isinstance(data, dict) and data.get("code") == 0:
+                t = data.get("data", {})
+                if isinstance(t, dict) and "book_ticker" in t:
+                    t = t["book_ticker"]
+                bid = float(t.get("bid_price") or t.get("bidPrice") or 0.0) or None
+                ask = float(t.get("ask_price") or t.get("askPrice") or 0.0) or None
+                return bid, ask
+        except Exception as exc:
+            print(f"[BingX LS API] async bookTicker error ({symbol}): {exc}")
+        return None, None
+
+    async def fetch_bingx_funding_rates_async(self) -> Dict[str, float]:
+        """Fetch latest BingX public funding rates for cross-exchange FR divergence monitoring."""
+        try:
+            session = await self._get_session()
+            url = f"{self.public_url}/openApi/swap/v2/quote/premiumIndex"
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                data = await resp.json(content_type=None)
+            if isinstance(data, dict) and data.get("code") == 0:
+                rows = data.get("data") or []
+                if isinstance(rows, dict):
+                    rows = [rows]
+                out: Dict[str, float] = {}
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    sym = str(r.get("symbol") or "").upper()
+                    fr_raw = r.get("lastFundingRate")
+                    if sym and fr_raw is not None:
+                        try:
+                            out[sym] = float(fr_raw)
+                        except (TypeError, ValueError):
+                            pass
+                return out
+        except Exception as exc:
+            print(f"[BingX LS API] premiumIndex fetch warning: {exc}")
+        return {}
+
+    async def get_open_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Fetch open orders (including clientOrderId) for orphan reconciliation."""
+        if self.is_air:
+            return []
+        params: Dict[str, Any] = {}
+        if symbol:
+            params["symbol"] = symbol.upper()
+        res = await self._request("GET", "/openApi/swap/v2/trade/openOrders", params=params, signed=True)
+        if res.get("code") != 0:
+            return []
+        raw = res.get("data")
+        if isinstance(raw, dict):
+            rows = raw.get("orders") or []
+        elif isinstance(raw, list):
+            rows = raw
+        else:
+            rows = []
+        return [r for r in rows if isinstance(r, dict)]
 
     # -------------------- Account & Execution (VST Demo / Live) --------------------
 
@@ -383,8 +510,11 @@ class BingXLSAPI:
         if res.get("code") != 0:
             print(f"[BingX LS API] get_all_positions error: {res.get('msg')}")
             return None
+        raw_data = res.get("data")
+        if not isinstance(raw_data, list):
+            return None
         out: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for p in res.get("data", []) or []:
+        for p in raw_data:
             amt = float(p.get("positionAmt", 0.0) or 0.0)
             if abs(amt) <= 0.0:
                 continue
@@ -445,6 +575,30 @@ class BingXLSAPI:
             }
         return {"status": "UNKNOWN"}
 
+    async def _resolve_market_fill(
+        self,
+        symbol: str,
+        order_dict: Dict[str, Any],
+        fallback_price: float,
+        fallback_qty: float,
+    ) -> Tuple[float, float]:
+        """Resolve real MARKET fill avgPrice & executedQty; re-query order status if avgPrice <= 0."""
+        avg_px = float(order_dict.get("avgPrice") or 0.0)
+        exec_qty = float(order_dict.get("executedQty") or 0.0)
+        oid = str(order_dict.get("orderId") or "").strip()
+        if avg_px <= 0.0 and oid and (not self.is_air):
+            for _ in range(2):
+                st = await self.get_order_status(symbol, oid)
+                q_px = float(st.get("avg_price") or 0.0)
+                q_qty = float(st.get("executed_qty") or 0.0)
+                if q_px > 0.0:
+                    avg_px = q_px
+                    if q_qty > 0.0:
+                        exec_qty = q_qty
+                    break
+                await asyncio.sleep(0.25)
+        return (avg_px if avg_px > 0.0 else float(fallback_price)), (exec_qty if exec_qty > 0.0 else float(fallback_qty))
+
     async def place_entry_order(
         self,
         symbol: str,
@@ -452,6 +606,7 @@ class BingXLSAPI:
         qty: float,
         ref_price: float,
         market_fallback: bool = True,
+        client_order_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Place PostOnly Maker entry (3-tick backoff) with optional Market fallback to preserve neutrality."""
         su = symbol.upper()
@@ -469,7 +624,7 @@ class BingXLSAPI:
 
         await self.ensure_leverage(su)
         await self.cancel_all_orders(su)
-        tick = 10.0 ** (-p_prec)
+        tick = float(spec.get("tick_size") or (10.0 ** (-p_prec)))
 
         # Capture pre-order leg quantity for double-fill guard before market fallback
         pre_qty: Optional[float] = None
@@ -481,27 +636,30 @@ class BingXLSAPI:
         placed_oid = ""
         mid_px = float(ref_price)
         for attempt in range(cfg.POSTONLY_MAX_RETRIES):
-            bid, ask = self.fetch_book_ticker(su)
+            bid, ask = await self.fetch_book_ticker_async(su)
             if attempt == 0 and bid and ask and bid > 0.0 and ask > 0.0:
                 mid_px = 0.5 * (bid + ask)
             base_px = (bid if pside == "LONG" else ask) or float(ref_price)
             if ref_price > 0.0 and abs(base_px - ref_price) / ref_price > 0.01:
                 base_px = float(ref_price)
             px = base_px - attempt * tick if pside == "LONG" else base_px + attempt * tick
-            px = quantize_decimal(max(tick, px), p_prec)
+            px = quantize_price_to_tick(max(tick, px), tick, p_prec)
 
+            lim_params: Dict[str, Any] = {
+                "symbol": su,
+                "side": order_side,
+                "positionSide": pside,
+                "type": "LIMIT",
+                "timeInForce": "PostOnly",
+                "price": px,
+                "quantity": q_val,
+            }
+            if client_order_id:
+                lim_params["clientOrderId"] = f"{str(client_order_id)[:33]}-L{attempt}"
             res = await self._request(
                 "POST",
                 "/openApi/swap/v2/trade/order",
-                params={
-                    "symbol": su,
-                    "side": order_side,
-                    "positionSide": pside,
-                    "type": "LIMIT",
-                    "timeInForce": "PostOnly",
-                    "price": px,
-                    "quantity": q_val,
-                },
+                params=lim_params,
                 signed=True,
             )
             if res.get("code") == 0:
@@ -619,22 +777,24 @@ class BingXLSAPI:
             return {"ok": False, "msg": "POSTONLY_UNFILLED"}
 
         fallback_qty = rem_qty if exec_qty > 0.0 else q_val
+        mkt_params: Dict[str, Any] = {
+            "symbol": su,
+            "side": order_side,
+            "positionSide": pside,
+            "type": "MARKET",
+            "quantity": fallback_qty,
+        }
+        if client_order_id:
+            mkt_params["clientOrderId"] = str(client_order_id)[:36]
         res_m = await self._request(
             "POST",
             "/openApi/swap/v2/trade/order",
-            params={
-                "symbol": su,
-                "side": order_side,
-                "positionSide": pside,
-                "type": "MARKET",
-                "quantity": fallback_qty,
-            },
+            params=mkt_params,
             signed=True,
         )
         if res_m.get("code") == 0:
             od = (res_m.get("data") or {}).get("order") or res_m.get("data") or {}
-            m_px = float(od.get("avgPrice") or ref_price)
-            m_qty = float(od.get("executedQty") or fallback_qty)
+            m_px, m_qty = await self._resolve_market_fill(su, od, float(ref_price), float(fallback_qty))
             if exec_qty > 0.0:
                 total_qty = quantize_decimal(exec_qty + m_qty, q_prec)
                 comb_px = ((eff_exec_px * exec_qty) + (m_px * m_qty)) / (exec_qty + m_qty)
@@ -688,7 +848,7 @@ class BingXLSAPI:
         last_spread = 0.0
         waited = False
         while True:
-            bid, ask = self.fetch_book_ticker(su)
+            bid, ask = await self.fetch_book_ticker_async(su)
             if bid and ask and bid > 0.0 and ask >= bid:
                 mid = 0.5 * (bid + ask)
                 sp_pct = (ask - bid) / mid if mid > 0.0 else 0.0
@@ -718,10 +878,12 @@ class BingXLSAPI:
         action: str,
         qty: float,
         ref_price: float,
+        client_order_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute OPEN or CLOSE directly at MARKET.
 
-        - Normal spread (<= MARKET_SPREAD_GUARD_PCT, >99% of cases): 0s wait, immediate MARKET.
+        - Normal spread (<= MARKET_SPREAD_GUARD_PCT, >99% of cases): 0s wait, immediate MARKET
+          (with exchange qty cap on CLOSE and avgPrice==0 re-query).
         - Abnormal spread (> MARKET_SPREAD_GUARD_PCT): place best-quote PostOnly limit while waiting
           for spread normalization (up to MARKET_SPREAD_WAIT_MAX_SECONDS), checking real exchange
           position delta before any fallback MARKET order to prevent double fills.
@@ -733,7 +895,7 @@ class BingXLSAPI:
         spec = self.get_spec(su)
         q_prec = int(spec.get("qty_precision", 2))
         p_prec = int(spec.get("price_precision", 4))
-        tick = 10.0 ** (-p_prec)
+        tick = float(spec.get("tick_size") or (10.0 ** (-p_prec)))
         tol = 0.5 * (10.0 ** (-q_prec))
         q_val = quantize_decimal(qty, q_prec)
         if q_val <= 0.0:
@@ -764,7 +926,7 @@ class BingXLSAPI:
         eff_poll = max(0.05, float(getattr(cfg, "MARKET_SPREAD_POLL_SECONDS", 3.0)))
         use_guard_limit = bool(getattr(cfg, "MARKET_SPREAD_GUARD_USE_LIMIT", True))
 
-        bid, ask = self.fetch_book_ticker(su)
+        bid, ask = await self.fetch_book_ticker_async(su)
         mid_px = float(ref_price)
         sp_pct = 0.0
         is_abnormal = False
@@ -858,7 +1020,7 @@ class BingXLSAPI:
                                 "spread_pct": round(sp_pct, 6),
                             }
 
-                    nb, na = self.fetch_book_ticker(su)
+                    nb, na = await self.fetch_book_ticker_async(su)
                     if nb and na and nb > 0.0 and na >= nb:
                         mid_px = 0.5 * (nb + na)
                         sp_pct = (na - nb) / mid_px if mid_px > 0.0 else 0.0
@@ -953,23 +1115,43 @@ class BingXLSAPI:
             else:
                 mid_px, sp_pct, _ = await self.wait_for_normal_spread(su, ref_price=float(ref_price))
 
+        else:
+            # Normal spread CLOSE: cap order quantity strictly to live exchange leg quantity
+            if act == "CLOSE":
+                live_legs = await self.get_all_positions_by_leg()
+                if live_legs is not None:
+                    live_info = live_legs.get((su, pside))
+                    live_qty = float(live_info.get("qty", 0.0)) if live_info else 0.0
+                    rem_q = quantize_decimal(min(rem_q, live_qty), q_prec)
+                    if rem_q <= 0.0:
+                        return {
+                            "ok": True,
+                            "fill_price": initial_mid,
+                            "qty": 0.0,
+                            "order_type": "ALREADY_FLAT",
+                            "slippage_bps": 0.0,
+                            "spread_pct": round(sp_pct, 6),
+                        }
+
         ref_mid = mid_px if mid_px > 0.0 else float(ref_price)
+        mkt_params: Dict[str, Any] = {
+            "symbol": su,
+            "side": order_side,
+            "positionSide": pside,
+            "type": "MARKET",
+            "quantity": rem_q,
+        }
+        if client_order_id:
+            mkt_params["clientOrderId"] = str(client_order_id)[:36]
         res = await self._request(
             "POST",
             "/openApi/swap/v2/trade/order",
-            params={
-                "symbol": su,
-                "side": order_side,
-                "positionSide": pside,
-                "type": "MARKET",
-                "quantity": rem_q,
-            },
+            params=mkt_params,
             signed=True,
         )
         if res.get("code") == 0:
             od = (res.get("data") or {}).get("order") or res.get("data") or {}
-            m_px = float(od.get("avgPrice") or ref_mid or ref_price)
-            m_qty = float(od.get("executedQty") or rem_q)
+            m_px, m_qty = await self._resolve_market_fill(su, od, float(ref_mid or ref_price), float(rem_q))
             if filled_maker_qty > 0.0:
                 avg_mk = (maker_px_sum / maker_qty_sum) if maker_qty_sum > 0.0 else initial_mid
                 tot_q = quantize_decimal(filled_maker_qty + m_qty, q_prec)
@@ -998,9 +1180,12 @@ class BingXLSAPI:
         position_side: str,
         qty: float,
         ref_price: float,
+        client_order_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Cancel open orders first (AGENTS.md rule), wait out abnormal spread if any, then close at MARKET."""
-        return await self.place_market_order_guarded(symbol, position_side, "CLOSE", qty, ref_price)
+        return await self.place_market_order_guarded(
+            symbol, position_side, "CLOSE", qty, ref_price, client_order_id=client_order_id,
+        )
 
     def _safe_best_maker_price(
         self,
@@ -1018,6 +1203,22 @@ class BingXLSAPI:
                 return float(px), float(mid)
         return float(fallback_px), float(fallback_px)
 
+    async def _safe_best_maker_price_async(
+        self,
+        symbol: str,
+        order_side: str,
+        fallback_px: float,
+    ) -> Tuple[float, float]:
+        """Async best maker quote using persistent aiohttp session (honors monkeypatched sync fetch_book_ticker)."""
+        bid, ask = await self.fetch_book_ticker_async(symbol)
+        if bid and ask and bid > 0.0 and ask > 0.0 and bid <= ask:
+            mid = 0.5 * (bid + ask)
+            spread_pct = (ask - bid) / mid if mid > 0.0 else 1.0
+            if spread_pct <= float(getattr(cfg, "POSTONLY_MAX_SPREAD_PCT", 0.02)):
+                px = bid if order_side == "BUY" else ask
+                return float(px), float(mid)
+        return float(fallback_px), float(fallback_px)
+
     async def _place_single_postonly_limit(
         self,
         symbol: str,
@@ -1026,6 +1227,7 @@ class BingXLSAPI:
         qty: float,
         base_px: float,
         spec: Dict[str, float],
+        client_order_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Submit a PostOnly LIMIT order with up to POSTONLY_MAX_RETRIES tick-backoff attempts."""
         p_prec = int(spec.get("price_precision", 4))
@@ -1033,24 +1235,31 @@ class BingXLSAPI:
         q_val = quantize_decimal(qty, q_prec)
         if q_val <= 0.0:
             return {"placed": False, "filled": False, "order_id": "", "price": 0.0, "msg": "QTY_ZERO"}
-        tick = 10.0 ** (-p_prec)
+        tick = float(spec.get("tick_size") or (10.0 ** (-p_prec)))
         last_msg = "POSTONLY_REJECTED"
         for attempt in range(max(1, int(cfg.POSTONLY_MAX_RETRIES))):
-            cur_base, _ = self._safe_best_maker_price(symbol, order_side, base_px) if attempt > 0 else (base_px, base_px)
+            cur_base, _ = (
+                await self._safe_best_maker_price_async(symbol, order_side, base_px)
+                if attempt > 0
+                else (base_px, base_px)
+            )
             raw_px = (cur_base - attempt * tick) if order_side == "BUY" else (cur_base + attempt * tick)
-            px = quantize_decimal(max(tick, raw_px), p_prec)
+            px = quantize_price_to_tick(max(tick, raw_px), tick, p_prec)
+            lim_params: Dict[str, Any] = {
+                "symbol": symbol,
+                "side": order_side,
+                "positionSide": position_side,
+                "type": "LIMIT",
+                "timeInForce": "PostOnly",
+                "price": px,
+                "quantity": q_val,
+            }
+            if client_order_id:
+                lim_params["clientOrderId"] = f"{str(client_order_id)[:33]}-L{attempt}"
             res = await self._request(
                 "POST",
                 "/openApi/swap/v2/trade/order",
-                params={
-                    "symbol": symbol,
-                    "side": order_side,
-                    "positionSide": position_side,
-                    "type": "LIMIT",
-                    "timeInForce": "PostOnly",
-                    "price": px,
-                    "quantity": q_val,
-                },
+                params=lim_params,
                 signed=True,
             )
             if res.get("code") == 0:
@@ -1146,8 +1355,9 @@ class BingXLSAPI:
                 await self.ensure_leverage(su)
             await self.cancel_all_orders(su)
 
-            best_px, mid_px = self._safe_best_maker_price(su, order_side, ref_px)
-            placed = await self._place_single_postonly_limit(su, order_side, pside, req_qty, best_px, spec)
+            best_px, mid_px = await self._safe_best_maker_price_async(su, order_side, ref_px)
+            cid = str(t.get("client_order_id") or "").strip() or None
+            placed = await self._place_single_postonly_limit(su, order_side, pside, req_qty, best_px, spec, client_order_id=cid)
             if placed.get("filled"):
                 fpx = float(placed.get("price") or best_px)
                 fqty = float(placed.get("exec_qty") or req_qty)
@@ -1167,8 +1377,9 @@ class BingXLSAPI:
                     "spec": spec,
                     "q_prec": q_prec,
                     "p_prec": p_prec,
-                    "tick": 10.0 ** (-p_prec),
+                    "tick": float(spec.get("tick_size") or (10.0 ** (-p_prec))),
                     "tol": 0.5 * (10.0 ** (-q_prec)),
+                    "client_order_id": cid,
                     "ref_px": ref_px,
                     "mid_px": mid_px,
                     "pre_qty": pre_qty,
@@ -1264,7 +1475,7 @@ class BingXLSAPI:
 
                 if (now_loop - st["last_chase_ts"]) >= eff_chase and time.time() < deadline:
                     st["last_chase_ts"] = now_loop
-                    new_best, _ = self._safe_best_maker_price(su, st["order_side"], st["last_valid_px"])
+                    new_best, _ = await self._safe_best_maker_price_async(su, st["order_side"], st["last_valid_px"])
                     st["last_valid_px"] = new_best
                     price_moved = abs(new_best - st["placed_px"]) >= (st["tick"] * 0.5)
                     if (not st["order_id"]) or price_moved:
@@ -1366,22 +1577,26 @@ class BingXLSAPI:
                         results[su] = {"ok": False, "msg": "POSTONLY_TIMEOUT_NO_FALLBACK"}
                     continue
 
+                mkt_fb_params: Dict[str, Any] = {
+                    "symbol": su,
+                    "side": st["order_side"],
+                    "positionSide": st["position_side"],
+                    "type": "MARKET",
+                    "quantity": rem_q,
+                }
+                if st.get("client_order_id"):
+                    mkt_fb_params["clientOrderId"] = str(st["client_order_id"])[:36]
                 res_m = await self._request(
                     "POST",
                     "/openApi/swap/v2/trade/order",
-                    params={
-                        "symbol": su,
-                        "side": st["order_side"],
-                        "positionSide": st["position_side"],
-                        "type": "MARKET",
-                        "quantity": rem_q,
-                    },
+                    params=mkt_fb_params,
                     signed=True,
                 )
                 if res_m.get("code") == 0:
                     od = (res_m.get("data") or {}).get("order") or res_m.get("data") or {}
-                    m_px = float(od.get("avgPrice") or st["last_valid_px"] or st["ref_px"])
-                    m_qty = float(od.get("executedQty") or rem_q)
+                    m_px, m_qty = await self._resolve_market_fill(
+                        su, od, float(st["last_valid_px"] or st["ref_px"]), float(rem_q),
+                    )
                     tot_q = quantize_decimal(filled_q + m_qty, st["q_prec"])
                     maker_px = _avg_maker_px(st)
                     comb_px = ((maker_px * filled_q) + (m_px * m_qty)) / max(filled_q + m_qty, 1e-12)

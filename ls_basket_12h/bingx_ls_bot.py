@@ -11,13 +11,14 @@ CLI:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -26,9 +27,18 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 import ls_config as cfg
-from bingx_ls_api import BingXLSAPI, compute_qty_for_notional
+from bingx_ls_api import BingXLSAPI, _calc_slippage_bps, compute_qty_for_notional
 from discord_notifier import LSDiscordNotifier
 from ls_data import fetch_btc_return_binance, fetch_universe_1h_orderflow
+from ls_order_guard import (
+    StrategyLedgerGuard,
+    build_client_order_id,
+    check_candle_freshness,
+    evaluate_catastrophic_single_leg,
+    evaluate_delta_imbalance,
+    evaluate_portfolio_risk_guards,
+    is_bot4_client_order_id,
+)
 from ls_strategy import (
     compute_effective_basket_sizing,
     compute_plan3_market_inputs,
@@ -47,6 +57,25 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _append_jsonl(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    if hasattr(fn, "assert_called") or hasattr(fn, "assert_awaited"):
+        return True
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg_name:
+            return True
+    return False
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -164,6 +193,7 @@ class BingXLSBot:
         trades_path: Path = cfg.TRADES_HISTORY_PATH,
         heartbeat_path: Path = cfg.HEARTBEAT_PATH,
         sizing_mode: Optional[str] = None,
+        audit_jsonl_path: Optional[Path] = None,
     ) -> None:
         self.mode = "live" if (mode == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
         self.is_air = bool(is_air)
@@ -171,9 +201,17 @@ class BingXLSBot:
         self.state_path = state_path
         self.trades_path = trades_path
         self.heartbeat_path = heartbeat_path
+        if audit_jsonl_path is not None:
+            self.audit_jsonl_path = audit_jsonl_path
+        elif state_path != cfg.STATE_PATH:
+            self.audit_jsonl_path = state_path.parent / "ls_rebalance_audit.jsonl"
+        else:
+            self.audit_jsonl_path = cfg.REBALANCE_AUDIT_JSONL_PATH
         self._sizing_mode_override: Optional[str] = self._normalize_sizing_mode(sizing_mode) if sizing_mode else None
 
         self.api = BingXLSAPI(mode=self.mode, is_air=(self.is_air or self.dry_run))
+        self._in_daemon_loop: bool = False
+        self.order_guard = StrategyLedgerGuard()
         mode_tag = "AIR" if self.is_air else ("DRY" if self.dry_run else ("LIVE" if self.mode == "live" else "DEMO"))
         self.mode_tag = mode_tag
         self.notifier = LSDiscordNotifier(prefix=f"⚖️ [BingX L/S 4号機/{mode_tag}]", enabled=(not self.dry_run))
@@ -226,6 +264,11 @@ class BingXLSBot:
             "active_symbols": [],
             "pending_symbols": [],
             "pending_symbols_updated_at": 0.0,
+            "orphan_watch_symbols": [],
+            "peak_mtm_equity_usdt": float(cfg.BASE_EQUITY_USDT),
+            "kill_switch_triggered": False,
+            "kill_switch_reason": "",
+            "kill_switch_at_utc": "",
         }
         loaded = _load_json(self.state_path, default_state)
         if not isinstance(loaded, dict):
@@ -437,6 +480,95 @@ class BingXLSBot:
         self.trades_history.append(rec)
         return net
 
+    async def _reconcile_orphan_positions(
+        self,
+        ex_legs: Dict[Tuple[str, str], Dict[str, Any]],
+        owned: Dict[str, Dict[str, Any]],
+        now_utc: datetime,
+    ) -> List[str]:
+        """Recover Bot #4 fills orphaned by crash/timeout before collect_bot1_locked_symbols() runs."""
+        watch_syms: Set[str] = {
+            str(s).strip().upper()
+            for s in (self.state.get("pending_symbols") or [])
+            if str(s).strip()
+        }
+        watch_syms |= {
+            str(s).strip().upper()
+            for s in (self.state.get("orphan_watch_symbols") or [])
+            if str(s).strip()
+        }
+
+        # Also inspect open orders carrying Bot #4 deterministic clientOrderId (`LS4-...`)
+        if (not self.is_air) and (not self.dry_run) and hasattr(self.api, "get_open_orders"):
+            try:
+                open_orders = await self.api.get_open_orders()
+                for od in (open_orders or []):
+                    if is_bot4_client_order_id(od.get("clientOrderId") or od.get("clientOrderID")):
+                        sym_o = str(od.get("symbol") or "").strip().upper()
+                        if sym_o:
+                            watch_syms.add(sym_o)
+            except Exception:
+                pass
+
+        if not watch_syms:
+            return []
+
+        # Explicitly owned Bot #1 symbols must never be claimed as Bot #4 orphans
+        bot1_explicit: Set[str] = set()
+        st1 = _load_json(cfg.BOT1_STATE_PATH, {})
+        if isinstance(st1, dict):
+            for key in ("active_positions", "pending_entry_orders"):
+                bucket = st1.get(key)
+                if isinstance(bucket, dict):
+                    for s in bucket.keys():
+                        bot1_explicit.add(str(s).strip().upper())
+
+        recovered: List[str] = []
+        pend_set = {str(s).strip().upper() for s in (self.state.get("pending_symbols") or [])}
+        watch_state_set = {str(s).strip().upper() for s in (self.state.get("orphan_watch_symbols") or [])}
+
+        for (sym, ex_side), ep in ex_legs.items():
+            su = str(sym).strip().upper()
+            if su in owned or su not in watch_syms or su in bot1_explicit:
+                continue
+            qty = float(ep.get("qty", 0.0) or 0.0)
+            if qty <= 0.0:
+                continue
+            epx = float(ep.get("entry_price") or ep.get("mark_price") or 0.0)
+            mpx = float(ep.get("mark_price") or epx or 0.0)
+            owned[su] = {
+                "side": str(ex_side).upper(),
+                "qty": qty,
+                "entry_price": epx,
+                "last_price": mpx,
+                "notional_usdt": round(qty * mpx, 2),
+                "unrealized_pnl_usdt": round(float(ep.get("unrealized_pnl", 0.0) or 0.0), 4),
+                "score": 0.0,
+                "entry_order_type": "RECOVERED_ORPHAN",
+                "entry_slippage_bps": 0.0,
+                "recovered_orphan": True,
+                "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            pend_set.discard(su)
+            watch_state_set.discard(su)
+            recovered.append(f"{su.replace('-USDT','')}({ex_side[:1]}:${qty*mpx:.1f})")
+
+        # Clear watch entries that are confirmed flat on exchange
+        ex_sym_set = {str(s).strip().upper() for (s, _) in ex_legs.keys()}
+        for su in list(watch_state_set):
+            if su not in ex_sym_set:
+                watch_state_set.discard(su)
+
+        self.state["pending_symbols"] = sorted(pend_set)
+        if not pend_set:
+            self.state["pending_symbols_updated_at"] = 0.0
+        self.state["orphan_watch_symbols"] = sorted(watch_state_set)
+        if recovered:
+            self.state["positions"] = owned
+            self._save_state()
+            self.notifier.send(f"♻️ 孤児ポジションを4号機台帳へ自動回収: {', '.join(recovered)}", force_send=True)
+        return recovered
+
     async def sync_positions_with_exchange(self) -> Dict[str, Dict[str, Any]]:
         """Reconcile Bot #4 owned positions with live VST/Live exchange positions by (symbol, side)."""
         if hasattr(self.api, "get_all_positions_by_leg"):
@@ -455,13 +587,16 @@ class BingXLSBot:
 
         owned = self.state.get("positions") or {}
         now_utc = datetime.now(timezone.utc)
+        # Recover any Bot #4 fills orphaned by prior crash/timeout BEFORE external lock classification
+        await self._reconcile_orphan_positions(ex_legs, owned, now_utc)
+
         ext_notes: List[str] = []
         for sym in list(owned.keys()):
             pos = owned[sym]
             owned_side = str(pos.get("side", "LONG")).upper()
             ep = ex_legs.get((sym, owned_side))
             if ep is None:
-                bid, ask = self.api.fetch_book_ticker(sym)
+                bid, ask = await self.api.fetch_book_ticker_async(sym)
                 est_px = (bid if owned_side == "LONG" else ask) or float(pos.get("last_price") or pos.get("entry_price") or 0.0)
                 net = self._record_closed_leg(sym, pos, est_px, "EXTERNAL_CLOSE", now_utc)
                 owned.pop(sym, None)
@@ -481,19 +616,86 @@ class BingXLSBot:
             self.notifier.send(f"⚠️ 取引所側で既に決済済みのレッグを同期・記録: {', '.join(ext_notes)}", force_send=True)
         return ex_pos
 
+    async def flatten_all_bot4_positions(
+        self,
+        reason: str,
+        now_utc: Optional[datetime] = None,
+        halt_bot: bool = True,
+    ) -> Dict[str, Any]:
+        """Flatten ONLY Bot #4 ledger-owned positions via StrategyLedgerGuard and optionally engage kill switch."""
+        now_t = now_utc or datetime.now(timezone.utc)
+        owned = self.state.get("positions") or {}
+        slot_tag = now_t.strftime("%Y%m%d%H")
+        closed: List[str] = []
+        failed: List[str] = []
+        realized = 0.0
+
+        for idx, (sym, pos) in enumerate(list(owned.items()), start=1):
+            side = str(pos.get("side", "LONG")).upper()
+            qty = float(pos.get("qty", 0.0) or 0.0)
+            ref_px = float(pos.get("last_price") or pos.get("entry_price") or 0.0)
+            spec = self.api.get_spec(sym) if hasattr(self.api, "get_spec") else {}
+            guard = self.order_guard.validate_order(
+                "FLATTEN", sym, side, qty, ref_px, owned, spec=spec,
+            )
+            if not guard["allowed"]:
+                failed.append(f"{sym}({guard['reason']})")
+                continue
+            cid = build_client_order_id(slot_tag, "FLATTEN", sym, seq=idx)
+            close_fn = self.api.close_position_market
+            if _supports_kwarg(close_fn, "client_order_id"):
+                res = await close_fn(sym, side, guard["qty"], ref_px, client_order_id=cid)
+            else:
+                res = await close_fn(sym, side, guard["qty"], ref_px)
+            if res.get("ok"):
+                fill_px = float(res.get("fill_price") or ref_px)
+                net = self._record_closed_leg(
+                    sym, pos, fill_px, f"KILL_FLATTEN:{reason}", now_t,
+                    exit_slippage_bps=float(res.get("slippage_bps", 0.0) or 0.0),
+                    exit_order_type=str(res.get("order_type") or "MARKET_CLOSE"),
+                )
+                realized += net
+                owned.pop(sym, None)
+                self.state["positions"] = owned
+                self._save_trades()
+                self._save_state()
+                closed.append(f"{sym.replace('-USDT','')}({side[:1]}:{net:+.2f})")
+            else:
+                failed.append(f"{sym}({res.get('msg', 'ERR')})")
+            if not self.is_air:
+                await asyncio.sleep(0.2)
+
+        if halt_bot:
+            self.state["kill_switch_triggered"] = True
+            self.state["kill_switch_reason"] = str(reason)
+            self.state["kill_switch_at_utc"] = now_t.isoformat()
+        self.state["positions"] = owned
+        self._save_state()
+        self._write_heartbeat("KILL_SWITCH_HALTED" if halt_bot else "FLATTENED")
+        self.notifier.send(
+            f"🛑 **4号機緊急フラット化{'＋自動停止' if halt_bot else ''}** | 理由: `{reason}` | "
+            f"決済: `{len(closed)}` ({', '.join(closed) or 'なし'}) | 失敗: `{len(failed)}` ({', '.join(failed) or 'なし'}) | "
+            f"確定損益: `{realized:+.2f} USDT`",
+            force_send=True,
+        )
+        return {"closed": closed, "failed": failed, "realized_pnl": round(realized, 4), "halted": halt_bot}
+
     async def check_emergency_stops(self) -> None:
-        """Refresh live mark-to-market notional/uPnL and close any single leg exceeding -15% adverse move."""
+        """Refresh MTM uPnL, enforce catastrophic single-leg hard cap (-45%), and MTM CB (-10%) / Peak DD (-25%) flatten."""
         pos_map = self.state.get("positions") or {}
         if not pos_map:
             return
         now_utc = datetime.now(timezone.utc)
+        self._reset_daily_cb_if_needed(now_utc)
         triggered: List[str] = []
         marked_any = False
-        for sym, pos in list(pos_map.items()):
+        slot_tag = now_utc.strftime("%Y%m%d%H")
+
+        for idx, (sym, pos) in enumerate(list(pos_map.items()), start=1):
             epx = float(pos.get("entry_price", 0.0) or 0.0)
             if epx <= 0.0:
                 continue
-            bid, ask = self.api.fetch_book_ticker(sym)
+            bid, ask = await self.api.fetch_book_ticker_async(sym)
             side = str(pos.get("side", "LONG")).upper()
             cur_px = (bid if side == "LONG" else ask) or 0.0
             if cur_px <= 0.0:
@@ -504,32 +706,79 @@ class BingXLSBot:
             pos["unrealized_pnl_usdt"] = round(((cur_px - epx) * qty) if side == "LONG" else ((epx - cur_px) * qty), 4)
             marked_any = True
 
-            ret = ((cur_px - epx) / epx) if side == "LONG" else ((epx - cur_px) / epx)
-            if bool(getattr(cfg, "EMERGENCY_SINGLE_LEG_SL_ENABLED", False)) and ret <= -abs(cfg.EMERGENCY_SINGLE_LEG_SL_PCT):
-                res = await self.api.close_position_market(sym, side, qty, cur_px)
+            hard_hit, ret = evaluate_catastrophic_single_leg(side, epx, cur_px)
+            legacy_sl_hit = bool(getattr(cfg, "EMERGENCY_SINGLE_LEG_SL_ENABLED", False)) and (ret <= -abs(cfg.EMERGENCY_SINGLE_LEG_SL_PCT))
+            catastrophic_hit = bool(getattr(cfg, "CATASTROPHIC_HARD_CAP_ENABLED", True)) and hard_hit
+            if catastrophic_hit or legacy_sl_hit:
+                reason_lbl = (
+                    f"CATASTROPHIC_HARD_CAP_{int(round(cfg.CATASTROPHIC_SINGLE_LEG_LOSS_PCT*100))}PCT"
+                    if catastrophic_hit
+                    else f"EMERGENCY_SL_{int(round(cfg.EMERGENCY_SINGLE_LEG_SL_PCT*100))}PCT"
+                )
+                spec = self.api.get_spec(sym) if hasattr(self.api, "get_spec") else {}
+                guard = self.order_guard.validate_order("HARDCAP", sym, side, qty, cur_px, pos_map, spec=spec)
+                if not guard["allowed"]:
+                    continue
+                cid = build_client_order_id(slot_tag, "HARDCAP", sym, seq=idx)
+                close_fn = self.api.close_position_market
+                if _supports_kwarg(close_fn, "client_order_id"):
+                    res = await close_fn(sym, side, guard["qty"], cur_px, client_order_id=cid)
+                else:
+                    res = await close_fn(sym, side, guard["qty"], cur_px)
                 if res.get("ok"):
                     fill_px = float(res.get("fill_price") or cur_px)
                     net = self._record_closed_leg(
-                        sym, pos, fill_px, f"EMERGENCY_SL_{int(round(cfg.EMERGENCY_SINGLE_LEG_SL_PCT*100))}PCT", now_utc,
+                        sym, pos, fill_px, reason_lbl, now_utc,
                         exit_slippage_bps=float(res.get("slippage_bps", 0.0) or 0.0),
+                        exit_order_type=str(res.get("order_type") or "MARKET_CLOSE"),
                     )
                     pos_map.pop(sym, None)
+                    self.state["positions"] = pos_map
+                    self._save_trades()
+                    self._save_state()
                     triggered.append(f"{sym}({side}, {ret*100:+.1f}%, Net {net:+.2f})")
-        if triggered:
-            self._save_trades()
+
         if triggered or marked_any:
             self.state["positions"] = pos_map
             self._save_state()
-            self._write_heartbeat("EMERGENCY_SL" if triggered else "RUNNING")
+            self._write_heartbeat("CATASTROPHIC_HARD_CAP" if triggered else "RUNNING")
         if triggered:
-            self.notifier.send(f"🚨 異常損切り発動 (-15%): {', '.join(triggered)}", force_send=True)
+            self.notifier.send(f"🚨 異常破綻ハードキャップ発動: {', '.join(triggered)}", force_send=True)
+
+        # Portfolio MTM Daily CB (-10%) & Cumulative Peak MTM DD Kill Switch (-25%)
+        if pos_map and (not self.dry_run):
+            upnl_tot = sum(float(p.get("unrealized_pnl_usdt", 0.0) or 0.0) for p in pos_map.values())
+            risk = evaluate_portfolio_risk_guards(
+                daily_realized_pnl=float(self.state.get("daily_realized_pnl", 0.0) or 0.0),
+                unrealized_pnl=upnl_tot,
+                virtual_equity_usdt=float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT),
+                peak_mtm_equity_usdt=float(self.state.get("peak_mtm_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT),
+            )
+            self.state["peak_mtm_equity_usdt"] = risk["peak_mtm_equity"]
+            self._save_state()
+            if risk["should_flatten_and_halt"]:
+                await self.flatten_all_bot4_positions(risk["reason"], now_utc=now_utc, halt_bot=True)
 
     async def run_rebalance_cycle(self, force: bool = False) -> Dict[str, Any]:
+        try:
+            return await self._run_rebalance_cycle_impl(force=force)
+        finally:
+            if (not self._in_daemon_loop) and hasattr(self.api, "close"):
+                await self.api.close()
+
+    async def _run_rebalance_cycle_impl(self, force: bool = False) -> Dict[str, Any]:
         now_utc = datetime.now(timezone.utc)
         self._reset_daily_cb_if_needed(now_utc)
         slot_id = current_rebalance_slot_id(now_utc) or now_utc.strftime("%Y-%m-%dT%H")
 
         if (not force) and (not self.dry_run):
+            if bool(self.state.get("kill_switch_triggered", False)):
+                self._write_heartbeat("KILL_SWITCH_HALTED")
+                return {
+                    "executed": False,
+                    "reason": "KILL_SWITCH_HALTED",
+                    "kill_switch_reason": self.state.get("kill_switch_reason", ""),
+                }
             if current_rebalance_slot_id(now_utc) is None:
                 self._write_heartbeat("WAITING_SLOT")
                 return {"executed": False, "reason": "BEFORE_REBALANCE_MINUTE"}
@@ -543,8 +792,9 @@ class BingXLSBot:
                     self._write_heartbeat("RETRY_COOLDOWN")
                     return {"executed": False, "reason": "RETRY_COOLDOWN"}
 
-        # Fetch live exchange equity ONLY when running in LIVE real-money mode (never in VST Demo/AIR)
+        # Fetch live exchange equity & availableMargin ONLY in LIVE real-money mode (never in VST Demo/AIR)
         live_equity: Optional[float] = None
+        available_margin_usdt: Optional[float] = None
         if (
             self.mode == "live"
             and (not self.is_air)
@@ -555,23 +805,13 @@ class BingXLSBot:
             bal_info = await self.api.get_account_balance()
             if isinstance(bal_info, dict) and float(bal_info.get("equity", 0.0) or 0.0) > 0.0:
                 live_equity = float(bal_info["equity"])
+                if bal_info.get("available_margin") is not None:
+                    available_margin_usdt = float(bal_info["available_margin"])
                 cap = float(getattr(cfg, "LIVE_EQUITY_CAP_USDT", 0.0) or 0.0)
                 if cap > 0.0:
                     live_equity = min(live_equity, cap)
 
-        # Daily CB check (relative to effective equity: live exchange equity in LIVE mode, virtual equity in DEMO/AIR)
-        daily_pnl = float(self.state.get("daily_realized_pnl", 0.0) or 0.0)
-        base_veq = float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT)
-        cb_ref_eq = live_equity if (live_equity is not None and live_equity > 0.0) else base_veq
-        cb_limit = max(1.0, cb_ref_eq * float(getattr(cfg, "DAILY_CB_LOSS_PCT", 0.10)))
-        if live_equity is None:
-            cb_limit = max(float(cfg.DAILY_CB_LOSS_USDT), cb_limit)
-        if (not force) and daily_pnl <= -abs(cb_limit):
-            self._write_heartbeat("DAILY_CB_PAUSED")
-            self.notifier.send(f"🛑 日次損失CB発動中 (当日 {daily_pnl:+.2f} <= -{cb_limit:.2f} USDT) のためリバランス見送り", force_send=True)
-            return {"executed": False, "reason": "DAILY_CB_PAUSED"}
-
-        # 1) Sync owned positions & detect Bot #1 locked symbols + exchange tradable universe
+        # 1) Sync owned positions (including orphan recovery) & detect Bot #1 locked symbols + exchange tradable universe
         ex_pos = await self.sync_positions_with_exchange()
         owned_pos = self.state.get("positions") or {}
         locked_syms: Set[str] = set()
@@ -591,6 +831,20 @@ class BingXLSBot:
 
         # 2) Fetch strictly closed 1h OHLCV + OrderFlow + 7d Funding Rate for universe
         ohlcv_map = fetch_universe_1h_orderflow(universe_pool, limit=cfg.CANDLE_FETCH_HOURS)
+        if bool(getattr(cfg, "STALE_CANDLE_GUARD_ENABLED", True)) and (not self.is_air):
+            fresh_info = check_candle_freshness(
+                ohlcv_map,
+                now_utc_ts=now_utc.timestamp(),
+                strict_wall_clock=(not force),
+            )
+            if not fresh_info["fresh"]:
+                self._write_heartbeat("STALE_CANDLE_DATA")
+                self.notifier.send(
+                    f"⚠️ データ鮮度ガード発動 (新鮮={fresh_info['fresh_count']}/{fresh_info['total_count']}, "
+                    f"中央遅延={fresh_info['median_age_sec']}s) のためリバランス見送り",
+                    force_send=True,
+                )
+                return {"executed": False, "reason": "STALE_CANDLE_DATA", "freshness": fresh_info}
         features = compute_symbol_features(ohlcv_map, excluded_symbols=locked_syms)
         fr_ok_cnt = sum(1 for f in features.values() if f.get("factor_count", 2.0) >= 3.0)
         fr_cov_pct = round((fr_ok_cnt / max(1, len(features))) * 100.0, 1) if features else 0.0
@@ -615,9 +869,28 @@ class BingXLSBot:
         if live_equity is not None and (not prev_slot_id) and (not owned_pos):
             self.state["virtual_equity_usdt"] = round(live_equity, 4)
             self.state["last_slot_equity_usdt"] = round(live_equity, 4)
+            self.state["peak_mtm_equity_usdt"] = round(live_equity, 4)
 
         # Idempotently sync real settled BingX FUNDING_FEE for Bot #4's held legs BEFORE MTM/VT25 calculation
         slot_fr_pnl = await self._sync_exchange_funding_fees(now_utc, owned_pos)
+
+        # MTM-inclusive Daily CB (-10%) & Cumulative Peak MTM DD Kill Switch (-25%) -> Flatten & Halt
+        risk_guard = evaluate_portfolio_risk_guards(
+            daily_realized_pnl=float(self.state.get("daily_realized_pnl", 0.0) or 0.0),
+            unrealized_pnl=upnl_now,
+            virtual_equity_usdt=float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT),
+            peak_mtm_equity_usdt=float(self.state.get("peak_mtm_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT),
+            live_equity=live_equity,
+        )
+        self.state["peak_mtm_equity_usdt"] = risk_guard["peak_mtm_equity"]
+        if (not force) and (not self.dry_run) and risk_guard["should_flatten_and_halt"]:
+            flat_res = await self.flatten_all_bot4_positions(risk_guard["reason"], now_utc=now_utc, halt_bot=True)
+            return {
+                "executed": False,
+                "reason": risk_guard["reason"],
+                "flattened": True,
+                "flatten_result": flat_res,
+            }
 
         mtm_equity = max(10.0, float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT)) + upnl_now)
         # In LIVE mode, size positions strictly from actual exchange equity while preserving pure Bot #4 VT25 return tracking
@@ -765,13 +1038,51 @@ class BingXLSBot:
             print(f"  Actions: close={len(plan['closes'])}, open={len(plan['opens'])}, resize={len(plan['resizes'])}, hold={len(plan['holds'])}")
             return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms), "sizing": sizing, "sizing_mode": eff_sizing_mode, "plan3_meta": plan3_meta}
 
-        # 3) Execute Phase 1: CLOSE removed/flipped legs first (Parallel PostOnly Maker Chase -> Market fallback)
+        # Cross-exchange FR divergence monitor (Binance signal FR vs BingX execution FR, non-blocking)
+        cross_fr_max_div_bps: Optional[float] = None
+        cross_fr_warn_syms: List[str] = []
+        if (not self.is_air) and (not self.dry_run) and hasattr(self.api, "fetch_bingx_funding_rates_async"):
+            try:
+                bingx_fr_map = await self.api.fetch_bingx_funding_rates_async()
+                if bingx_fr_map:
+                    target_syms = list(sel["long_targets"].keys()) + list(sel["short_targets"].keys())
+                    warn_bps = float(getattr(cfg, "CROSS_EXCHANGE_FR_DIVERGENCE_WARN_BPS", 5.0))
+                    max_div = 0.0
+                    for sym_f in target_syms:
+                        bx_fr = bingx_fr_map.get(sym_f.upper())
+                        df_f = ohlcv_map.get(sym_f)
+                        if bx_fr is None or df_f is None:
+                            continue
+                        bn_fr24 = df_f.attrs.get("fr_sum_24h")
+                        bn_fr168 = df_f.attrs.get("fr_sum_168h")
+                        bn_8h = (float(bn_fr24) / 3.0) if bn_fr24 is not None else ((float(bn_fr168) / 21.0) if bn_fr168 is not None else None)
+                        if bn_8h is None:
+                            continue
+                        div_bps = abs(float(bx_fr) - bn_8h) * 10000.0
+                        if div_bps > max_div:
+                            max_div = div_bps
+                        if div_bps >= warn_bps:
+                            cross_fr_warn_syms.append(f"{sym_f.replace('-USDT','')}:{div_bps:.1f}bps")
+                    cross_fr_max_div_bps = round(max_div, 2)
+                    if cross_fr_warn_syms:
+                        print(f"[BingX LS Bot] Cross-exchange FR divergence alert (>= {warn_bps:.1f}bps/8h): {', '.join(cross_fr_warn_syms)}")
+            except Exception as exc:
+                print(f"[BingX LS Bot] Cross-exchange FR check warning: {exc}")
+
+        # 3) Execute Phase 1: CLOSE removed/flipped legs first (with ledger guard, clientOrderId & per-leg save)
         exec_started_ts = time.time()
         realized_sum = 0.0
         closed_notes: List[str] = []
         close_failed_syms: Set[str] = set()
         exec_order_types: List[str] = []
         slippages_bps: List[float] = []
+        is_costs_bps: List[float] = []
+        order_seq = 0
+
+        def _next_cid(act_name: str, sym_name: str) -> str:
+            nonlocal order_seq
+            order_seq += 1
+            return build_client_order_id(slot_id, act_name, sym_name, seq=order_seq)
 
         def _refresh_rebal_heartbeat(note_lbl: str = "REBALANCING_MAKER") -> None:
             if self.state.get("pending_symbols"):
@@ -787,14 +1098,49 @@ class BingXLSBot:
             if not pos:
                 continue
             ref_px = float((features.get(sym) or {}).get("close") or pos.get("last_price") or pos.get("entry_price") or 0.0)
+            spec = self.api.get_spec(sym) if hasattr(self.api, "get_spec") else {}
+            guard = self.order_guard.validate_order(
+                "CLOSE", sym, pos["side"], float(pos["qty"]), ref_px, owned_pos, spec=spec,
+            )
+            if not guard["allowed"]:
+                close_failed_syms.add(sym)
+                self.notifier.send(f"🛡️ クローズガード遮断 {sym}: {guard['reason']}", force_send=True)
+                continue
             close_tasks.append({
                 "symbol": sym,
                 "position_side": pos["side"],
                 "action": "CLOSE",
-                "qty": float(pos["qty"]),
+                "qty": guard["qty"],
                 "ref_price": ref_px,
+                "client_order_id": _next_cid("CLOSE", sym),
             })
             close_meta[sym] = (act, pos, ref_px)
+
+        def _apply_close_result(sym: str, act: Dict[str, Any], pos: Dict[str, Any], ref_px: float, res: Dict[str, Any]) -> None:
+            nonlocal realized_sum
+            if res.get("ok"):
+                fill_px = float(res.get("fill_price") or ref_px)
+                otype = str(res.get("order_type") or "")
+                slip_bps = float(res.get("slippage_bps", 0.0) or 0.0)
+                close_order_side = "SELL" if str(pos["side"]).upper() == "LONG" else "BUY"
+                is_bps = _calc_slippage_bps(fill_px, ref_px, close_order_side)
+                if otype and otype != "ALREADY_FLAT":
+                    exec_order_types.append(otype)
+                slippages_bps.append(slip_bps)
+                is_costs_bps.append(is_bps)
+                net = self._record_closed_leg(
+                    sym, pos, fill_px, act["reason"], now_utc,
+                    exit_slippage_bps=slip_bps, exit_order_type=otype,
+                )
+                realized_sum += net
+                owned_pos.pop(sym, None)
+                self.state["positions"] = owned_pos
+                self._save_trades()
+                self._save_state()
+                closed_notes.append(f"{sym.replace('-USDT','')}({pos['side'][:1]}:{net:+.2f})")
+            else:
+                close_failed_syms.add(sym)
+                self.notifier.send(f"⚠️ クローズ失敗 {sym}: {res.get('msg')}", force_send=True)
 
         exec_mode = str(getattr(cfg, "EXECUTION_MODE", "MARKET")).upper()
         use_parallel_close = (
@@ -816,34 +1162,24 @@ class BingXLSBot:
                     market_fallback=True,
                     heartbeat_cb=lambda: _refresh_rebal_heartbeat("REBALANCING_CLOSE_MAKER"),
                 )
+                for sym, (act, pos, ref_px) in close_meta.items():
+                    _apply_close_result(sym, act, pos, ref_px, close_results.get(sym) or {"ok": False, "msg": "NO_CLOSE_RESULT"})
             else:
-                close_results = {}
+                close_fn = self.api.close_position_market
+                pass_cid = _supports_kwarg(close_fn, "client_order_id")
                 for t in close_tasks:
-                    close_results[t["symbol"]] = await self.api.close_position_market(
-                        t["symbol"], t["position_side"], t["qty"], t["ref_price"],
-                    )
+                    sym_c = t["symbol"]
+                    if pass_cid:
+                        res_c = await close_fn(
+                            sym_c, t["position_side"], t["qty"], t["ref_price"],
+                            client_order_id=t["client_order_id"],
+                        )
+                    else:
+                        res_c = await close_fn(sym_c, t["position_side"], t["qty"], t["ref_price"])
+                    act_c, pos_c, ref_px_c = close_meta[sym_c]
+                    _apply_close_result(sym_c, act_c, pos_c, ref_px_c, res_c or {"ok": False, "msg": "NO_CLOSE_RESULT"})
                     if not self.is_air:
                         await asyncio.sleep(0.4)
-
-            for sym, (act, pos, ref_px) in close_meta.items():
-                res = close_results.get(sym) or {"ok": False, "msg": "NO_CLOSE_RESULT"}
-                if res.get("ok"):
-                    fill_px = float(res.get("fill_price") or ref_px)
-                    otype = str(res.get("order_type") or "")
-                    slip_bps = float(res.get("slippage_bps", 0.0) or 0.0)
-                    if otype and otype != "ALREADY_FLAT":
-                        exec_order_types.append(otype)
-                    slippages_bps.append(slip_bps)
-                    net = self._record_closed_leg(
-                        sym, pos, fill_px, act["reason"], now_utc,
-                        exit_slippage_bps=slip_bps, exit_order_type=otype,
-                    )
-                    realized_sum += net
-                    owned_pos.pop(sym, None)
-                    closed_notes.append(f"{sym.replace('-USDT','')}({pos['side'][:1]}:{net:+.2f})")
-                else:
-                    close_failed_syms.add(sym)
-                    self.notifier.send(f"⚠️ クローズ失敗 {sym}: {res.get('msg')}", force_send=True)
 
         # Save trades BEFORE saving state (Write-Before-Release invariant so Bot #1 income sync sees Bot #4 closes first)
         self._save_trades()
@@ -859,10 +1195,12 @@ class BingXLSBot:
         self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
         self._save_state()
 
-        # 4) Execute Phase 2: OPEN new legs + RESIZE held legs (Parallel PostOnly Maker Chase -> Market fallback)
+        # 4) Execute Phase 2: OPEN new legs + RESIZE held legs (with ledger guard, availableMargin check & per-leg save)
         opened_notes: List[str] = []
         open_failed_syms: Set[str] = set()
         resized_notes: List[str] = []
+        rem_avail_margin: Optional[float] = available_margin_usdt
+        orphan_watch_set: Set[str] = {str(s).strip().upper() for s in (self.state.get("orphan_watch_symbols") or [])}
         try:
             open_tasks: List[Dict[str, Any]] = []
             open_meta: Dict[str, Tuple[Dict[str, Any], float, float]] = {}
@@ -894,16 +1232,32 @@ class BingXLSBot:
                     self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
                     self._save_state()
                     continue
+                guard = self.order_guard.validate_order(
+                    "OPEN", sym, side, qty, ref_px, owned_pos, spec=spec,
+                    available_margin_usdt=rem_avail_margin,
+                    leverage=cfg.LEVERAGE,
+                    margin_safety_mult=float(getattr(cfg, "MARGIN_SAFETY_MULTIPLIER", 1.25)),
+                )
+                if not guard["allowed"]:
+                    open_failed_syms.add(sym)
+                    pending_open_syms.discard(sym.upper())
+                    self.state["pending_symbols"] = sorted(pending_open_syms)
+                    self._save_state()
+                    self.notifier.send(f"🛡️ 発注ガード遮断 {sym}({side}): {guard['reason']}", force_send=True)
+                    continue
+                if rem_avail_margin is not None:
+                    rem_avail_margin = max(0.0, rem_avail_margin - float(guard["required_margin_usdt"]))
                 open_tasks.append({
                     "symbol": sym,
                     "position_side": side,
                     "action": "OPEN",
-                    "qty": qty,
+                    "qty": guard["qty"],
                     "ref_price": ref_px,
+                    "client_order_id": _next_cid("OPEN", sym),
                 })
-                open_meta[sym] = (act, qty, ref_px)
+                open_meta[sym] = (act, guard["qty"], ref_px)
 
-            # Collect eligible RESIZE tasks into the same parallel Maker window (disjoint symbols from OPENs)
+            # Collect eligible RESIZE tasks (dust-trim guarded by StrategyLedgerGuard)
             resize_tasks: List[Dict[str, Any]] = []
             resize_meta: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], str, float, float]] = {}
             for act in plan["resizes"]:
@@ -918,18 +1272,110 @@ class BingXLSBot:
                 if delta > 0.0:
                     add_qty = compute_qty_for_notional(ref_px, delta, spec)
                     if add_qty > 0.0 and (add_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
-                        resize_tasks.append({
-                            "symbol": sym, "position_side": side, "action": "OPEN", "qty": add_qty, "ref_price": ref_px,
-                        })
-                        resize_meta[sym] = (act, pos, "ADD", add_qty, ref_px)
+                        guard = self.order_guard.validate_order(
+                            "ADD", sym, side, add_qty, ref_px, owned_pos, spec=spec,
+                            available_margin_usdt=rem_avail_margin,
+                            leverage=cfg.LEVERAGE,
+                            margin_safety_mult=float(getattr(cfg, "MARGIN_SAFETY_MULTIPLIER", 1.25)),
+                        )
+                        if guard["allowed"]:
+                            if rem_avail_margin is not None:
+                                rem_avail_margin = max(0.0, rem_avail_margin - float(guard["required_margin_usdt"]))
+                            resize_tasks.append({
+                                "symbol": sym, "position_side": side, "action": "OPEN",
+                                "qty": guard["qty"], "ref_price": ref_px,
+                                "client_order_id": _next_cid("ADD", sym),
+                            })
+                            resize_meta[sym] = (act, pos, "ADD", guard["qty"], ref_px)
                 elif delta < 0.0:
                     red_qty = compute_qty_for_notional(ref_px, abs(delta), spec)
                     cur_qty = float(pos["qty"])
                     if 0.0 < red_qty < cur_qty * 0.85 and (red_qty * ref_px) >= float(spec.get("min_usdt", 5.0)):
-                        resize_tasks.append({
-                            "symbol": sym, "position_side": side, "action": "CLOSE", "qty": red_qty, "ref_price": ref_px,
-                        })
-                        resize_meta[sym] = (act, pos, "TRIM", red_qty, ref_px)
+                        guard = self.order_guard.validate_order(
+                            "TRIM", sym, side, red_qty, ref_px, owned_pos, spec=spec,
+                        )
+                        if guard["allowed"]:
+                            resize_tasks.append({
+                                "symbol": sym, "position_side": side, "action": "CLOSE",
+                                "qty": guard["qty"], "ref_price": ref_px,
+                                "client_order_id": _next_cid("TRIM", sym),
+                            })
+                            resize_meta[sym] = (act, pos, "TRIM", guard["qty"], ref_px)
+
+            def _apply_open_result(sym: str, act: Dict[str, Any], qty: float, ref_px: float, res: Dict[str, Any]) -> None:
+                side = act["side"]
+                if res.get("ok"):
+                    fpx = float(res.get("fill_price") or ref_px)
+                    fqty = float(res.get("qty") or qty)
+                    otype = str(res.get("order_type") or "")
+                    oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                    open_order_side = "BUY" if str(side).upper() == "LONG" else "SELL"
+                    is_bps = _calc_slippage_bps(fpx, ref_px, open_order_side)
+                    if otype:
+                        exec_order_types.append(otype)
+                    slippages_bps.append(oslip)
+                    is_costs_bps.append(is_bps)
+                    owned_pos[sym] = {
+                        "side": side,
+                        "qty": fqty,
+                        "entry_price": fpx,
+                        "last_price": fpx,
+                        "notional_usdt": round(fpx * fqty, 2),
+                        "unrealized_pnl_usdt": 0.0,
+                        "score": act["score"],
+                        "entry_order_type": otype,
+                        "entry_slippage_bps": round(oslip, 2),
+                        "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
+                    orphan_watch_set.discard(sym.upper())
+                else:
+                    open_failed_syms.add(sym)
+                    err_msg = str(res.get("msg") or "")
+                    err_low = err_msg.lower()
+                    if any(k in err_low for k in ("timeout", "unknown", "no_response", "connection", "reset", "eof")):
+                        orphan_watch_set.add(sym.upper())
+                    self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {err_msg}", force_send=True)
+                pending_open_syms.discard(sym.upper())
+                self.state["pending_symbols"] = sorted(pending_open_syms)
+                self.state["pending_symbols_updated_at"] = time.time() if pending_open_syms else 0.0
+                self.state["orphan_watch_symbols"] = sorted(orphan_watch_set)
+                self.state["positions"] = owned_pos
+                self._save_state()
+
+            def _apply_resize_result(sym: str, act: Dict[str, Any], pos: Dict[str, Any], rtype: str, rqty: float, ref_px: float, res: Dict[str, Any]) -> None:
+                nonlocal realized_sum
+                if not res.get("ok"):
+                    return
+                fpx = float(res.get("fill_price") or ref_px)
+                fqty = float(res.get("qty") or rqty)
+                otype = str(res.get("order_type") or "")
+                oslip = float(res.get("slippage_bps", 0.0) or 0.0)
+                if otype:
+                    exec_order_types.append(otype)
+                slippages_bps.append(oslip)
+                if rtype == "ADD":
+                    old_qty = float(pos["qty"])
+                    old_epx = float(pos["entry_price"])
+                    new_qty = old_qty + fqty
+                    pos["entry_price"] = (old_epx * old_qty + fpx * fqty) / new_qty if new_qty > 0 else fpx
+                    pos["qty"] = new_qty
+                    pos["notional_usdt"] = round(new_qty * ref_px, 2)
+                    resized_notes.append(f"{sym.replace('-USDT','')}(+${fqty*fpx:.1f})")
+                else:
+                    cur_qty = float(pos["qty"])
+                    partial_pos = dict(pos, qty=fqty)
+                    net = self._record_closed_leg(
+                        sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc,
+                        exit_slippage_bps=oslip, exit_order_type=otype,
+                    )
+                    realized_sum += net
+                    pos["qty"] = max(0.0, cur_qty - fqty)
+                    pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
+                    resized_notes.append(f"{sym.replace('-USDT','')}(-${fqty*fpx:.1f})")
+                    self._save_trades()
+                self.state["positions"] = owned_pos
+                self._save_state()
 
             use_parallel_open = (
                 (not self.is_air)
@@ -950,6 +1396,10 @@ class BingXLSBot:
                         market_fallback=True,
                         heartbeat_cb=lambda: _refresh_rebal_heartbeat("REBALANCING_OPEN_MAKER"),
                     )
+                    for sym, (act, qty, ref_px) in open_meta.items():
+                        _apply_open_result(sym, act, qty, ref_px, batch_results.get(sym) or {"ok": False, "msg": "NO_OPEN_RESULT"})
+                    for sym, (act, pos, rtype, rqty, ref_px) in resize_meta.items():
+                        _apply_resize_result(sym, act, pos, rtype, rqty, ref_px, batch_results.get(sym) or {"ok": False})
                 else:
                     use_direct_market_open = (
                         (not self.is_air)
@@ -957,92 +1407,105 @@ class BingXLSBot:
                         and hasattr(self.api, "place_market_order_guarded")
                         and ("place_entry_order" not in getattr(self.api, "__dict__", {}))
                     )
-                    batch_results = {}
                     for t in combined_tasks:
                         su_t = t["symbol"]
+                        cid_t = t.get("client_order_id")
                         if t["action"] == "OPEN":
                             if use_direct_market_open:
-                                batch_results[su_t] = await self.api.place_market_order_guarded(
-                                    su_t, t["position_side"], "OPEN", t["qty"], t["ref_price"],
+                                fn = self.api.place_market_order_guarded
+                                res_t = (
+                                    await fn(su_t, t["position_side"], "OPEN", t["qty"], t["ref_price"], client_order_id=cid_t)
+                                    if _supports_kwarg(fn, "client_order_id")
+                                    else await fn(su_t, t["position_side"], "OPEN", t["qty"], t["ref_price"])
                                 )
                             else:
-                                batch_results[su_t] = await self.api.place_entry_order(
-                                    su_t, t["position_side"], t["qty"], t["ref_price"], market_fallback=True,
+                                fn = self.api.place_entry_order
+                                res_t = (
+                                    await fn(su_t, t["position_side"], t["qty"], t["ref_price"], market_fallback=True, client_order_id=cid_t)
+                                    if _supports_kwarg(fn, "client_order_id")
+                                    else await fn(su_t, t["position_side"], t["qty"], t["ref_price"], market_fallback=True)
                                 )
                         else:
-                            batch_results[su_t] = await self.api.close_position_market(
-                                su_t, t["position_side"], t["qty"], t["ref_price"],
+                            fn = self.api.close_position_market
+                            res_t = (
+                                await fn(su_t, t["position_side"], t["qty"], t["ref_price"], client_order_id=cid_t)
+                                if _supports_kwarg(fn, "client_order_id")
+                                else await fn(su_t, t["position_side"], t["qty"], t["ref_price"])
                             )
+                        # Persist state IMMEDIATELY after each individual leg completes (zero state loss on kill -9)
+                        if su_t in open_meta:
+                            act_o, qty_o, ref_o = open_meta[su_t]
+                            _apply_open_result(su_t, act_o, qty_o, ref_o, res_t or {"ok": False, "msg": "NO_OPEN_RESULT"})
+                        elif su_t in resize_meta:
+                            act_r, pos_r, rt_r, rq_r, ref_r = resize_meta[su_t]
+                            _apply_resize_result(su_t, act_r, pos_r, rt_r, rq_r, ref_r, res_t or {"ok": False})
                         if not self.is_air:
                             await asyncio.sleep(0.25)
-
-                # Apply OPEN results
-                for sym, (act, qty, ref_px) in open_meta.items():
-                    side = act["side"]
-                    res = batch_results.get(sym) or {"ok": False, "msg": "NO_OPEN_RESULT"}
-                    if res.get("ok"):
-                        fpx = float(res.get("fill_price") or ref_px)
-                        fqty = float(res.get("qty") or qty)
-                        otype = str(res.get("order_type") or "")
-                        oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                        if otype:
-                            exec_order_types.append(otype)
-                        slippages_bps.append(oslip)
-                        owned_pos[sym] = {
-                            "side": side,
-                            "qty": fqty,
-                            "entry_price": fpx,
-                            "last_price": fpx,
-                            "notional_usdt": round(fpx * fqty, 2),
-                            "unrealized_pnl_usdt": 0.0,
-                            "score": act["score"],
-                            "entry_order_type": otype,
-                            "entry_slippage_bps": round(oslip, 2),
-                            "opened_at_jst": now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S"),
-                        }
-                        opened_notes.append(f"{sym.replace('-USDT','')}({side[:1]}:${fpx*fqty:.1f})")
-                    else:
-                        open_failed_syms.add(sym)
-                        self.notifier.send(f"⚠️ エントリー失敗 {sym}({side}): {res.get('msg')}", force_send=True)
-                    pending_open_syms.discard(sym.upper())
-
-                # Apply RESIZE results
-                for sym, (act, pos, rtype, rqty, ref_px) in resize_meta.items():
-                    res = batch_results.get(sym) or {"ok": False}
-                    if not res.get("ok"):
-                        continue
-                    fpx = float(res.get("fill_price") or ref_px)
-                    fqty = float(res.get("qty") or rqty)
-                    otype = str(res.get("order_type") or "")
-                    oslip = float(res.get("slippage_bps", 0.0) or 0.0)
-                    if otype:
-                        exec_order_types.append(otype)
-                    slippages_bps.append(oslip)
-                    if rtype == "ADD":
-                        old_qty = float(pos["qty"])
-                        old_epx = float(pos["entry_price"])
-                        new_qty = old_qty + fqty
-                        pos["entry_price"] = (old_epx * old_qty + fpx * fqty) / new_qty if new_qty > 0 else fpx
-                        pos["qty"] = new_qty
-                        pos["notional_usdt"] = round(new_qty * ref_px, 2)
-                        resized_notes.append(f"{sym.replace('-USDT','')}(+${fqty*fpx:.1f})")
-                    else:
-                        cur_qty = float(pos["qty"])
-                        partial_pos = dict(pos, qty=fqty)
-                        net = self._record_closed_leg(
-                            sym, partial_pos, fpx, "WEIGHT_TRIM", now_utc,
-                            exit_slippage_bps=oslip, exit_order_type=otype,
-                        )
-                        realized_sum += net
-                        pos["qty"] = max(0.0, cur_qty - fqty)
-                        pos["notional_usdt"] = round(pos["qty"] * ref_px, 2)
-                        resized_notes.append(f"{sym.replace('-USDT','')}(-${fqty*fpx:.1f})")
-                        self._save_trades()
         finally:
             self.state["pending_symbols"] = []
             self.state["pending_symbols_updated_at"] = 0.0
+            self.state["orphan_watch_symbols"] = sorted(orphan_watch_set)
             self.state["positions"] = owned_pos
             self._save_state()
+
+        # 5) Post-rebalance Delta Imbalance Guard (|Long - Short| / target > 25% -> Auto-Neutralize or Flatten+Halt)
+        delta_info = evaluate_delta_imbalance(owned_pos, eff_side_notional)
+        neutralized_notes: List[str] = []
+        delta_flattened = False
+        if delta_info["imbalanced"] and (not self.dry_run):
+            heavy_side = delta_info["heavy_side"]
+            # Close excess legs on the heavier side (largest notional first) until imbalance <= 25%
+            heavy_legs = sorted(
+                [(s, p) for s, p in owned_pos.items() if str(p.get("side", "")).upper() == heavy_side],
+                key=lambda kv: float(kv[1].get("notional_usdt") or 0.0),
+                reverse=True,
+            )
+            close_fn = self.api.close_position_market
+            pass_cid = _supports_kwarg(close_fn, "client_order_id")
+            for sym_h, pos_h in heavy_legs:
+                delta_info = evaluate_delta_imbalance(owned_pos, eff_side_notional)
+                if not delta_info["imbalanced"]:
+                    break
+                qty_h = float(pos_h.get("qty", 0.0) or 0.0)
+                ref_h = float((features.get(sym_h) or {}).get("close") or pos_h.get("last_price") or pos_h.get("entry_price") or 0.0)
+                spec_h = self.api.get_spec(sym_h) if hasattr(self.api, "get_spec") else {}
+                guard_h = self.order_guard.validate_order("NEUTRALIZE", sym_h, heavy_side, qty_h, ref_h, owned_pos, spec=spec_h)
+                if not guard_h["allowed"]:
+                    continue
+                cid_h = _next_cid("NEUTRALIZE", sym_h)
+                res_h = (
+                    await close_fn(sym_h, heavy_side, guard_h["qty"], ref_h, client_order_id=cid_h)
+                    if pass_cid
+                    else await close_fn(sym_h, heavy_side, guard_h["qty"], ref_h)
+                )
+                if res_h.get("ok"):
+                    fpx_h = float(res_h.get("fill_price") or ref_h)
+                    net_h = self._record_closed_leg(
+                        sym_h, pos_h, fpx_h, "DELTA_NEUTRALIZE", now_utc,
+                        exit_slippage_bps=float(res_h.get("slippage_bps", 0.0) or 0.0),
+                        exit_order_type=str(res_h.get("order_type") or "MARKET_CLOSE"),
+                    )
+                    realized_sum += net_h
+                    owned_pos.pop(sym_h, None)
+                    self.state["positions"] = owned_pos
+                    self._save_trades()
+                    self._save_state()
+                    neutralized_notes.append(f"{sym_h.replace('-USDT','')}({heavy_side[:1]})")
+
+            delta_info = evaluate_delta_imbalance(owned_pos, eff_side_notional)
+            if delta_info["imbalanced"]:
+                # Unresolvable delta collapse -> Flatten all Bot #4 positions & halt
+                await self.flatten_all_bot4_positions(
+                    f"DELTA_COLLAPSE({delta_info['imbalance_ratio']*100:.1f}%>{cfg.DELTA_IMBALANCE_MAX_RATIO*100:.0f}%)",
+                    now_utc=now_utc,
+                    halt_bot=True,
+                )
+                delta_flattened = True
+            elif neutralized_notes:
+                self.notifier.send(
+                    f"⚖️ 片張り不均衡を自動中立化: {', '.join(neutralized_notes)} 決済 -> 残差 `{delta_info['imbalance_ratio']*100:.1f}%`",
+                    force_send=True,
+                )
 
         has_failures = bool(close_failed_syms or open_failed_syms)
         self.state["positions"] = owned_pos
@@ -1089,7 +1552,36 @@ class BingXLSBot:
         )
         total_n = len(exec_order_types)
         avg_slip = round(sum(slippages_bps) / len(slippages_bps), 2) if slippages_bps else 0.0
+        avg_is_bps = round(sum(is_costs_bps) / len(is_costs_bps), 2) if is_costs_bps else 0.0
         exec_elapsed_s = round(time.time() - exec_started_ts, 1)
+
+        # Persist immutable structured rebalance audit record (immune to log rotation/restart)
+        try:
+            audit_rec = {
+                "slot": slot_id,
+                "ts_utc": now_utc.isoformat(),
+                "mode": self.mode_tag,
+                "strategy": cfg.STRATEGY_NAME,
+                "sizing_mode": eff_sizing_mode,
+                "partial": bool(has_failures),
+                "equity": round(sizing_equity, 4),
+                "side_lev": round(side_lev, 4),
+                "side_notional": round(eff_side_notional, 2),
+                "longs": {s: round(float(v["notional_usdt"]), 2) for s, v in sel["long_targets"].items()},
+                "shorts": {s: round(float(v["notional_usdt"]), 2) for s, v in sel["short_targets"].items()},
+                "avg_slip_bps": avg_slip,
+                "avg_is_bps": avg_is_bps,
+                "duration_sec": exec_elapsed_s,
+                "maker_rate_pct": round((maker_n / total_n) * 100.0, 1) if total_n > 0 else 100.0,
+                "realized_pnl": round(realized_sum, 4),
+                "slot_fr_pnl": round(slot_fr_pnl, 4),
+                "delta_imbalance_ratio": delta_info["imbalance_ratio"],
+                "delta_flattened": delta_flattened,
+                "cross_fr_max_div_bps": cross_fr_max_div_bps,
+            }
+            _append_jsonl(self.audit_jsonl_path, audit_rec)
+        except Exception as exc:
+            print(f"[BingX LS Bot] audit JSONL append warning: {exc}")
         grad_done = int(self.state.get("graduation_slots_completed", 0) or 0)
         grad_tgt = int(getattr(cfg, "GRADUATION_TARGET_SLOTS", 28))
         cum_fr = float(self.state.get("cum_funding_pnl_usdt", 0.0) or 0.0)
@@ -1295,19 +1787,25 @@ class BingXLSBot:
             force_send=True,
         )
         last_emg_ts = 0.0
-        while True:
-            try:
-                now_ts = time.time()
-                if (now_ts - last_emg_ts) >= 300:
-                    await self.check_emergency_stops()
-                    last_emg_ts = now_ts
-                await self.run_rebalance_cycle(force=False)
-                await self.maybe_send_hourly_status_report()
-                self._write_heartbeat("RUNNING")
-            except Exception as exc:
-                print(f"[BingX LS Bot Loop Error] {exc}")
-                self._write_heartbeat(f"ERR:{type(exc).__name__}")
-            await asyncio.sleep(cfg.LOOP_POLL_SECONDS)
+        self._in_daemon_loop = True
+        try:
+            while True:
+                try:
+                    now_ts = time.time()
+                    if (now_ts - last_emg_ts) >= 300:
+                        await self.check_emergency_stops()
+                        last_emg_ts = now_ts
+                    await self.run_rebalance_cycle(force=False)
+                    await self.maybe_send_hourly_status_report()
+                    self._write_heartbeat("RUNNING")
+                except Exception as exc:
+                    print(f"[BingX LS Bot Loop Error] {exc}")
+                    self._write_heartbeat(f"ERR:{type(exc).__name__}")
+                await asyncio.sleep(cfg.LOOP_POLL_SECONDS)
+        finally:
+            self._in_daemon_loop = False
+            if hasattr(self.api, "close"):
+                await self.api.close()
 
 
 async def _async_main() -> None:

@@ -135,11 +135,21 @@ POSTONLY_POLL_SECONDS: float = 10.0                   # POSTONLYモード時の�
 POSTONLY_MAX_SPREAD_PCT: float = 0.02                 # 板スプレッド 2% 超の異常気配ガード
 POSTONLY_PARALLEL_MAKER_CLOSE: bool = False           # MARKET統一時は False (POSTONLY切替時のみ有効)
 
-# リスク管理 (6年監査の反例に基づき単銘柄-15% SLは標準無効化、ポートフォリオ全体CB+VT25で制御)
-DAILY_CB_LOSS_PCT: float = 0.10           # 当日確定損失 <= -10% (基準$100なら -$10.0) でリバランス一時停止
+# リスク管理 (6年監査の反例に基づき通常単銘柄-15% SLは標準無効化、異常破綻ハードキャップ+ポートフォリオMTM CB/DDキルスイッチで制御)
+DAILY_CB_LOSS_PCT: float = 0.10           # 当日MTM損失 <= -10% (確定+含み損) で全建玉フラット化＋停止
 DAILY_CB_LOSS_USDT: float = 10.0
+MAX_DD_KILL_SWITCH_PCT: float = 0.25      # 口座MTMピーク比 -25% 到達で全建玉フラット化＋自動停止
 EMERGENCY_SINGLE_LEG_SL_ENABLED: bool = False
-EMERGENCY_SINGLE_LEG_SL_PCT: float = 0.35 # 有効化時の異常破綻保護専用閾値
+EMERGENCY_SINGLE_LEG_SL_PCT: float = 0.35 # 旧設定互換用 (通常SLは無効)
+CATASTROPHIC_HARD_CAP_ENABLED: bool = True
+CATASTROPHIC_SINGLE_LEG_LOSS_PCT: float = 0.45  # 単銘柄異常暴騰/暴落 (-45%) 緊急破綻ハードキャップ
+DELTA_IMBALANCE_MAX_RATIO: float = 0.25   # 片張り不均衡閾値 |Long-Short|/target > 25% で自動中立化/全決済
+MAX_SINGLE_ORDER_NOTIONAL_USDT: float = 500.0   # 1注文あたり想定元本ハード上限 (Fetalia_lumin バックエンドガード)
+MARGIN_SAFETY_MULTIPLIER: float = 1.25    # 発注前 availableMargin 必要証拠金安全倍率
+STALE_CANDLE_GUARD_ENABLED: bool = True
+STALE_CANDLE_MAX_AGE_SECONDS: float = 900.0     # 最新確定1h足クローズ鮮度上限 (15分)
+CROSS_EXCHANGE_FR_DIVERGENCE_WARN_BPS: float = 5.0  # Binance vs BingX 8h換算FR乖離警告閾値 (5bps = 年率約55%)
+AUDIT_MAX_ONE_WAY_COST_BPS: float = 8.5   # Stage 1 実効片道総コスト合格ライン (PROJECT_RULES §10 準拠)
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -150,5 +160,6 @@ DATA_DIR: Path = BASE_DIR / "Data"
 STATE_PATH: Path = DATA_DIR / "ls_state.json"
 TRADES_HISTORY_PATH: Path = DATA_DIR / "trades_history.json"
 HEARTBEAT_PATH: Path = DATA_DIR / "bot_heartbeat.json"
+REBALANCE_AUDIT_JSONL_PATH: Path = DATA_DIR / "ls_rebalance_audit.jsonl"
 BOT1_STATE_PATH: Path = PARENT_DIR / "Data" / "bot_state.json"
 BOT1_HEARTBEAT_PATH: Path = PARENT_DIR / "Data" / "bot_heartbeat.json"

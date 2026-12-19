@@ -115,6 +115,48 @@ def parse_rebalance_log_blocks(log_text: str) -> Dict[str, Dict[str, Any]]:
     return blocks
 
 
+def load_rebalance_audit_jsonl(jsonl_path: Path = cfg.REBALANCE_AUDIT_JSONL_PATH) -> Dict[str, Dict[str, Any]]:
+    """Load structured rebalance records from Data/ls_rebalance_audit.jsonl keyed by slot_id."""
+    blocks: Dict[str, Dict[str, Any]] = {}
+    if not jsonl_path.exists():
+        return blocks
+    for raw_line in jsonl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        sk = str(rec.get("slot") or "").strip()
+        if not sk:
+            continue
+        blocks[sk] = {
+            "slot": sk,
+            "partial": bool(rec.get("partial", False)),
+            "longs": {str(k).upper(): float(v) for k, v in (rec.get("longs") or {}).items()},
+            "shorts": {str(k).upper(): float(v) for k, v in (rec.get("shorts") or {}).items()},
+            "equity": float(rec["equity"]) if rec.get("equity") is not None else None,
+            "avg_slip_bps": float(rec["avg_slip_bps"]) if rec.get("avg_slip_bps") is not None else None,
+            "avg_is_bps": float(rec["avg_is_bps"]) if rec.get("avg_is_bps") is not None else None,
+            "duration_sec": float(rec["duration_sec"]) if rec.get("duration_sec") is not None else None,
+        }
+    return blocks
+
+
+def merge_rebalance_blocks(
+    log_blocks: Dict[str, Dict[str, Any]],
+    jsonl_blocks: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Merge legacy bot_output.log blocks with structured JSONL records (JSONL takes precedence per slot)."""
+    merged = dict(log_blocks or {})
+    for sk, rec in (jsonl_blocks or {}).items():
+        merged[sk] = rec
+    return merged
+
+
 def evaluate_graduation_gates(
     state: Dict[str, Any],
     log_blocks: Dict[str, Dict[str, Any]],
@@ -152,14 +194,19 @@ def evaluate_graduation_gates(
     else:
         g1_status = "IN_PROGRESS"
 
-    # Gate 2: Theory BT vs Live Reproducibility & Real Cost <= 8.0 bps
-    est_one_way_bps = (5.0 + avg_slip) if avg_slip is not None else None
+    # Gate 2: Theory BT vs Live Reproducibility & Real Cost <= AUDIT_MAX_ONE_WAY_COST_BPS (Taker 6.0 bps + slippage)
+    taker_fee_bps = round(float(getattr(cfg, "TAKER_FEE_RATE", 0.0006)) * 10000.0, 2)
+    max_one_way_bps = float(getattr(cfg, "AUDIT_MAX_ONE_WAY_COST_BPS", 8.5))
+    is_vals = [float(v["avg_is_bps"]) for v in grad_blocks.values() if v.get("avg_is_bps") is not None]
+    avg_is_bps = round(float(np.mean(is_vals)), 2) if is_vals else None
+    est_one_way_bps = (taker_fee_bps + avg_slip) if avg_slip is not None else None
+    est_is_one_way_bps = (taker_fee_bps + avg_is_bps) if avg_is_bps is not None else None
     g2_issues: List[str] = []
     sym_match_pct = (bt_reconcile or {}).get("symbol_match_pct")
     if sym_match_pct is not None and sym_match_pct < 95.0:
         g2_issues.append(f"SYMBOL_MATCH={sym_match_pct:.1f}%<95%")
-    if est_one_way_bps is not None and est_one_way_bps > 8.0:
-        g2_issues.append(f"ONE_WAY_COST={est_one_way_bps:.2f}bps>8.0bps")
+    if est_one_way_bps is not None and est_one_way_bps > max_one_way_bps:
+        g2_issues.append(f"ONE_WAY_COST={est_one_way_bps:.2f}bps>{max_one_way_bps:.1f}bps")
     if g2_issues:
         g2_status = "FAIL"
     elif done_slots >= target_slots and sym_match_pct is not None:
@@ -213,7 +260,11 @@ def evaluate_graduation_gates(
         },
         "gate2_reproducibility": {
             "status": g2_status,
+            "taker_fee_bps": taker_fee_bps,
             "est_one_way_cost_bps": round(est_one_way_bps, 2) if est_one_way_bps is not None else None,
+            "avg_is_bps": avg_is_bps,
+            "est_is_one_way_cost_bps": round(est_is_one_way_bps, 2) if est_is_one_way_bps is not None else None,
+            "max_one_way_cost_bps": max_one_way_bps,
             "bt_reconcile": bt_reconcile,
             "income_summary": income_summary,
             "issues": g2_issues,
@@ -258,7 +309,10 @@ async def run_audit(mode: str = "demo", use_exchange: bool = True, max_slots: in
     state = json.loads(cfg.STATE_PATH.read_text(encoding="utf-8")) if cfg.STATE_PATH.exists() else {}
     log_path = cfg.DATA_DIR / "bot_output.log"
     log_text = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.exists() else ""
-    log_blocks = parse_rebalance_log_blocks(log_text)
+    log_blocks = merge_rebalance_blocks(
+        parse_rebalance_log_blocks(log_text),
+        load_rebalance_audit_jsonl(cfg.REBALANCE_AUDIT_JSONL_PATH),
+    )
 
     start_slot = str(state.get("graduation_start_slot") or "")
     grad_slot_keys = sorted([k for k in log_blocks.keys() if (not start_slot) or (k >= start_slot)])[-max_slots:]
@@ -379,7 +433,10 @@ def main() -> None:
     g2 = res["gate2_reproducibility"]
     inc = g2.get("income_summary") or {}
     rec = g2.get("bt_reconcile") or {}
-    print(f"[Gate 2 理論再現性]  {g2['status']:<12s} | 銘柄一致={rec.get('symbol_match_pct')}% | 推定片道コスト={g2['est_one_way_cost_bps']}bps (上限8.0bps)")
+    print(
+        f"[Gate 2 理論再現性]  {g2['status']:<12s} | 銘柄一致={rec.get('symbol_match_pct')}% | "
+        f"推定片道コスト={g2['est_one_way_cost_bps']}bps (Taker {g2.get('taker_fee_bps', 6.0)}bps+slip, 上限{g2.get('max_one_way_cost_bps', 8.5)}bps)"
+    )
     if inc:
         print(f"   └ 実収支(/user/income): 実現={inc['realized_pnl_usdt']:+.4f} 手数料={inc['trading_fee_usdt']:+.4f} 実FR={inc['funding_fee_usdt']:+.4f} 含み={inc['unrealized_pnl_usdt']:+.4f} -> 純MTM={inc['total_net_mtm_usdt']:+.4f} USDT")
     g3 = res["gate3_sizing_and_isolation"]

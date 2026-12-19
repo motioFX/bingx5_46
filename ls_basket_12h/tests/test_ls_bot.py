@@ -37,7 +37,8 @@ from unified_portfolio_summary import collect_bingx_portfolio_snapshot, format_s
 
 def _make_synthetic_universe(n_syms: int = 30, n_bars: int = 750, with_fr: bool = True) -> dict[str, pd.DataFrame]:
     rng = np.random.default_rng(42)
-    ts = 1_700_000_000 + np.arange(n_bars, dtype=np.int64) * 3600
+    latest_closed_open = (int(time.time()) // 3600 - 1) * 3600
+    ts = (latest_closed_open - (n_bars - 1) * 3600) + np.arange(n_bars, dtype=np.int64) * 3600
     out = {}
     for i in range(n_syms):
         sym = f"ALT{i:02d}-USDT"
@@ -259,13 +260,20 @@ class TestBingXLSBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
-            # Pre-seed ALT00-USDT as LONG so LS3 (where ALT00 is worst score -> SHORT) triggers SIDE_FLIP
+            # Pre-seed ALT00-USDT as LONG at current close so LS3 (where ALT00 is worst score -> SHORT) triggers SIDE_FLIP
+            alt0_px = float(syn["ALT00-USDT"]["close"].iloc[-1])
             st_path.write_text(json.dumps({
                 "strategy": cfg.STRATEGY_NAME,
                 "mode": "DEMO",
                 "last_rebalance_slot": "",
                 "positions": {
-                    "ALT00-USDT": {"side": "LONG", "qty": 1.0, "entry_price": 90.0, "last_price": 90.0, "notional_usdt": 90.0}
+                    "ALT00-USDT": {
+                        "side": "LONG",
+                        "qty": round(15.0 / alt0_px, 4),
+                        "entry_price": alt0_px,
+                        "last_price": alt0_px,
+                        "notional_usdt": 15.0,
+                    }
                 },
             }), encoding="utf-8")
 
@@ -699,6 +707,8 @@ class TestBingXLSBot(unittest.TestCase):
                 state_path=root / "ls_state.json", trades_path=root / "trades.json", heartbeat_path=root / "hb.json",
             )
             bot.notifier.enabled = False
+            bot.state["virtual_equity_usdt"] = 300.0
+            bot.state["peak_mtm_equity_usdt"] = 300.0
             bot.state["positions"] = {
                 "SOL-USDT": {"side": "LONG", "qty": 1.0, "entry_price": 100.0, "last_price": 100.0, "notional_usdt": 100.0}
             }
@@ -1372,7 +1382,7 @@ class TestBingXLSBot(unittest.TestCase):
         )
         self.assertEqual(res_prog["gate1_stability"]["status"], "IN_PROGRESS")
         self.assertEqual(res_prog["gate2_reproducibility"]["status"], "IN_PROGRESS")
-        self.assertAlmostEqual(res_prog["gate2_reproducibility"]["est_one_way_cost_bps"], 7.10, places=2)
+        self.assertAlmostEqual(res_prog["gate2_reproducibility"]["est_one_way_cost_bps"], 8.10, places=2)
         self.assertEqual(res_prog["gate3_sizing_and_isolation"]["status"], "IN_PROGRESS")
         self.assertAlmostEqual(res_prog["gate3_sizing_and_isolation"]["max_leg_weight_pct"], 16.7, places=1)
 
@@ -1561,6 +1571,283 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertTrue(r_off["executed"])
             self.assertAlmostEqual(bot.state["current_side_lev"], 0.35, places=2)
             self.assertLess(r_off["side_notional"], r_on["side_notional"] * 0.5)
+
+    def test_phase_a_client_order_id_and_ledger_guard_boundaries(self) -> None:
+        """Phase A #1/#2: deterministic clientOrderId + Fetalia_lumin StrategyLedgerGuard boundaries."""
+        from ls_order_guard import StrategyLedgerGuard, build_client_order_id, is_bot4_client_order_id
+
+        cid = build_client_order_id("2026-12-20T05", "OPEN", "1000PEPE-USDT", seq=7)
+        self.assertTrue(is_bot4_client_order_id(cid))
+        self.assertLessEqual(len(cid), 36)
+        self.assertEqual(cid, build_client_order_id("2026-12-20T05", "OPEN", "1000PEPE-USDT", seq=7))
+        self.assertFalse(is_bot4_client_order_id("BOT1-SOL-123"))
+
+        guard = StrategyLedgerGuard()
+        owned = {"SOL-USDT": {"side": "LONG", "qty": 2.0, "entry_price": 100.0}}
+        spec = {"min_usdt": 5.0, "min_qty": 0.01}
+
+        # Block closing foreign symbol (Bot #1-3 protection)
+        r_for = guard.validate_order("CLOSE", "BTC-USDT", "LONG", 1.0, 90000.0, owned, spec)
+        self.assertFalse(r_for["allowed"])
+        self.assertEqual(r_for["reason"], "NOT_IN_BOT4_LEDGER")
+
+        # Block closing opposite side on owned symbol
+        r_side = guard.validate_order("CLOSE", "SOL-USDT", "SHORT", 1.0, 100.0, owned, spec)
+        self.assertFalse(r_side["allowed"])
+        self.assertEqual(r_side["reason"], "SIDE_MISMATCH_IN_LEDGER")
+
+        # Cap close qty strictly to Bot #4 ledger qty
+        r_cap = guard.validate_order("CLOSE", "SOL-USDT", "LONG", 5.0, 100.0, owned, spec)
+        self.assertTrue(r_cap["allowed"])
+        self.assertAlmostEqual(r_cap["qty"], 2.0, places=6)
+
+        # Block TRIM that would leave sub-min_usdt dust ($2 remaining < $5 min_usdt)
+        r_dust = guard.validate_order("TRIM", "SOL-USDT", "LONG", 1.98, 100.0, owned, spec)
+        self.assertFalse(r_dust["allowed"])
+        self.assertEqual(r_dust["reason"], "TRIM_LEAVES_DUST")
+
+        # Block OPEN when availableMargin is insufficient or notional exceeds cap
+        r_mrg = guard.validate_order("OPEN", "ADA-USDT", "LONG", 100.0, 1.0, owned, spec, available_margin_usdt=10.0, leverage=10, margin_safety_mult=1.25)
+        self.assertFalse(r_mrg["allowed"])
+        self.assertIn("INSUFFICIENT_AVAILABLE_MARGIN", r_mrg["reason"])
+
+        r_ncap = guard.validate_order("OPEN", "ADA-USDT", "LONG", 1000.0, 1.0, owned, spec, max_order_notional_usdt=500.0)
+        self.assertFalse(r_ncap["allowed"])
+        self.assertIn("SINGLE_ORDER_NOTIONAL_CAP", r_ncap["reason"])
+
+    def test_phase_a_orphan_recovery_and_per_leg_state_persistence(self) -> None:
+        """Phase A #1: recover orphaned fills before Bot #1 lock & persist state per individual leg fill."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bot1_state = root / "bot1_state.json"
+            bot1_state.write_text(json.dumps({"active_positions": {"XRP-USDT": {"side": "LONG"}}}), encoding="utf-8")
+
+            bot = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "ls_state.json", trades_path=root / "trades.json", heartbeat_path=root / "hb.json",
+            )
+            bot.notifier.enabled = False
+            # Simulate crash after sending SOL-USDT open while XRP-USDT belongs to Bot #1
+            bot.state["pending_symbols"] = ["SOL-USDT", "XRP-USDT"]
+            bot.api.get_all_positions_by_leg = AsyncMock(return_value={
+                ("SOL-USDT", "LONG"): {"symbol": "SOL-USDT", "side": "LONG", "qty": 0.15, "entry_price": 100.0, "mark_price": 101.0, "unrealized_pnl": 0.15},
+                ("XRP-USDT", "LONG"): {"symbol": "XRP-USDT", "side": "LONG", "qty": 10.0, "entry_price": 2.0, "mark_price": 2.0, "unrealized_pnl": 0.0},
+            })  # type: ignore[method-assign]
+            bot.api.get_open_orders = AsyncMock(return_value=[])  # type: ignore[method-assign]
+
+            with patch.object(cfg, "BOT1_STATE_PATH", bot1_state):
+                asyncio.run(bot.sync_positions_with_exchange())
+
+            self.assertIn("SOL-USDT", bot.state["positions"])
+            self.assertTrue(bot.state["positions"]["SOL-USDT"].get("recovered_orphan"))
+            # Bot #1 explicit symbol must NEVER be claimed as Bot #4 orphan
+            self.assertNotIn("XRP-USDT", bot.state["positions"])
+
+            # Verify per-leg _save_state() during sequential rebalance (at least 12 saves for 6L+6S opens)
+            syn = _make_synthetic_universe(30, 750)
+            bot2 = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "ls_state2.json", trades_path=root / "trades2.json", heartbeat_path=root / "hb2.json",
+            )
+            bot2.notifier.enabled = False
+            bot2.api.fetch_tradable_symbols = lambda force=False: set(syn.keys())  # type: ignore[method-assign]
+            bot2.api.get_all_positions_by_leg = AsyncMock(return_value={})  # type: ignore[method-assign]
+            bot2.api.get_open_orders = AsyncMock(return_value=[])  # type: ignore[method-assign]
+            bot2.api.fetch_bingx_funding_rates_async = AsyncMock(return_value={})  # type: ignore[method-assign]
+            bot2.api.get_spec = lambda _s: {"qty_precision": 3.0, "price_precision": 4.0, "min_qty": 0.001, "min_usdt": 5.0}  # type: ignore[method-assign]
+            bot2.api.place_market_order_guarded = AsyncMock(
+                return_value={"ok": True, "fill_price": 100.0, "qty": 0.15, "order_type": "MARKET", "slippage_bps": 1.0}
+            )  # type: ignore[method-assign]
+            save_calls = 0
+            orig_save = bot2._save_state
+
+            def _counting_save() -> None:
+                nonlocal save_calls
+                save_calls += 1
+                orig_save()
+
+            bot2._save_state = _counting_save  # type: ignore[method-assign]
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot2.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            self.assertGreaterEqual(save_calls, 12)
+            # Every order call must carry deterministic LS4- clientOrderId
+            for call in bot2.api.place_market_order_guarded.call_args_list:
+                self.assertTrue(str(call.kwargs.get("client_order_id", "")).startswith("LS4-"))
+
+    def test_phase_a_catastrophic_hard_cap_and_mtm_kill_switches(self) -> None:
+        """Phase A #2/#3: -45% single-leg hard cap + MTM Daily CB (-10%) & Peak DD (-25%) flatten + halt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Catastrophic single-leg short squeeze (+60% -> -60% return) triggers hard cap on that leg only
+            bot = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "s1.json", trades_path=root / "t1.json", heartbeat_path=root / "h1.json",
+            )
+            bot.notifier.enabled = False
+            bot.state["virtual_equity_usdt"] = 200.0
+            bot.state["peak_mtm_equity_usdt"] = 200.0
+            bot.state["positions"] = {
+                "MEME-USDT": {"side": "SHORT", "qty": 10.0, "entry_price": 1.0, "last_price": 1.0, "notional_usdt": 10.0},
+                "SOL-USDT": {"side": "LONG", "qty": 0.1, "entry_price": 100.0, "last_price": 100.0, "notional_usdt": 10.0},
+            }
+            bot.api.fetch_book_ticker = lambda s: (1.59, 1.60) if s == "MEME-USDT" else (100.0, 100.1)  # type: ignore[method-assign]
+            bot.api.close_position_market = AsyncMock(return_value={"ok": True, "fill_price": 1.60, "qty": 10.0, "order_type": "MARKET_CLOSE", "slippage_bps": 2.0})  # type: ignore[method-assign]
+            asyncio.run(bot.check_emergency_stops())
+            self.assertNotIn("MEME-USDT", bot.state["positions"])
+            self.assertIn("SOL-USDT", bot.state["positions"])
+            self.assertFalse(bot.state["kill_switch_triggered"])
+
+            # 2) MTM Daily CB (-10% purely from unrealized PnL -> flatten ALL & halt)
+            bot2 = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "s2.json", trades_path=root / "t2.json", heartbeat_path=root / "h2.json",
+            )
+            bot2.notifier.enabled = False
+            bot2.state["virtual_equity_usdt"] = 100.0
+            bot2.state["peak_mtm_equity_usdt"] = 100.0
+            bot2.state["daily_realized_pnl"] = 0.0
+            bot2.state["positions"] = {
+                "A-USDT": {"side": "LONG", "qty": 1.0, "entry_price": 50.0, "last_price": 50.0, "notional_usdt": 50.0},
+                "B-USDT": {"side": "SHORT", "qty": 1.0, "entry_price": 50.0, "last_price": 50.0, "notional_usdt": 50.0},
+            }
+            bot2.api.fetch_book_ticker = lambda s: (44.0, 44.1) if s == "A-USDT" else (55.9, 56.0)  # type: ignore[method-assign]
+            bot2.api.close_position_market = AsyncMock(return_value={"ok": True, "fill_price": 50.0, "qty": 1.0, "order_type": "MARKET_CLOSE", "slippage_bps": 1.0})  # type: ignore[method-assign]
+            asyncio.run(bot2.check_emergency_stops())
+            self.assertEqual(len(bot2.state["positions"]), 0)
+            self.assertTrue(bot2.state["kill_switch_triggered"])
+            self.assertIn("DAILY_MTM_CB", bot2.state["kill_switch_reason"])
+            res_halt = asyncio.run(bot2.run_rebalance_cycle(force=False))
+            self.assertFalse(res_halt["executed"])
+            self.assertEqual(res_halt["reason"], "KILL_SWITCH_HALTED")
+
+    def test_phase_a_delta_collapse_auto_neutralize_and_unresolvable_flatten(self) -> None:
+        """Phase A #3: >25% one-sided delta imbalance auto-neutralizes; unresolvable collapse flattens & halts."""
+        syn = _make_synthetic_universe(30, 750)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bot = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "s.json", trades_path=root / "t.json", heartbeat_path=root / "h.json",
+            )
+            bot.notifier.enabled = False
+            bot.api.fetch_tradable_symbols = lambda force=False: set(syn.keys())  # type: ignore[method-assign]
+            bot.api.get_all_positions_by_leg = AsyncMock(return_value={})  # type: ignore[method-assign]
+            bot.api.get_open_orders = AsyncMock(return_value=[])  # type: ignore[method-assign]
+            bot.api.fetch_bingx_funding_rates_async = AsyncMock(return_value={})  # type: ignore[method-assign]
+            bot.api.get_spec = lambda _s: {"qty_precision": 3.0, "price_precision": 4.0, "min_qty": 0.001, "min_usdt": 5.0}  # type: ignore[method-assign]
+
+            async def _open_only_long(sym, pside, action, qty, ref_px, client_order_id=None):
+                if pside == "SHORT":
+                    return {"ok": False, "msg": "SHORT_REJECTED"}
+                return {"ok": True, "fill_price": ref_px, "qty": qty, "order_type": "MARKET", "slippage_bps": 1.0}
+
+            bot.api.place_market_order_guarded = _open_only_long  # type: ignore[method-assign]
+            bot.api.close_position_market = AsyncMock(
+                side_effect=lambda sym, pside, qty, ref_px, client_order_id=None: {"ok": True, "fill_price": ref_px, "qty": qty, "order_type": "MARKET_CLOSE", "slippage_bps": 1.0}
+            )  # type: ignore[method-assign]
+
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            from ls_order_guard import evaluate_delta_imbalance
+            d_info = evaluate_delta_imbalance(bot.state["positions"], res["side_notional"])
+            self.assertFalse(d_info["imbalanced"])
+            self.assertGreaterEqual(bot.api.close_position_market.call_count, 5)
+
+    def test_phase_a_stale_candle_avg_price_zero_requery_and_tick_size(self) -> None:
+        """Phase A #5/#6: stale candle block, avgPrice==0 requery, normal-spread CLOSE cap, and real tickSize."""
+        from bingx_ls_api import quantize_price_to_tick
+
+        self.assertAlmostEqual(quantize_price_to_tick(1.2341, tick_size=0.0025, price_precision=4), 1.2350, places=6)
+        self.assertAlmostEqual(quantize_price_to_tick(10.07, tick_size=0.05, price_precision=2), 10.05, places=6)
+
+        stale = _make_synthetic_universe(30, 750)
+        for df in stale.values():
+            df["ts_utc"] = df["ts_utc"] - 7200
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bot = BingXLSBot(
+                mode="demo", is_air=False, dry_run=False,
+                state_path=root / "s.json", trades_path=root / "t.json", heartbeat_path=root / "h.json",
+            )
+            bot.notifier.enabled = False
+            bot.api.fetch_tradable_symbols = lambda force=False: set(stale.keys())  # type: ignore[method-assign]
+            bot.api.get_all_positions_by_leg = AsyncMock(return_value={})  # type: ignore[method-assign]
+            bot.api.get_open_orders = AsyncMock(return_value=[])  # type: ignore[method-assign]
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(stale.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=stale), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res_st = asyncio.run(bot.run_rebalance_cycle(force=True))
+            self.assertFalse(res_st["executed"])
+            self.assertEqual(res_st["reason"], "STALE_CANDLE_DATA")
+
+        async def _run_api() -> None:
+            api = BingXLSAPI(mode="demo", is_air=False)
+            api.api_key = "k"
+            api.secret_key = "s"
+            api.get_spec = lambda _s: {"qty_precision": 2.0, "price_precision": 4.0, "tick_size": 0.0001, "min_qty": 0.01, "min_usdt": 5.0}  # type: ignore[method-assign]
+            api.ensure_leverage = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            api.cancel_all_orders = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            api.fetch_book_ticker = lambda _s: (99.95, 100.05)  # type: ignore[method-assign]
+            api.get_all_positions_by_leg = AsyncMock(return_value={("SOL-USDT", "LONG"): {"qty": 1.25}})  # type: ignore[method-assign]
+            api.get_order_status = AsyncMock(return_value={"status": "FILLED", "avg_price": 99.88, "executed_qty": 1.25})  # type: ignore[method-assign]
+            sent: list[dict] = []
+
+            async def _fake_req(method, endpoint, params=None, signed=False):
+                sent.append(dict(params or {}))
+                return {"code": 0, "data": {"order": {"orderId": "MKT_0_PX", "avgPrice": "0", "executedQty": "0"}}}
+
+            api._request = _fake_req  # type: ignore[method-assign]
+            res = await api.close_position_market("SOL-USDT", "LONG", 3.0, 100.0, client_order_id="LS4-26122005-CL-SOL-01")
+            self.assertTrue(res["ok"])
+            self.assertAlmostEqual(sent[0]["quantity"], 1.25, places=4)
+            self.assertEqual(sent[0]["clientOrderId"], "LS4-26122005-CL-SOL-01")
+            self.assertAlmostEqual(res["fill_price"], 99.88, places=4)
+            api.get_order_status.assert_awaited()
+
+        asyncio.run(_run_api())
+
+    def test_phase_a_audit_jsonl_persistence_and_watchdog_script_invariants(self) -> None:
+        """Phase A #4: structured ls_rebalance_audit.jsonl survives empty bot_output.log & watchdog script invariants."""
+        from audit_bt_vs_live import load_rebalance_audit_jsonl, merge_rebalance_blocks
+
+        syn = _make_synthetic_universe(30, 750)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audit_p = root / "ls_rebalance_audit.jsonl"
+            bot = BingXLSBot(
+                mode="demo", is_air=True, dry_run=False,
+                state_path=root / "s.json", trades_path=root / "t.json", heartbeat_path=root / "h.json",
+                audit_jsonl_path=audit_p,
+            )
+            bot.notifier.enabled = False
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+            self.assertTrue(res["executed"])
+            self.assertTrue(audit_p.exists())
+            loaded = load_rebalance_audit_jsonl(audit_p)
+            self.assertIn(res["slot"], loaded)
+            self.assertEqual(len(loaded[res["slot"]]["longs"]), 6)
+            merged = merge_rebalance_blocks({}, loaded)
+            self.assertIn(res["slot"], merged)
+
+        sh_path = LS_DIR / "check_and_restart.sh"
+        raw_bytes = sh_path.read_bytes()
+        self.assertNotIn(b"\r\n", raw_bytes)
+        sh_txt = raw_bytes.decode("utf-8")
+        self.assertIn('>> "$LOG_FILE"', sh_txt)
+        self.assertNotIn(' > "$LOG_FILE"', sh_txt)
+        self.assertIn("resolve_mode_flag", sh_txt)
+        self.assertIn('"$mode_flag" --loop', sh_txt)
 
 
 if __name__ == "__main__":
