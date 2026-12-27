@@ -251,6 +251,36 @@ def compute_vol_target_side_leverage(
     return round(clipped, 4), round(ann_vol, 4)
 
 
+def compute_abs_ker_from_closes(
+    closes: Sequence[float],
+    lookback_hours: int = cfg.PLAN3_E1_KER_LOOKBACK_HOURS,
+) -> Optional[float]:
+    """Compute strictly causal price-based abs Kaufman Efficiency Ratio over trailing `lookback_hours`.
+
+    Matches Colab `_ker_1d(arr, w)` 1:1:
+      net = close[t] - close[t - w]
+      path = sum_{i=1..w} |close[t - w + i] - close[t - w + i - 1]|
+      abs_ker = |net| / path  (0.0 if path <= 1e-12; None if insufficient or non-finite data)
+    """
+    w = max(1, int(lookback_hours))
+    if closes is None:
+        return None
+    try:
+        arr = np.asarray(closes, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 1 or len(arr) < w + 1:
+        return None
+    win = arr[-(w + 1):]
+    if not np.all(np.isfinite(win)):
+        return None
+    net = float(win[-1] - win[0])
+    path = float(np.sum(np.abs(np.diff(win))))
+    if not math.isfinite(path) or path <= 1e-12:
+        return 0.0
+    return float(abs(net) / path)
+
+
 def compute_plan3_market_inputs(
     features: Dict[str, Dict[str, float]],
     short_syms: Sequence[str],
@@ -301,11 +331,20 @@ def compute_plan3_side_leverage(
     sh_high: float = cfg.PLAN3_SH_HIGH,
     sh_mult_low: float = cfg.PLAN3_SH_MULT_LOW,
     sh_mult_high: float = cfg.PLAN3_SH_MULT_HIGH,
+    btc_abs_ker_168: Optional[float] = None,
+    eth_abs_ker_168: Optional[float] = None,
+    ker7_boost_enabled: bool = False,
+    ker7_low: float = cfg.PLAN3_E1_KER_LOW,
+    ker7_high: float = cfg.PLAN3_E1_KER_HIGH,
+    ker7_mult_low: float = cfg.PLAN3_E1_MULT_LOW,
+    ker7_mult_high: float = cfg.PLAN3_E1_MULT_HIGH,
+    mode_label: Optional[str] = None,
 ) -> Tuple[float, Dict[str, Any]]:
-    """Compute strictly causal Plan3 (0.78 * BTC14d * Squeeze * Sh28) dynamic side leverage.
+    """Compute strictly causal Plan3 (or Plan3 E1 with BTC+ETH 7d abs KER168 boost) dynamic side leverage.
 
-    Mathematically 100% identical to Colab Cell 9 (Plan3 0.78, 0.35-1.15x).
-    Any missing/NaN causal input safely falls back to neutral multiplier 1.0.
+    - ker7_boost_enabled=False (PLAN3_EDGE): 100% identical to Colab Cell 9 (0.78 * BTC14d * Squeeze * Sh28, 0.35-1.15x).
+    - ker7_boost_enabled=True  (PLAN3_E1):   100% identical to Colab E1 (0.78 * BTC14d * BE_aKER7_Boost * Squeeze * Sh28, 0.35-1.35x).
+    Any missing/NaN causal input safely falls back (BTC+ETH -> valid side -> neutral 1.0).
     """
     # 1) BTC 14d macro regime multiplier
     btc_val: Optional[float] = None
@@ -350,10 +389,34 @@ def compute_plan3_side_leverage(
             u_s = float(np.clip((sh_val - float(sh_low)) / span_s, 0.0, 1.0))
             sh_mult = float(sh_mult_low) + u_s * (float(sh_mult_high) - float(sh_mult_low))
 
-    raw_lev = float(base_lev) * btc_mult * sqz_mult * sh_mult
+    # 4) Optional E1 BTC+ETH 7d abs KER168 trend boost multiplier (boost-only: >= 1.00x)
+    btc_k_val = float(btc_abs_ker_168) if (btc_abs_ker_168 is not None and math.isfinite(float(btc_abs_ker_168))) else None
+    eth_k_val = float(eth_abs_ker_168) if (eth_abs_ker_168 is not None and math.isfinite(float(eth_abs_ker_168))) else None
+    be_k_val: Optional[float] = None
+    ker7_source = "DISABLED"
+    ker7_mult = 1.0
+    if ker7_boost_enabled:
+        if btc_k_val is not None and eth_k_val is not None:
+            be_k_val = 0.5 * (btc_k_val + eth_k_val)
+            ker7_source = "BTC+ETH"
+        elif btc_k_val is not None:
+            be_k_val = btc_k_val
+            ker7_source = "BTC_ONLY"
+        elif eth_k_val is not None:
+            be_k_val = eth_k_val
+            ker7_source = "ETH_ONLY"
+        else:
+            ker7_source = "FALLBACK_NEUTRAL"
+
+        if be_k_val is not None:
+            span_k = max(1e-9, float(ker7_high) - float(ker7_low))
+            u_k = float(np.clip((be_k_val - float(ker7_low)) / span_k, 0.0, 1.0))
+            ker7_mult = float(ker7_mult_low) + u_k * (float(ker7_mult_high) - float(ker7_mult_low))
+
+    raw_lev = float(base_lev) * btc_mult * ker7_mult * sqz_mult * sh_mult
     clipped = float(np.clip(raw_lev, float(min_lev), float(max_lev)))
     meta: Dict[str, Any] = {
-        "mode": "PLAN3_EDGE",
+        "mode": str(mode_label) if mode_label else ("PLAN3_E1" if ker7_boost_enabled else "PLAN3_EDGE"),
         "base_lev": round(float(base_lev), 4),
         "btc_ret_336h": round(btc_val, 6) if btc_val is not None else None,
         "btc_mult": round(btc_mult, 4),
@@ -366,7 +429,68 @@ def compute_plan3_side_leverage(
         "raw_lev": round(raw_lev, 4),
         "side_lev": round(clipped, 4),
     }
+    if ker7_boost_enabled:
+        meta.update({
+            "btc_abs_ker_168": round(btc_k_val, 6) if btc_k_val is not None else None,
+            "eth_abs_ker_168": round(eth_k_val, 6) if eth_k_val is not None else None,
+            "be_abs_ker_168": round(be_k_val, 6) if be_k_val is not None else None,
+            "ker7_source": ker7_source,
+            "ker7_mult": round(ker7_mult, 4),
+        })
     return round(clipped, 4), meta
+
+
+def compute_plan4_side_leverage(
+    slot_base_returns: Sequence[float],
+    btc_ret_336h: Optional[float] = None,
+    xs_med_ret_24h: Optional[float] = None,
+    fr_short_min_24h: Optional[float] = None,
+    rebal_hours: int = 12,
+    base_lev: float = cfg.PLAN4_BASE_LEV,
+    min_lev: float = cfg.PLAN4_MIN_SIDE_LEV,
+    max_lev: float = cfg.PLAN4_MAX_SIDE_LEV,
+    **kwargs: Any,
+) -> Tuple[float, Dict[str, Any]]:
+    """Compute strictly causal Plan4 (0.90 * BTC14d * Squeeze * Sh28, 0.35-1.20x, zero ETH dependency) side leverage."""
+    return compute_plan3_side_leverage(
+        slot_base_returns=slot_base_returns,
+        btc_ret_336h=btc_ret_336h,
+        xs_med_ret_24h=xs_med_ret_24h,
+        fr_short_min_24h=fr_short_min_24h,
+        rebal_hours=rebal_hours,
+        base_lev=base_lev,
+        min_lev=min_lev,
+        max_lev=max_lev,
+        ker7_boost_enabled=False,
+        mode_label="PLAN4",
+        **kwargs,
+    )
+
+
+def compute_plan3_e1_side_leverage(
+    slot_base_returns: Sequence[float],
+    btc_ret_336h: Optional[float] = None,
+    btc_abs_ker_168: Optional[float] = None,
+    eth_abs_ker_168: Optional[float] = None,
+    xs_med_ret_24h: Optional[float] = None,
+    fr_short_min_24h: Optional[float] = None,
+    rebal_hours: int = 12,
+    max_lev: float = cfg.PLAN3_E1_MAX_SIDE_LEV,
+    **kwargs: Any,
+) -> Tuple[float, Dict[str, Any]]:
+    """Compute strictly causal Plan3 E1 (BTC+ETH 7d abs KER168 boost-only, 0.35-1.35x) side leverage."""
+    return compute_plan3_side_leverage(
+        slot_base_returns=slot_base_returns,
+        btc_ret_336h=btc_ret_336h,
+        xs_med_ret_24h=xs_med_ret_24h,
+        fr_short_min_24h=fr_short_min_24h,
+        rebal_hours=rebal_hours,
+        max_lev=max_lev,
+        btc_abs_ker_168=btc_abs_ker_168,
+        eth_abs_ker_168=eth_abs_ker_168,
+        ker7_boost_enabled=True,
+        **kwargs,
+    )
 
 
 def compute_effective_basket_sizing(
@@ -440,6 +564,127 @@ def _normalize_side_weights(
     return {s: round(float(alloc[i]), 2) for i, s in enumerate(syms)}
 
 
+def compute_fresh_listing_vitality(
+    universe_symbols: Sequence[str],
+    onboard_sec_by_sym: Optional[Dict[str, int]],
+    med_daily_vol_usd_by_sym: Optional[Dict[str, float]],
+    all_alt_onboard_secs: Optional[Sequence[int]],
+    now_ts_sec: float,
+    min_age_days: float = cfg.FRESH_LISTING_MIN_AGE_DAYS,
+    max_age_days: float = cfg.FRESH_LISTING_MAX_AGE_DAYS,
+    min_med_vol_usd: float = cfg.FRESH_LISTING_MIN_MED_DAILY_VOL_USD,
+    scarce_mult: float = cfg.FRESH_LISTING_SCARCE_MULT,
+    dry_mult: float = cfg.FRESH_LISTING_DRY_MULT,
+    gate_enabled: bool = cfg.FRESH_LISTING_GATE_ENABLED,
+    api_ok: bool = True,
+) -> Dict[str, Any]:
+    """Compute strictly causal Fresh-Listing Vitality metrics and G10 prerequisite gate multiplier.
+
+    G10 rule (validated on cutoff-free 180-coin panel across all 12 UTC phases):
+      - HV10_Fr180 >= 2 -> 1.00x (ACTIVE)
+      - HV10_Fr180 == 1 -> 0.50x (SCARCE: half leverage; historical standalone Sharpe -0.65)
+      - HV10_Fr180 == 0 -> 0.00x (DRY: prerequisite unmet -> flatten & standby when gate_enabled=True)
+
+    Safety invariant:
+      - When `api_ok=False` (external metadata outage), NEVER falsely flatten positions:
+        `applied_gate_mult = 1.0`, `should_pause = False`, `regime = "API_FALLBACK"`.
+      - When `gate_enabled=False` (read-only monitoring mode), `applied_gate_mult = 1.0`, `should_pause = False`,
+        while `raw_gate_mult` and `regime` remain accurately computed for Discord/log visibility.
+    """
+    now_s = float(now_ts_sec)
+    ob_map = {str(k).strip().upper(): int(v) for k, v in (onboard_sec_by_sym or {}).items() if v is not None and int(v) > 0}
+    vol_map = {
+        str(k).strip().upper(): float(v)
+        for k, v in (med_daily_vol_usd_by_sym or {}).items()
+        if v is not None and math.isfinite(float(v)) and float(v) >= 0.0
+    }
+
+    # Causal BN_new90d across all Binance USDT-M perpetual alts
+    cutoff_90d = now_s - 90.0 * 86400.0
+    bn_new90d = 0
+    if all_alt_onboard_secs:
+        for ts_ob in all_alt_onboard_secs:
+            ts_f = float(ts_ob)
+            if cutoff_90d <= ts_f <= now_s:
+                bn_new90d += 1
+
+    if not api_ok:
+        return {
+            "api_ok": False,
+            "gate_enabled": bool(gate_enabled),
+            "universe_count": len(universe_symbols),
+            "bn_new90d": bn_new90d,
+            "fr180_cnt": 0,
+            "hv10_fr180": 0,
+            "hv10_symbols": [],
+            "fr180_vsh_pct": 0.0,
+            "regime": "API_FALLBACK",
+            "raw_gate_mult": 1.0,
+            "applied_gate_mult": 1.0,
+            "should_pause": False,
+        }
+
+    fr180_cnt = 0
+    hv10_syms: List[str] = []
+    tot_vol = 0.0
+    fr180_vol = 0.0
+    seen: Set[str] = set()
+    for raw_s in (universe_symbols or []):
+        su = str(raw_s).strip().upper()
+        if not su or su in seen:
+            continue
+        seen.add(su)
+        v_usd = vol_map.get(su, 0.0)
+        tot_vol += v_usd
+        ob_s = ob_map.get(su)
+        if ob_s is None:
+            continue
+        age_days = (now_s - float(ob_s)) / 86400.0
+        if float(min_age_days) <= age_days <= float(max_age_days):
+            fr180_cnt += 1
+            fr180_vol += v_usd
+            if v_usd >= float(min_med_vol_usd):
+                hv10_syms.append(su)
+
+    hv10_cnt = len(hv10_syms)
+    fr180_vsh_pct = (fr180_vol / tot_vol * 100.0) if tot_vol > 1e-6 else 0.0
+
+    if hv10_cnt == 0:
+        regime = "DRY"
+        raw_mult = float(dry_mult)
+    elif hv10_cnt == 1:
+        regime = "SCARCE"
+        raw_mult = float(scarce_mult)
+    elif hv10_cnt <= 3:
+        regime = "LOW"
+        raw_mult = 1.0
+    elif hv10_cnt <= 7:
+        regime = "MID"
+        raw_mult = 1.0
+    else:
+        regime = "BOOM"
+        raw_mult = 1.0
+
+    raw_mult = float(np.clip(raw_mult, 0.0, 1.0))
+    applied_mult = raw_mult if bool(gate_enabled) else 1.0
+    should_pause = bool(gate_enabled and applied_mult <= 1e-6)
+
+    return {
+        "api_ok": True,
+        "gate_enabled": bool(gate_enabled),
+        "universe_count": len(seen),
+        "bn_new90d": int(bn_new90d),
+        "fr180_cnt": int(fr180_cnt),
+        "hv10_fr180": int(hv10_cnt),
+        "hv10_symbols": sorted(hv10_syms),
+        "fr180_vsh_pct": round(float(fr180_vsh_pct), 2),
+        "regime": regime,
+        "raw_gate_mult": round(raw_mult, 4),
+        "applied_gate_mult": round(applied_mult, 4),
+        "should_pause": should_pause,
+    }
+
+
 def select_rebalance_targets(
     features: Dict[str, Dict[str, float]],
     current_long_syms: Optional[Iterable[str]] = None,
@@ -450,6 +695,7 @@ def select_rebalance_targets(
     min_leg_notional: float = cfg.MIN_LEG_NOTIONAL_USDT,
     min_valid_symbols: int = cfg.MIN_VALID_SYMBOLS,
     weight_scheme: Optional[str] = None,
+    short_excluded_symbols: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Select target Long/Short basket using Asymmetric Hysteresis (6->9) and configured weighting (default EQUAL 1/K)."""
     n_valid = len(features)
@@ -470,15 +716,22 @@ def select_rebalance_targets(
         return float(features[s].get("score_short", features[s]["score"]))
 
     ranked_long_desc = sorted(features.keys(), key=lambda s: (-_sc_l(s), s))
-    ranked_short_asc = sorted(features.keys(), key=lambda s: (_sc_s(s), s))
+    short_excl: Set[str] = {str(s).strip().upper() for s in (short_excluded_symbols or []) if str(s).strip()}
+    short_eligible = [s for s in features.keys() if s not in short_excl]
     k_eff = max(1, min(int(top_k), n_valid // 3))
+    if len(short_eligible) < k_eff + 2:
+        # Fail-safe fallback: never starve short leg if almost all coins are young
+        short_eligible = list(features.keys())
+        short_excl = set()
+    ranked_short_asc = sorted(short_eligible, key=lambda s: (_sc_s(s), s))
     exit_k = max(k_eff + 1, min(int(hyst_exit_k), n_valid // 2))
+    exit_k_s = max(k_eff + 1, min(exit_k, len(ranked_short_asc)))
 
     top_keep: Set[str] = set(ranked_long_desc[:exit_k])
-    bot_keep: Set[str] = set(ranked_short_asc[:exit_k])
+    bot_keep: Set[str] = set(ranked_short_asc[:exit_k_s])
 
     cur_l = [str(s).strip().upper() for s in (current_long_syms or []) if str(s).strip().upper() in features]
-    cur_s = [str(s).strip().upper() for s in (current_short_syms or []) if str(s).strip().upper() in features]
+    cur_s = [str(s).strip().upper() for s in (current_short_syms or []) if str(s).strip().upper() in features and str(s).strip().upper() not in short_excl]
 
     kept_l = sorted([s for s in dict.fromkeys(cur_l) if s in top_keep and s not in bot_keep], key=lambda s: (-_sc_l(s), s))
     kept_s = sorted([s for s in dict.fromkeys(cur_s) if s in bot_keep and s not in top_keep], key=lambda s: (_sc_s(s), s))

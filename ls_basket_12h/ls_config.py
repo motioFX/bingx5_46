@@ -18,11 +18,13 @@ BINGX_DEMO_REST_URL: str = "https://open-api-vst.bingx.com"
 BINGX_LIVE_REST_URL: str = "https://open-api.bingx.com"
 BINANCE_FAPI_KLINES_URL: str = "https://fapi.binance.com/fapi/v1/klines"
 BINANCE_FAPI_FR_URL: str = "https://fapi.binance.com/fapi/v1/fundingRate"
+BINANCE_FAPI_EXCHANGE_INFO_URL: str = "https://fapi.binance.com/fapi/v1/exchangeInfo"
+BINANCE_FAPI_TICKER_24H_URL: str = "https://fapi.binance.com/fapi/v1/ticker/24hr"
 
 # ---------------------------------------------------------------------------
-# Strategy SSoT (2021-2026 6年・全12位相6/6全勝・2026後半12/12全勝・完全等金額検証済み E7-ASYM-EQ)
+# Strategy SSoT (2021-2026 6年・180銘柄全12位相検証済み E7-ASYM-EQ + PLAN4 + B2 + G10 + S>=90d)
 # ---------------------------------------------------------------------------
-STRATEGY_NAME: str = "E7_ASYM_EQ_L_OF720_S_VKER720_VT25_Hyst6to9_12h"
+STRATEGY_NAME: str = "E7_ASYM_EQ_PLAN4_B2_G10_S90d_12h"
 WEIGHT_SCHEME: str = "EQUAL"  # "EQUAL": 完全等金額(1/K=16.7%, 単一銘柄偏重ゼロ) / "INV_VOL": 旧逆ボラ加重(比較互換用)
 
 # 検証済み 59 アルト（BingX 本番 59/59 上場・VST デモ 58/59 上場；稼働先非上場銘柄は実行時に自動除外）
@@ -83,8 +85,8 @@ RESIZE_DIFF_THRESHOLD_USDT: float = 2.5   # 継続保有銘柄の最小リサイ
 RESIZE_DIFF_PCT: float = 0.20             # 継続保有銘柄の比率リサイズ閾値 (20%未満スキップで回転費抑制)
 LEVERAGE: int = 10
 
-# 動的サイジングモード切替 ("VT25": 2週間卒業観察中の現行SSoT維持 / "PLAN3_EDGE": ★案3単体 0.78×BTC14d×Squeeze×Sh28)
-SIZING_MODE: str = "VT25"
+# 動的サイジングモード切替 ("PLAN4": 次期本番仕様 0.90×BTC14d×Squeeze×Sh28 / "VT25": 旧14日ボラターゲット / "PLAN3_EDGE" / "PLAN3_E1")
+SIZING_MODE: str = "PLAN4"
 
 # 動的ボラティリティ・ターゲティング (VT25: 14日=28スロットの因果実現ボラで自動伸縮)
 VOL_TARGET_ENABLED: bool = True
@@ -118,6 +120,50 @@ PLAN3_SH_LOW: float = -2.0
 PLAN3_SH_HIGH: float = 4.0
 PLAN3_SH_MULT_LOW: float = 0.70
 PLAN3_SH_MULT_HIGH: float = 1.25
+
+# 次期動的サイジング ★案4【第一候補】(PLAN4: 0.90×BTC14d×Squeeze×Sh28, 0.35-1.20x, ETH依存ゼロの3因子SSoT)
+# ※ 2021-2026-12-23 全12位相12/12全勝・MedCAGR 209.9%・MedDD -28.5%・MedCalmar 7.17・MedSharpe 2.53・16bps Calmar 4.26
+# ※ MaxDD -30.5% のため初期移行時は現行 MAX_DD_KILL_SWITCH_PCT=0.25 維持で安全確認する
+# ※ 2週間テスト完了後に SIZING_MODE = "PLAN4" へ1行切替（または --sizing-mode plan4）で即時有効化可能
+PLAN4_BASE_LEV: float = 0.90
+PLAN4_MIN_SIDE_LEV: float = 0.35
+PLAN4_MAX_SIDE_LEV: float = 1.20
+
+# 次期動的サイジング ★E1 (PLAN3_E1: 現行Plan3 × BTC+ETH 7日トレンド効率比 abs KER168 ブースト専用)
+# ※ 2021-2026-12-23 全12位相12/12全勝・12位相MedCAGR 208.4%・MedCalmar 7.28・MinCalmar 5.77・16bps Calmar 4.28 検証済み
+# ※ MaxDD -30.7% のため初期移行時は現行 MAX_DD_KILL_SWITCH_PCT=0.25 維持で安全確認する
+# ※ 2週間テスト完了後に SIZING_MODE = "PLAN3_E1" へ1行切替（または --sizing-mode plan3_e1）で即時有効化可能
+PLAN3_E1_ETH_SYMBOL: str = "ETH-USDT"
+PLAN3_E1_KER_LOOKBACK_HOURS: int = 168    # BTC+ETH 7日トレンド効率比 (168h確定足 = 169本必要)
+PLAN3_E1_KER_LOW: float = 0.08            # ブースト開始閾値 (<=0.08は 1.00x 中立・現行Plan3と同一)
+PLAN3_E1_KER_HIGH: float = 0.18           # 最大ブースト到達閾値 (>=0.18で 1.35x)
+PLAN3_E1_MULT_LOW: float = 1.00           # ブースト専用下限 (レンジでも下げない)
+PLAN3_E1_MULT_HIGH: float = 1.35          # ブースト上限倍率
+PLAN3_E1_MAX_SIDE_LEV: float = 1.35       # トレンド発生時のみ片側レバ上限を 1.35x まで解放
+
+# ---------------------------------------------------------------------------
+# Next-Gen Dynamic Universe (★B2) + Fresh-Listing Vitality Gate (★G10) + Asymmetric Short Age Guard (S>=90d)
+# ※ 2026-12-27 02:05 JST の 28/28 卒業監査 PASS 完了に伴い、VST デモ実 API 検証として有効化 (ALLOW_LIVE_TRADING=False 維持)
+# ---------------------------------------------------------------------------
+DYNAMIC_UNIVERSE_ENABLED: bool = True                   # True または --dynamic-universe で月次30日日次中央値Top80を有効化
+DYNAMIC_UNIVERSE_TOP_N: int = 80                        # 月次選定上位銘柄数 (★B2 実証最適値: 80)
+DYNAMIC_UNIVERSE_MIN_AGE_DAYS: float = 30.0             # ユニバース採用最小上場日数 (30日未満除外)
+DYNAMIC_UNIVERSE_MED_DAYS: int = 30                     # 日次出来高中央値の集計日数 (確定1d足30本)
+DYNAMIC_UNIVERSE_MIN_24H_PREFILTER_USD: float = 1_000_000.0  # API負荷軽減用の事前足切り ($1M/day未満除外)
+DYNAMIC_UNIVERSE_PREFILTER_LIMIT: int = 160             # 24h出来高上位160候補について30日中央値を厳密計算
+
+# 非対称ショート上場日数ガード (★F: L>=30d / S>=90d; 180銘柄12位相 MedCalmar 5.95 / MedOOS 2.03 / 2026 +463.3%)
+ASYM_SHORT_MIN_AGE_ENABLED: bool = True                 # True または --short-min-age でショートのみ上場90日未満を除外
+SHORT_MIN_LISTING_AGE_DAYS: float = 90.0
+
+# 新規上場アルファ供給 稼働前提ゲート (★G10: Top80内の30-180日 & 日次中央値出来高>=$10M銘柄数 HV10_Fr180)
+FRESH_LISTING_GATE_ENABLED: bool = True                 # True または --fresh-gate で 0->0.0x停止 / 1->0.5x半減 / 2+->1.0x通常 を実効化
+FRESH_LISTING_MONITOR_ENABLED: bool = True              # ゲート無効時も読み取り専用で HV10_Fr180 / BN_new90d を監視・Discord表示
+FRESH_LISTING_MIN_AGE_DAYS: float = 30.0
+FRESH_LISTING_MAX_AGE_DAYS: float = 180.0
+FRESH_LISTING_MIN_MED_DAILY_VOL_USD: float = 10_000_000.0
+FRESH_LISTING_SCARCE_MULT: float = 0.50                 # HV10_Fr180 == 1 の減速倍率
+FRESH_LISTING_DRY_MULT: float = 0.0                     # HV10_Fr180 == 0 の待機倍率 (0.0x = 全決済＆新規停止)
 
 MAKER_FEE_RATE: float = 0.0002
 TAKER_FEE_RATE: float = 0.0006
@@ -161,5 +207,6 @@ STATE_PATH: Path = DATA_DIR / "ls_state.json"
 TRADES_HISTORY_PATH: Path = DATA_DIR / "trades_history.json"
 HEARTBEAT_PATH: Path = DATA_DIR / "bot_heartbeat.json"
 REBALANCE_AUDIT_JSONL_PATH: Path = DATA_DIR / "ls_rebalance_audit.jsonl"
+DYNAMIC_UNIVERSE_STATE_PATH: Path = DATA_DIR / "dynamic_universe_state.json"
 BOT1_STATE_PATH: Path = PARENT_DIR / "Data" / "bot_state.json"
 BOT1_HEARTBEAT_PATH: Path = PARENT_DIR / "Data" / "bot_heartbeat.json"

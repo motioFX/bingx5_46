@@ -62,6 +62,37 @@ def _make_synthetic_universe(n_syms: int = 30, n_bars: int = 750, with_fr: bool 
 
 
 class TestBingXLSBot(unittest.TestCase):
+    def setUp(self) -> None:
+        # Keep unit tests strictly offline and deterministic unless a test explicitly patches/exercises live fetchers.
+        p_dyn = patch(
+            "bingx_ls_bot.refresh_monthly_dynamic_universe",
+            side_effect=lambda **_kw: {
+                "ok": False,
+                "source": "TEST_OFFLINE_STATIC",
+                "symbols": list(cfg.UNIVERSE_SYMBOLS),
+                "onboard_sec_by_sym": {},
+                "med_daily_vol_usd_by_sym": {},
+                "all_alt_onboard_secs": [],
+            },
+        )
+        p_vit = patch(
+            "bingx_ls_bot.fetch_market_top80_vitality_inputs",
+            side_effect=lambda **_kw: {
+                "api_ok": False,
+                "universe_symbols": [],
+                "onboard_sec_by_sym": {},
+                "med_daily_vol_usd_by_sym": {},
+                "all_alt_onboard_secs": [],
+            },
+        )
+        p_btc = patch("bingx_ls_bot.fetch_btc_return_binance", return_value=0.0)
+        p_dyn.start()
+        p_vit.start()
+        p_btc.start()
+        self.addCleanup(p_dyn.stop)
+        self.addCleanup(p_vit.stop)
+        self.addCleanup(p_btc.stop)
+
     def test_feature_ranking_and_hysteresis_selection(self) -> None:
         data = _make_synthetic_universe(30, 750)
         feats = compute_symbol_features(data)
@@ -703,7 +734,7 @@ class TestBingXLSBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bot = BingXLSBot(
-                mode="demo", is_air=False, dry_run=False,
+                mode="demo", is_air=False, dry_run=False, sizing_mode="VT25",
                 state_path=root / "ls_state.json", trades_path=root / "trades.json", heartbeat_path=root / "hb.json",
             )
             bot.notifier.enabled = False
@@ -746,7 +777,7 @@ class TestBingXLSBot(unittest.TestCase):
             root = Path(tmp)
             st_path, tr_path, hb_path = root / "ls_state.json", root / "trades.json", root / "hb.json"
             with patch.object(cfg, "ALLOW_LIVE_TRADING", True):
-                bot = BingXLSBot(mode="live", is_air=False, dry_run=False, state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
+                bot = BingXLSBot(mode="live", is_air=False, dry_run=False, sizing_mode="VT25", state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path)
             bot.notifier.enabled = False
             bot.api.fetch_tradable_symbols = lambda force=False: set(syn.keys())  # type: ignore[method-assign]
             bot.api.get_all_positions_by_leg = AsyncMock(return_value={})  # type: ignore[method-assign]
@@ -807,7 +838,7 @@ class TestBingXLSBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bot = BingXLSBot(
-                mode="demo", is_air=False, dry_run=False,
+                mode="demo", is_air=False, dry_run=False, sizing_mode="VT25",
                 state_path=root / "ls_state.json", trades_path=root / "trades.json", heartbeat_path=root / "hb.json",
             )
             bot.notifier.enabled = False
@@ -1396,8 +1427,8 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertEqual(res_bad["gate3_sizing_and_isolation"]["status"], "FAIL")
 
     def test_plan3_default_vt25_invariants_and_zero_extra_btc_fetch(self) -> None:
-        """2-week graduation test protection: default SIZING_MODE MUST stay VT25 and NEVER call BTC fetch."""
-        self.assertEqual(cfg.SIZING_MODE, "VT25")
+        """Explicit VT25 sizing mode MUST stay independent and NEVER call BTC fetch; live lock MUST remain False."""
+        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
         self.assertFalse(cfg.ALLOW_LIVE_TRADING)
 
         ohlcv_map = _make_synthetic_universe(n_syms=30, n_bars=750)
@@ -1407,12 +1438,13 @@ class TestBingXLSBot(unittest.TestCase):
                 mode="demo",
                 is_air=True,
                 dry_run=True,
+                sizing_mode="VT25",
                 state_path=td / "state.json",
                 trades_path=td / "trades.json",
                 heartbeat_path=td / "hb.json",
             )
             self.assertEqual(bot._resolve_sizing_mode(), "VT25")
-            btc_mock = MagicMock(side_effect=AssertionError("BTC fetch must NOT run in default VT25 mode"))
+            btc_mock = MagicMock(side_effect=AssertionError("BTC fetch must NOT run in VT25 mode"))
             with (
                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=ohlcv_map),
                 patch("bingx_ls_bot.fetch_btc_return_binance", btc_mock),
@@ -1623,7 +1655,7 @@ class TestBingXLSBot(unittest.TestCase):
             bot1_state.write_text(json.dumps({"active_positions": {"XRP-USDT": {"side": "LONG"}}}), encoding="utf-8")
 
             bot = BingXLSBot(
-                mode="demo", is_air=False, dry_run=False,
+                mode="demo", is_air=False, dry_run=False, sizing_mode="VT25",
                 state_path=root / "ls_state.json", trades_path=root / "trades.json", heartbeat_path=root / "hb.json",
             )
             bot.notifier.enabled = False
@@ -1848,6 +1880,614 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertNotIn(' > "$LOG_FILE"', sh_txt)
         self.assertIn("resolve_mode_flag", sh_txt)
         self.assertIn('"$mode_flag" --loop', sh_txt)
+
+    def test_compute_abs_ker_from_closes_boundaries_and_invariants(self) -> None:
+        """Pure price-based abs KER168: straight up/down=1.0, flat/osc=0.0, short/NaN=None, tail-only."""
+        from ls_strategy import compute_abs_ker_from_closes
+
+        up = np.linspace(100.0, 200.0, 169)
+        dn = np.linspace(200.0, 100.0, 169)
+        self.assertAlmostEqual(compute_abs_ker_from_closes(up, 168), 1.0, places=9)
+        self.assertAlmostEqual(compute_abs_ker_from_closes(dn, 168), 1.0, places=9)
+
+        flat = np.full(169, 50.0)
+        self.assertEqual(compute_abs_ker_from_closes(flat, 168), 0.0)
+
+        osc = np.array([100.0 if i % 2 == 0 else 110.0 for i in range(169)])
+        self.assertAlmostEqual(compute_abs_ker_from_closes(osc, 168), 0.0, places=9)
+
+        # Insufficient bars or NaN in trailing window -> None
+        self.assertIsNone(compute_abs_ker_from_closes(up[:168], 168))
+        self.assertIsNone(compute_abs_ker_from_closes(None, 168))  # type: ignore[arg-type]
+        bad = up.copy()
+        bad[10] = float("nan")
+        self.assertIsNone(compute_abs_ker_from_closes(bad, 168))
+
+        # Prefix noise outside trailing 169 bars MUST NOT affect result
+        with_prefix = np.concatenate([[float("nan"), 99999.0, 1.0], up])
+        self.assertAlmostEqual(compute_abs_ker_from_closes(with_prefix, 168), 1.0, places=9)
+
+    def test_plan3_e1_side_leverage_boundaries_fallbacks_and_monotonicity(self) -> None:
+        """PLAN3_E1 boost-only invariants, [0.35, 1.35] clipping, partial/full NaN fallback & monotonicity."""
+        from ls_strategy import compute_plan3_e1_side_leverage, compute_plan3_side_leverage
+
+        # Neutral warmup (no sh28 yet, neutral btc14d=0 -> btc_mult=0.875)
+        lev_edge, meta_edge = compute_plan3_side_leverage([], btc_ret_336h=0.0)
+        lev_e1_chop, meta_e1_chop = compute_plan3_e1_side_leverage(
+            [], btc_ret_336h=0.0, btc_abs_ker_168=0.05, eth_abs_ker_168=0.07
+        )
+        self.assertEqual(meta_edge["mode"], "PLAN3_EDGE")
+        self.assertNotIn("ker7_mult", meta_edge)
+        self.assertEqual(meta_e1_chop["mode"], "PLAN3_E1")
+        self.assertEqual(meta_e1_chop["ker7_source"], "BTC+ETH")
+        self.assertAlmostEqual(meta_e1_chop["ker7_mult"], 1.0, places=6)
+        self.assertAlmostEqual(lev_e1_chop, lev_edge, places=4, msg="E1 must NEVER cut below Plan3 when BE_aKER7 <= 0.08")
+
+        # Midpoint be_aker7 = 0.13 -> ker7_mult = 1.175
+        lev_mid, meta_mid = compute_plan3_e1_side_leverage(
+            [], btc_ret_336h=0.0, btc_abs_ker_168=0.11, eth_abs_ker_168=0.15
+        )
+        self.assertAlmostEqual(meta_mid["be_abs_ker_168"], 0.13, places=6)
+        self.assertAlmostEqual(meta_mid["ker7_mult"], 1.175, places=4)
+        self.assertGreater(lev_mid, lev_edge)
+
+        # Max boost + bull BTC + strong Sharpe -> unlocks above 1.15x up to exact cap 1.35x
+        strong_hist = [0.015 if i % 2 == 0 else 0.005 for i in range(28)]
+        lev_max, meta_max = compute_plan3_e1_side_leverage(
+            strong_hist, btc_ret_336h=0.15, btc_abs_ker_168=0.22, eth_abs_ker_168=0.20
+        )
+        self.assertAlmostEqual(meta_max["ker7_mult"], 1.35, places=4)
+        self.assertAlmostEqual(lev_max, 1.35, places=4)
+
+        # Floor clip at 0.35x under deep bear + squeeze + poor Sharpe
+        weak_hist = [-0.015 if i % 2 == 0 else -0.005 for i in range(28)]
+        lev_min, _ = compute_plan3_e1_side_leverage(
+            weak_hist, btc_ret_336h=-0.20, btc_abs_ker_168=0.02, eth_abs_ker_168=0.03,
+            xs_med_ret_24h=0.10, fr_short_min_24h=-0.006,
+        )
+        self.assertAlmostEqual(lev_min, 0.35, places=4)
+
+        # Fail-safe fallbacks: BTC_ONLY / ETH_ONLY / FALLBACK_NEUTRAL
+        _, m_btc = compute_plan3_e1_side_leverage([], btc_ret_336h=0.0, btc_abs_ker_168=0.18, eth_abs_ker_168=None)
+        self.assertEqual(m_btc["ker7_source"], "BTC_ONLY")
+        self.assertAlmostEqual(m_btc["ker7_mult"], 1.35, places=4)
+
+        _, m_eth = compute_plan3_e1_side_leverage([], btc_ret_336h=0.0, btc_abs_ker_168=float("nan"), eth_abs_ker_168=0.13)
+        self.assertEqual(m_eth["ker7_source"], "ETH_ONLY")
+        self.assertAlmostEqual(m_eth["ker7_mult"], 1.175, places=4)
+
+        _, m_neu = compute_plan3_e1_side_leverage([], btc_ret_336h=0.0, btc_abs_ker_168=None, eth_abs_ker_168=float("nan"))
+        self.assertEqual(m_neu["ker7_source"], "FALLBACK_NEUTRAL")
+        self.assertAlmostEqual(m_neu["ker7_mult"], 1.0, places=4)
+
+        # Monotonicity property over ker in [0.00 .. 0.30]
+        prev = 0.0
+        for k in np.linspace(0.0, 0.30, 31):
+            lv, _ = compute_plan3_e1_side_leverage([], btc_ret_336h=0.05, btc_abs_ker_168=float(k), eth_abs_ker_168=float(k))
+            self.assertGreaterEqual(lv, prev - 1e-9)
+            prev = lv
+
+    def test_plan3_e1_colab_formula_exact_parity_and_data_fetcher(self) -> None:
+        """Property test: 500 random inputs match Colab E1 formula 1:1, plus fetch_btc_eth_trend_inputs_binance."""
+        import math
+        from ls_strategy import compute_plan3_e1_side_leverage
+        from ls_data import fetch_btc_eth_trend_inputs_binance
+
+        rng = np.random.default_rng(20261224)
+
+        def _colab_lin(x, lo, hi, mlo, mhi):
+            if not math.isfinite(x):
+                return 1.0
+            return mlo + float(np.clip((x - lo) / (hi - lo), 0.0, 1.0)) * (mhi - mlo)
+
+        for _ in range(500):
+            n_hist = int(rng.integers(0, 40))
+            hist = rng.normal(0.002, 0.015, size=n_hist).tolist()
+            br14 = float(rng.uniform(-0.25, 0.25))
+            bk7 = float(rng.uniform(0.0, 0.35))
+            ek7 = float(rng.uniform(0.0, 0.35))
+            r24 = float(rng.uniform(-0.08, 0.12))
+            fr24 = float(rng.uniform(-0.008, 0.003))
+
+            # Colab Cell 4 exact E1 reference formula (using 365.25 SPY aligned with ls_strategy)
+            mb = _colab_lin(br14, -0.10, 0.10, 0.45, 1.30)
+            mk = _colab_lin(0.5 * (bk7 + ek7), 0.08, 0.18, 1.00, 1.35)
+            sqz = 1.0
+            if r24 > 0.02:
+                sqz *= 1.0 - 0.35 * float(np.clip((r24 - 0.02) / 0.06, 0.0, 1.0))
+            if fr24 < -0.0010:
+                sqz *= 1.0 - 0.35 * float(np.clip((-fr24 - 0.0010) / 0.0040, 0.0, 1.0))
+            sqz = max(0.50, sqz)
+            sh_m = 1.0
+            if len(hist) >= 14:
+                a = np.array(hist[-28:], dtype=np.float64)
+                sd = float(np.std(a, ddof=1))
+                if sd > 1e-9:
+                    sh = (float(np.mean(a)) / sd) * math.sqrt(365.25 * 2.0)
+                    sh_m = 0.70 + float(np.clip((sh + 2.0) / 6.0, 0.0, 1.0)) * (1.25 - 0.70)
+            ref = round(float(np.clip(0.78 * mb * mk * sqz * sh_m, 0.35, 1.35)), 4)
+
+            got, _ = compute_plan3_e1_side_leverage(
+                slot_base_returns=hist,
+                btc_ret_336h=br14,
+                btc_abs_ker_168=bk7,
+                eth_abs_ker_168=ek7,
+                xs_med_ret_24h=r24,
+                fr_short_min_24h=fr24,
+            )
+            self.assertAlmostEqual(got, ref, places=4)
+
+        # Data fetcher test: normal BTC+ETH and partial ETH failure
+        btc_df = pd.DataFrame({"close": np.linspace(50000.0, 55000.0, 350)})
+        eth_df = pd.DataFrame({"close": np.linspace(2000.0, 2400.0, 180)})
+
+        def _fake_fetch(sym, limit=200, timeout=12.0, retries=3):
+            if "BTC" in sym:
+                return btc_df
+            return eth_df
+
+        with patch("ls_data.fetch_closed_1h_orderflow_binance", side_effect=_fake_fetch):
+            out = fetch_btc_eth_trend_inputs_binance()
+        self.assertIsNotNone(out["btc_ret_336h"])
+        self.assertAlmostEqual(out["btc_abs_ker_168"], 1.0, places=6)
+        self.assertAlmostEqual(out["eth_abs_ker_168"], 1.0, places=6)
+
+        def _fake_eth_fail(sym, limit=200, timeout=12.0, retries=3):
+            if "BTC" in sym:
+                return btc_df
+            raise RuntimeError("simulated ETH API outage")
+
+        with patch("ls_data.fetch_closed_1h_orderflow_binance", side_effect=_fake_eth_fail):
+            out2 = fetch_btc_eth_trend_inputs_binance()
+        self.assertIsNotNone(out2["btc_ret_336h"])
+        self.assertAlmostEqual(out2["btc_abs_ker_168"], 1.0, places=6)
+        self.assertIsNone(out2["eth_abs_ker_168"])
+
+    def test_plan3_e1_bot_integration_and_default_freeze_safety_locks(self) -> None:
+        """Bot #4 PLAN3_E1 end-to-end AIR rebalance, mode normalization, and strict demo safety lock invariants."""
+        # Post-graduation next-gen default & physical live lock invariants
+        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
+        self.assertFalse(cfg.ALLOW_LIVE_TRADING)
+        self.assertFalse(cfg.BINGX_IS_LIVE)
+
+        # Mode alias normalization
+        for alias in ("plan3_e1", "E1", "PLAN3_BE_KER7", "plan3_e1_boost", "BE_KER7"):
+            self.assertEqual(BingXLSBot._normalize_sizing_mode(alias), "PLAN3_E1")
+        self.assertEqual(BingXLSBot._normalize_sizing_mode("plan3"), "PLAN3_EDGE")
+        self.assertEqual(BingXLSBot._normalize_sizing_mode("vt25"), "VT25")
+
+        syn = _make_synthetic_universe(30, 750)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audit_p = root / "audit.jsonl"
+            bot = BingXLSBot(
+                mode="demo", is_air=True, dry_run=False, sizing_mode="plan3_e1",
+                state_path=root / "s.json", trades_path=root / "t.json", heartbeat_path=root / "h.json",
+                audit_jsonl_path=audit_p,
+            )
+            bot.notifier.enabled = False
+            sent_msgs: list[str] = []
+            bot.notifier.send = lambda msg, force_send=False: sent_msgs.append(msg) or True  # type: ignore[method-assign]
+            # Seed strong trailing Sharpe so E1 boost visibly lifts leverage above 1.15x
+            bot.state["slot_base_returns"] = [0.015 if i % 2 == 0 else 0.005 for i in range(28)]
+
+            be_mock = {"btc_ret_336h": 0.12, "btc_abs_ker_168": 0.20, "eth_abs_ker_168": 0.18}
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.fetch_btc_eth_trend_inputs_binance", return_value=be_mock), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            self.assertEqual(bot.state["sizing_mode"], "PLAN3_E1")
+            meta = bot.state["plan3_sizing_meta"]
+            self.assertEqual(meta["mode"], "PLAN3_E1")
+            self.assertEqual(meta["ker7_source"], "BTC+ETH")
+            self.assertAlmostEqual(meta["ker7_mult"], 1.35, places=4)
+            self.assertGreater(bot.state["current_side_lev"], 1.15)
+            self.assertLessEqual(bot.state["current_side_lev"], 1.35)
+            self.assertTrue(any("PLAN3_E1" in m and "BEaKER7" in m for m in sent_msgs))
+            rec = json.loads(audit_p.read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertEqual(rec["sizing_mode"], "PLAN3_E1")
+            self.assertEqual(rec["plan3_meta"]["ker7_source"], "BTC+ETH")
+
+    def test_plan4_high_ret_math_bot_integration_and_zero_eth_fetch(self) -> None:
+        """Primary next-gen PLAN4 (0.90*BTC14d*Sqz*Sh28, 0.35-1.20x): exact math, zero ETH fetch, active default."""
+        from ls_strategy import compute_plan4_side_leverage
+
+        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
+        self.assertAlmostEqual(cfg.PLAN4_BASE_LEV, 0.90, places=4)
+        self.assertAlmostEqual(cfg.PLAN4_MIN_SIDE_LEV, 0.35, places=4)
+        self.assertAlmostEqual(cfg.PLAN4_MAX_SIDE_LEV, 1.20, places=4)
+        for alias in ("plan4", "P4", "PLAN4_HIGH_RET", "plan4_edge"):
+            self.assertEqual(BingXLSBot._normalize_sizing_mode(alias), "PLAN4")
+
+        # Neutral BTC14d=0 -> btc_mult=0.875 -> 0.90 * 0.875 = 0.7875
+        lv_neu, m_neu = compute_plan4_side_leverage([], btc_ret_336h=0.0)
+        self.assertEqual(m_neu["mode"], "PLAN4")
+        self.assertNotIn("ker7_mult", m_neu)
+        self.assertAlmostEqual(lv_neu, 0.7875, places=4)
+
+        # Bull BTC + strong Sharpe -> clips at exact 1.20x (not 1.15x, not 1.35x)
+        strong_hist = [0.015 if i % 2 == 0 else 0.005 for i in range(28)]
+        lv_cap, _ = compute_plan4_side_leverage(strong_hist, btc_ret_336h=0.15)
+        self.assertAlmostEqual(lv_cap, 1.20, places=4)
+
+        # Deep bear + squeeze -> clips at exact 0.35x
+        weak_hist = [-0.015 if i % 2 == 0 else -0.005 for i in range(28)]
+        lv_flr, _ = compute_plan4_side_leverage(
+            weak_hist, btc_ret_336h=-0.20, xs_med_ret_24h=0.10, fr_short_min_24h=-0.006
+        )
+        self.assertAlmostEqual(lv_flr, 0.35, places=4)
+
+        # End-to-end bot integration: MUST NOT call ETH trend fetcher
+        syn = _make_synthetic_universe(30, 750)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audit_p = root / "audit_p4.jsonl"
+            bot = BingXLSBot(
+                mode="demo", is_air=True, dry_run=False, sizing_mode="plan4",
+                state_path=root / "s.json", trades_path=root / "t.json", heartbeat_path=root / "h.json",
+                audit_jsonl_path=audit_p,
+            )
+            bot.notifier.enabled = False
+            sent_msgs: list[str] = []
+            bot.notifier.send = lambda msg, force_send=False: sent_msgs.append(msg) or True  # type: ignore[method-assign]
+            bot.state["slot_base_returns"] = strong_hist
+
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.fetch_btc_return_binance", return_value=0.12) as mock_btc, \
+                 patch("bingx_ls_bot.fetch_btc_eth_trend_inputs_binance") as mock_be, \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            mock_btc.assert_called_once()
+            mock_be.assert_not_called()
+            self.assertEqual(bot.state["sizing_mode"], "PLAN4")
+            self.assertAlmostEqual(bot.state["current_side_lev"], 1.20, places=4)
+            self.assertEqual(bot.state["plan3_sizing_meta"]["mode"], "PLAN4")
+            self.assertTrue(any("資金/PLAN4" in m for m in sent_msgs))
+            rec = json.loads(audit_p.read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertEqual(rec["sizing_mode"], "PLAN4")
+
+    def test_fresh_listing_vitality_g10_boundaries_and_api_fail_safe(self) -> None:
+        """Verify G10 HV10_Fr180 exact age/volume boundaries, read-only monitor mode, and API fail-safe passthrough."""
+        from ls_strategy import compute_fresh_listing_vitality
+
+        now_s = 1_800_000_000.0
+        day = 86400.0
+        syms = [
+            "TOO_YOUNG-USDT",   # 29.9d -> excluded
+            "EXACT_30D-USDT",   # 30.0d, $10.0M -> HV10 #1
+            "MID_90D-USDT",     # 90.0d, $9.99M -> fr180 but NOT HV10
+            "EXACT_180D-USDT",  # 180.0d, $25.0M -> HV10 #2
+            "TOO_OLD-USDT",     # 180.1d, $50.0M -> excluded (mature)
+        ]
+        ob_map = {
+            "TOO_YOUNG-USDT": int(now_s - 29.9 * day),
+            "EXACT_30D-USDT": int(now_s - 30.0 * day),
+            "MID_90D-USDT": int(now_s - 90.0 * day),
+            "EXACT_180D-USDT": int(now_s - 180.0 * day),
+            "TOO_OLD-USDT": int(now_s - 180.1 * day),
+        }
+        vol_map = {
+            "TOO_YOUNG-USDT": 50_000_000.0,
+            "EXACT_30D-USDT": 10_000_000.0,
+            "MID_90D-USDT": 9_999_999.0,
+            "EXACT_180D-USDT": 25_000_000.0,
+            "TOO_OLD-USDT": 50_000_000.0,
+        }
+        # 2 listings inside (now-90d, now], 1 future (must ignore), 1 old (91d ago, must ignore)
+        all_obs = [int(now_s - 91 * day), int(now_s - 40 * day), int(now_s - 10 * day), int(now_s + 5 * day)]
+
+        v_ok = compute_fresh_listing_vitality(syms, ob_map, vol_map, all_obs, now_s, gate_enabled=True, api_ok=True)
+        self.assertEqual(v_ok["bn_new90d"], 2)
+        self.assertEqual(v_ok["fr180_cnt"], 3)
+        self.assertEqual(v_ok["hv10_fr180"], 2)
+        self.assertEqual(v_ok["hv10_symbols"], ["EXACT_180D-USDT", "EXACT_30D-USDT"])
+        self.assertEqual(v_ok["regime"], "LOW")
+        self.assertAlmostEqual(v_ok["applied_gate_mult"], 1.0, places=4)
+        self.assertFalse(v_ok["should_pause"])
+
+        # SCARCE (HV10 == 1) -> 0.50x when gate_enabled=True
+        vol_scarce = dict(vol_map, **{"EXACT_180D-USDT": 5_000_000.0})
+        v_sc = compute_fresh_listing_vitality(syms, ob_map, vol_scarce, all_obs, now_s, gate_enabled=True, api_ok=True)
+        self.assertEqual(v_sc["hv10_fr180"], 1)
+        self.assertEqual(v_sc["regime"], "SCARCE")
+        self.assertAlmostEqual(v_sc["raw_gate_mult"], 0.50, places=4)
+        self.assertAlmostEqual(v_sc["applied_gate_mult"], 0.50, places=4)
+        self.assertFalse(v_sc["should_pause"])
+
+        # DRY (HV10 == 0): gate_enabled=True -> pause 0.0x; gate_enabled=False -> monitor only (1.0x, NO pause)
+        vol_dry = {s: 2_000_000.0 for s in syms}
+        v_dry_on = compute_fresh_listing_vitality(syms, ob_map, vol_dry, all_obs, now_s, gate_enabled=True, api_ok=True)
+        self.assertEqual(v_dry_on["hv10_fr180"], 0)
+        self.assertEqual(v_dry_on["regime"], "DRY")
+        self.assertAlmostEqual(v_dry_on["applied_gate_mult"], 0.0, places=4)
+        self.assertTrue(v_dry_on["should_pause"])
+
+        v_dry_mon = compute_fresh_listing_vitality(syms, ob_map, vol_dry, all_obs, now_s, gate_enabled=False, api_ok=True)
+        self.assertEqual(v_dry_mon["regime"], "DRY")
+        self.assertAlmostEqual(v_dry_mon["raw_gate_mult"], 0.0, places=4)
+        self.assertAlmostEqual(v_dry_mon["applied_gate_mult"], 1.0, places=4)
+        self.assertFalse(v_dry_mon["should_pause"])
+
+        # API outage fail-safe: MUST NEVER pause/flatten even when gate_enabled=True
+        v_err = compute_fresh_listing_vitality([], {}, {}, [], now_s, gate_enabled=True, api_ok=False)
+        self.assertEqual(v_err["regime"], "API_FALLBACK")
+        self.assertAlmostEqual(v_err["applied_gate_mult"], 1.0, places=4)
+        self.assertFalse(v_err["should_pause"])
+
+    def test_asymmetric_short_min_age_90d_selection_and_fallback(self) -> None:
+        """Young coins (30-89d) remain eligible for LONG, are blocked from SHORT (even hysteresis), with safe fallback."""
+        syn = _make_synthetic_universe(30, 750)
+        feats = compute_symbol_features(syn)
+        ranked_s_all = sorted(feats.keys(), key=lambda s: (feats[s]["score_short"], s))
+        ranked_l_all = sorted(feats.keys(), key=lambda s: (-feats[s]["score_long"], s))
+        young_short_cands = set(ranked_s_all[:4])
+        young_long_top = ranked_l_all[0]
+        short_excl = young_short_cands | {young_long_top}
+
+        sel = select_rebalance_targets(
+            features=feats,
+            current_long_syms=[],
+            current_short_syms=list(young_short_cands),  # hysteresis must NOT retain young shorts
+            top_k=6,
+            hyst_exit_k=9,
+            side_notional=90.0,
+            min_leg_notional=5.5,
+            min_valid_symbols=20,
+            short_excluded_symbols=short_excl,
+        )
+        self.assertTrue(sel["ready"])
+        self.assertIn(young_long_top, sel["long_targets"])
+        self.assertTrue(set(sel["short_targets"].keys()).isdisjoint(short_excl))
+        self.assertTrue(set(sel["long_targets"].keys()).isdisjoint(set(sel["short_targets"].keys())))
+        self.assertEqual(len(sel["long_targets"]), 6)
+        self.assertEqual(len(sel["short_targets"]), 6)
+
+        # Fail-safe fallback when excluding almost all coins (< k_eff + 2 mature left)
+        sel_fb = select_rebalance_targets(
+            features=feats,
+            top_k=6,
+            hyst_exit_k=9,
+            side_notional=90.0,
+            min_leg_notional=5.5,
+            min_valid_symbols=20,
+            short_excluded_symbols=set(list(feats.keys())[:-3]),
+        )
+        self.assertTrue(sel_fb["ready"])
+        self.assertEqual(len(sel_fb["short_targets"]), 6)
+
+    def test_monthly_dynamic_universe_b2_cache_refresh_and_fallback(self) -> None:
+        """Verify B2 monthly 30d-median selection beats 24h spike, caches per UTC month, and falls back on outage."""
+        from datetime import timedelta
+        from ls_data import refresh_monthly_dynamic_universe
+
+        now_jan = datetime(2026, 1, 15, 5, 5, tzinfo=timezone.utc)
+        now_feb = datetime(2026, 2, 1, 5, 5, tzinfo=timezone.utc)
+        ob_old = int((now_jan - timedelta(days=200)).timestamp())
+        ob_too_young = int((now_jan - timedelta(days=10)).timestamp())
+
+        # Build 30 eligible alts + BTC (excl) + YOUNG (age<30d) + NON_ASCII (excl)
+        ob_map = {f"COIN{i:02d}-USDT": ob_old for i in range(30)}
+        ob_map["BTC-USDT"] = ob_old
+        ob_map["YOUNG-USDT"] = ob_too_young
+        ob_map["龙虾-USDT"] = ob_old
+        tradable = set(ob_map.keys())
+        tradable.remove("COIN29-USDT")  # not on BingX
+
+        # COIN00 has a giant 24h spike ($500M) but tiny 30d median ($2M) -> MUST rank behind steady coins ($20M+)
+        vol24 = {s: 20_000_000.0 for s in ob_map}
+        vol24["COIN00-USDT"] = 500_000_000.0
+
+        def _fake_med(sym: str, days: int = 30, **_kw):
+            if sym == "COIN00-USDT":
+                return 2_000_000.0
+            idx_n = int(sym.replace("COIN", "").replace("-USDT", ""))
+            return float((50 - idx_n) * 1_000_000.0)
+
+        meta_ok = {"ok": True, "onboard_sec_by_sym": ob_map, "all_alt_onboard_secs": [ob_old] * 30}
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = Path(tmp) / "dyn_u.json"
+            with patch("ls_data.fetch_binance_perp_metadata", return_value=meta_ok) as m_meta, \
+                 patch("ls_data.fetch_binance_24h_quote_volumes", return_value=vol24), \
+                 patch("ls_data.fetch_30d_median_daily_volume_binance", side_effect=_fake_med) as m_med:
+                res1 = refresh_monthly_dynamic_universe(
+                    tradable_symbols=tradable, state_path=st_path, now_utc=now_jan, top_n=25, min_age_days=30.0,
+                )
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["source"], "REFRESHED_MONTHLY_B2")
+            self.assertEqual(len(res1["symbols"]), 25)
+            self.assertNotIn("BTC-USDT", res1["symbols"])
+            self.assertNotIn("YOUNG-USDT", res1["symbols"])
+            self.assertNotIn("龙虾-USDT", res1["symbols"])
+            self.assertNotIn("COIN29-USDT", res1["symbols"])
+            self.assertNotIn("COIN00-USDT", res1["symbols"])  # spike-only coin excluded from Top 25
+            self.assertEqual(res1["symbols"][0], "COIN01-USDT")
+            self.assertTrue(st_path.exists())
+            self.assertEqual(m_meta.call_count, 1)
+            self.assertGreaterEqual(m_med.call_count, 25)
+
+            # Same UTC month -> instant cache hit with ZERO network calls
+            with patch("ls_data.fetch_binance_perp_metadata", side_effect=AssertionError("must not call API")):
+                res2 = refresh_monthly_dynamic_universe(
+                    tradable_symbols=tradable, state_path=st_path, now_utc=now_jan + timedelta(days=5), top_n=25,
+                )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["source"], "CACHE_MONTHLY_B2")
+            self.assertEqual(res2["symbols"], res1["symbols"])
+
+            # Next month + API outage -> falls back safely to stale cache (never crashes)
+            with patch("ls_data.fetch_binance_perp_metadata", return_value={"ok": False, "onboard_sec_by_sym": {}, "all_alt_onboard_secs": []}), \
+                 patch("ls_data.fetch_binance_24h_quote_volumes", return_value={}):
+                res_fb = refresh_monthly_dynamic_universe(
+                    tradable_symbols=tradable, state_path=st_path, now_utc=now_feb, top_n=25,
+                )
+            self.assertFalse(res_fb["ok"])
+            self.assertEqual(res_fb["source"], "FALLBACK_STALE_CACHE")
+            self.assertEqual(res_fb["symbols"], res1["symbols"])
+
+    def test_bot4_b2_g10_short90d_pause_scarce_and_graduation_freeze_locks(self) -> None:
+        """Verify post-graduation next-gen flags are active in demo mode (live locks False) and G10 DRY/SCARCE execute cleanly."""
+        # Post-graduation next-gen active defaults + strict physical live locks
+        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
+        self.assertTrue(cfg.DYNAMIC_UNIVERSE_ENABLED)
+        self.assertTrue(cfg.FRESH_LISTING_GATE_ENABLED)
+        self.assertTrue(cfg.ASYM_SHORT_MIN_AGE_ENABLED)
+        self.assertFalse(cfg.ALLOW_LIVE_TRADING)
+        self.assertFalse(cfg.BINGX_IS_LIVE)
+
+        syn = _make_synthetic_universe(30, 750)
+        syms_list = list(syn.keys())
+        now_s = time.time()
+        day = 86400.0
+        # 1) DRY (HV10 == 0) with fresh_gate=True -> MUST flatten open positions to 0L+0S and NOT pollute slot_base_returns
+        dry_mkt = {
+            "api_ok": True,
+            "universe_symbols": syms_list,
+            "onboard_sec_by_sym": {s: int(now_s - 400 * day) for s in syms_list},
+            "med_daily_vol_usd_by_sym": {s: 30_000_000.0 for s in syms_list},
+            "all_alt_onboard_secs": [int(now_s - 400 * day)],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audit_p = root / "audit_g10.jsonl"
+            bot = BingXLSBot(
+                mode="demo", is_air=True, dry_run=False, sizing_mode="plan4",
+                dynamic_universe=False, fresh_gate=True, short_min_age=True,
+                state_path=root / "s.json", trades_path=root / "t.json", heartbeat_path=root / "h.json",
+                audit_jsonl_path=audit_p,
+            )
+            bot.notifier.enabled = False
+            sent_msgs: list[str] = []
+            bot.notifier.send = lambda msg, force_send=False: sent_msgs.append(msg) or True  # type: ignore[method-assign]
+            # Seed existing 1L + 1S position so DRY pause must close both
+            bot.state["positions"] = {
+                syms_list[0]: {"side": "LONG", "qty": 1.0, "entry_price": 100.0, "last_price": 100.0, "notional_usdt": 100.0},
+                syms_list[1]: {"side": "SHORT", "qty": 1.0, "entry_price": 100.0, "last_price": 100.0, "notional_usdt": 100.0},
+            }
+            bot.state["slot_base_returns"] = [0.01, -0.005]
+
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", syms_list), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.fetch_market_top80_vitality_inputs", return_value=dry_mkt), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res_dry = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res_dry["executed"])
+            self.assertEqual(res_dry["closed"], 2)
+            self.assertEqual(res_dry["opened"], 0)
+            self.assertEqual(bot.state["positions"], {})
+            self.assertAlmostEqual(bot.state["current_side_lev"], 0.0, places=4)
+            self.assertAlmostEqual(bot.state["last_slot_side_lev"], 0.0, places=4)
+            self.assertTrue(any("待機(新規上場枯渇)" in m for m in sent_msgs))
+            rec = json.loads(audit_p.read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertTrue(rec["fresh_gate_paused"])
+
+            # 2) Next slot wakes up into SCARCE (HV10 == 1) -> MUST NOT append artificial 0.0 to slot_base_returns & MUST halve leverage
+            bot.state["last_rebalance_slot"] = "2020-01-01T05"  # force new slot transition
+            scarce_mkt = dict(dry_mkt)
+            scarce_ob = dict(dry_mkt["onboard_sec_by_sym"])
+            scarce_ob[syms_list[0]] = int(now_s - 60 * day)  # 60d fresh & $30M -> HV10 == 1 (SCARCE)
+            scarce_mkt["onboard_sec_by_sym"] = scarce_ob
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", syms_list), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.fetch_market_top80_vitality_inputs", return_value=scarce_mkt), \
+                 patch("bingx_ls_bot.fetch_btc_return_binance", return_value=0.0), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res_sc = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res_sc["executed"])
+            # Prior slot was 0.0x pause -> slot_base_returns length MUST stay 2 (no 0.0 pollution)
+            self.assertEqual(len(bot.state["slot_base_returns"]), 2)
+            # PLAN4 neutral BTC=0 is ~0.7875 (or with Sqz); SCARCE halves it -> strictly <= 0.40x
+            self.assertLessEqual(bot.state["current_side_lev"], 0.45)
+            self.assertGreater(len(bot.state["positions"]), 0)
+            # Short min age 90d: syms_list[0] (age 60d) MUST NOT be shorted
+            p0 = bot.state["positions"].get(syms_list[0])
+            if p0 is not None:
+                self.assertNotEqual(p0["side"], "SHORT")
+
+    def test_upgrade_from_graduated_u59_vt25_to_plan4_b2_g10_s90d_preserves_legs_resets_peak_and_closes_out_of_b2(self) -> None:
+        """Regression guard for 2026-12-27 migration: preserve open legs, reset peak MTM baseline, and close out-of-B2 legs."""
+        syn = _make_synthetic_universe(30, 750)
+        b2_syms = list(syn.keys())
+        now_s = time.time()
+        day = 86400.0
+        dyn_payload = {
+            "ok": True,
+            "source": "CACHE_MONTHLY_B2",
+            "symbols": b2_syms,
+            "onboard_sec_by_sym": {
+                s: int(now_s - (60 * day if i < 2 else 300 * day))
+                for i, s in enumerate(b2_syms)
+            },
+            "med_daily_vol_usd_by_sym": {s: 25_000_000.0 for s in b2_syms},
+            "all_alt_onboard_secs": [int(now_s - 45 * day), int(now_s - 30 * day)],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_path = root / "ls_state.json"
+            tr_path = root / "trades.json"
+            hb_path = root / "hb.json"
+            # Exact shape of VPS graduated state (virtual_equity=84.37, no peak_mtm_equity_usdt key, 2 legs outside B2)
+            st_path.write_text(json.dumps({
+                "strategy": "E7_ASYM_EQ_L_OF720_S_VKER720_VT25_Hyst6to9_12h",
+                "mode": "DEMO",
+                "last_rebalance_slot": "2026-12-26T17",
+                "virtual_equity_usdt": 84.37,
+                "last_slot_equity_usdt": 86.13,
+                "slot_base_returns": [-0.01] * 28,
+                "realized_ann_vol": 0.7602,
+                "graduation_start_slot": "2026-12-13T05",
+                "graduation_slots_completed": 28,
+                "positions": {
+                    "OLD_OUT_L-USDT": {"side": "LONG", "qty": 1.0, "entry_price": 6.5, "last_price": 7.0, "notional_usdt": 7.0, "unrealized_pnl_usdt": 0.5},
+                    "OLD_OUT_S-USDT": {"side": "SHORT", "qty": 1.0, "entry_price": 6.5, "last_price": 6.0, "notional_usdt": 6.0, "unrealized_pnl_usdt": 0.5},
+                },
+            }), encoding="utf-8")
+
+            bot = BingXLSBot(
+                mode="demo", is_air=True, dry_run=False,
+                state_path=st_path, trades_path=tr_path, heartbeat_path=hb_path,
+            )
+            bot.notifier.enabled = False
+            # 1) Strategy upgraded cleanly: open legs preserved, peak MTM re-anchored to current MTM (~85.37, NOT 100.0)
+            self.assertEqual(bot.state["strategy"], cfg.STRATEGY_NAME)
+            self.assertEqual(bot.state["slot_base_returns"], [])
+            self.assertEqual(bot.state["graduation_slots_completed"], 0)
+            self.assertIn("OLD_OUT_L-USDT", bot.state["positions"])
+            self.assertIn("OLD_OUT_S-USDT", bot.state["positions"])
+            self.assertAlmostEqual(bot.state["peak_mtm_equity_usdt"], 85.37, places=2)
+            self.assertFalse(bot.state["kill_switch_triggered"])
+
+            # 2) First rebalance under B2 + PLAN4 + G10 + S>=90d MUST close both out-of-B2 legs without orphaning
+            with patch("bingx_ls_bot.refresh_monthly_dynamic_universe", return_value=dyn_payload), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.fetch_btc_return_binance", return_value=0.03), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            self.assertEqual(res["closed"], 2)
+            self.assertNotIn("OLD_OUT_L-USDT", bot.state["positions"])
+            self.assertNotIn("OLD_OUT_S-USDT", bot.state["positions"])
+            self.assertEqual(len(bot.state["positions"]), cfg.TOP_K * 2)
+            self.assertEqual(bot.state["sizing_mode"], "PLAN4")
+            self.assertEqual(bot.state["graduation_slots_completed"], 1)
+            # Young coins ALT00/ALT01 (age 60d) MUST NOT be shorted under S>=90d
+            for young_s in (b2_syms[0], b2_syms[1]):
+                pos_y = bot.state["positions"].get(young_s)
+                if pos_y is not None:
+                    self.assertNotEqual(pos_y["side"], "SHORT")
+            hb = json.loads(hb_path.read_text(encoding="utf-8"))
+            self.assertEqual(hb["sizing_mode"], "PLAN4")
+            self.assertTrue(hb["dynamic_universe_enabled"])
+            self.assertTrue(hb["fresh_gate_enabled"])
+            self.assertTrue(hb["short_min_age_enabled"])
 
 
 if __name__ == "__main__":

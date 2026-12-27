@@ -318,17 +318,34 @@ async def run_audit(mode: str = "demo", use_exchange: bool = True, max_slots: in
     grad_slot_keys = sorted([k for k in log_blocks.keys() if (not start_slot) or (k >= start_slot)])[-max_slots:]
 
     income_summary: Optional[Dict[str, Any]] = None
-    tradable_pool = list(cfg.UNIVERSE_SYMBOLS)
+    dyn_syms: List[str] = []
+    dyn_path = getattr(cfg, "DYNAMIC_UNIVERSE_STATE_PATH", cfg.DATA_DIR / "dynamic_universe_state.json")
+    if dyn_path.exists():
+        try:
+            dyn_obj = json.loads(dyn_path.read_text(encoding="utf-8"))
+            if isinstance(dyn_obj, dict) and isinstance(dyn_obj.get("symbols"), list):
+                dyn_syms = [str(s).strip().upper() for s in dyn_obj["symbols"] if str(s).strip()]
+        except Exception:
+            dyn_syms = []
+
+    base_pool = list(dyn_syms) if (bool(getattr(cfg, "DYNAMIC_UNIVERSE_ENABLED", False)) and dyn_syms) else list(cfg.UNIVERSE_SYMBOLS)
+    tradable_pool = list(base_pool)
+    ls4_set: Set[str] = {s.upper() for s in cfg.UNIVERSE_SYMBOLS} | set(dyn_syms)
+    ls4_set |= {str(s).strip().upper() for s in (state.get("positions") or {}).keys()}
+    for blk in log_blocks.values():
+        ls4_set |= {str(s).strip().upper() for s in (blk.get("longs") or {}).keys()}
+        ls4_set |= {str(s).strip().upper() for s in (blk.get("shorts") or {}).keys()}
+    ls4_set -= EXTERNAL_SYMBOLS
+
     if use_exchange:
         api = BingXLSAPI(mode=mode, is_air=False)
         tradable = api.fetch_tradable_symbols(force=True)
         if tradable:
-            tradable_pool = [s for s in cfg.UNIVERSE_SYMBOLS if s.upper() in tradable]
+            tradable_pool = [s for s in base_pool if s.upper() in tradable]
         start_dt = parse_slot_dt_utc(start_slot) if start_slot else (datetime.now(timezone.utc) - timedelta(days=14))
         if start_dt is not None:
             rows = await api.get_income_history(int(start_dt.timestamp() * 1000))
             if rows is not None:
-                ls4_set = {s.upper() for s in cfg.UNIVERSE_SYMBOLS}
                 rpnl, tfee, ffee, ins_cnt = 0.0, 0.0, 0.0, 0
                 for r in rows:
                     sym = str(r.get("symbol") or "").upper()

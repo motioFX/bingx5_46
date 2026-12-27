@@ -29,7 +29,14 @@ if hasattr(sys.stdout, "reconfigure"):
 import ls_config as cfg
 from bingx_ls_api import BingXLSAPI, _calc_slippage_bps, compute_qty_for_notional
 from discord_notifier import LSDiscordNotifier
-from ls_data import fetch_btc_return_binance, fetch_universe_1h_orderflow
+from ls_data import (
+    compute_med_daily_vol_from_1h_map,
+    fetch_btc_eth_trend_inputs_binance,
+    fetch_btc_return_binance,
+    fetch_market_top80_vitality_inputs,
+    fetch_universe_1h_orderflow,
+    refresh_monthly_dynamic_universe,
+)
 from ls_order_guard import (
     StrategyLedgerGuard,
     build_client_order_id,
@@ -41,8 +48,11 @@ from ls_order_guard import (
 )
 from ls_strategy import (
     compute_effective_basket_sizing,
+    compute_fresh_listing_vitality,
+    compute_plan3_e1_side_leverage,
     compute_plan3_market_inputs,
     compute_plan3_side_leverage,
+    compute_plan4_side_leverage,
     compute_symbol_features,
     compute_vol_target_side_leverage,
     plan_rebalance_actions,
@@ -194,6 +204,10 @@ class BingXLSBot:
         heartbeat_path: Path = cfg.HEARTBEAT_PATH,
         sizing_mode: Optional[str] = None,
         audit_jsonl_path: Optional[Path] = None,
+        dynamic_universe: Optional[bool] = None,
+        fresh_gate: Optional[bool] = None,
+        short_min_age: Optional[bool] = None,
+        dynamic_universe_state_path: Optional[Path] = None,
     ) -> None:
         self.mode = "live" if (mode == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
         self.is_air = bool(is_air)
@@ -207,7 +221,16 @@ class BingXLSBot:
             self.audit_jsonl_path = state_path.parent / "ls_rebalance_audit.jsonl"
         else:
             self.audit_jsonl_path = cfg.REBALANCE_AUDIT_JSONL_PATH
+        if dynamic_universe_state_path is not None:
+            self.dynamic_universe_state_path = dynamic_universe_state_path
+        elif state_path != cfg.STATE_PATH:
+            self.dynamic_universe_state_path = state_path.parent / "dynamic_universe_state.json"
+        else:
+            self.dynamic_universe_state_path = cfg.DYNAMIC_UNIVERSE_STATE_PATH
         self._sizing_mode_override: Optional[str] = self._normalize_sizing_mode(sizing_mode) if sizing_mode else None
+        self._dynamic_universe_override: Optional[bool] = (bool(dynamic_universe) if dynamic_universe is not None else None)
+        self._fresh_gate_override: Optional[bool] = (bool(fresh_gate) if fresh_gate is not None else None)
+        self._short_min_age_override: Optional[bool] = (bool(short_min_age) if short_min_age is not None else None)
 
         self.api = BingXLSAPI(mode=self.mode, is_air=(self.is_air or self.dry_run))
         self._in_daemon_loop: bool = False
@@ -224,6 +247,10 @@ class BingXLSBot:
     @staticmethod
     def _normalize_sizing_mode(raw_mode: Optional[str]) -> str:
         val = str(raw_mode or "VT25").strip().upper()
+        if val in ("PLAN4", "P4", "PLAN4_HIGH_RET", "PLAN4_EDGE"):
+            return "PLAN4"
+        if val in ("PLAN3_E1", "E1", "PLAN3_BE_KER7", "PLAN3_E1_BOOST", "BE_KER7"):
+            return "PLAN3_E1"
         if val in ("PLAN3", "PLAN3_EDGE", "EDGE", "P3"):
             return "PLAN3_EDGE"
         return "VT25"
@@ -232,6 +259,21 @@ class BingXLSBot:
         if self._sizing_mode_override:
             return self._sizing_mode_override
         return self._normalize_sizing_mode(getattr(cfg, "SIZING_MODE", "VT25"))
+
+    def _is_dynamic_universe_enabled(self) -> bool:
+        if self._dynamic_universe_override is not None:
+            return self._dynamic_universe_override
+        return bool(getattr(cfg, "DYNAMIC_UNIVERSE_ENABLED", False))
+
+    def _is_fresh_gate_enabled(self) -> bool:
+        if self._fresh_gate_override is not None:
+            return self._fresh_gate_override
+        return bool(getattr(cfg, "FRESH_LISTING_GATE_ENABLED", False))
+
+    def _is_short_min_age_enabled(self) -> bool:
+        if self._short_min_age_override is not None:
+            return self._short_min_age_override
+        return bool(getattr(cfg, "ASYM_SHORT_MIN_AGE_ENABLED", False))
 
     def _load_state(self) -> Dict[str, Any]:
         default_state = {
@@ -277,8 +319,8 @@ class BingXLSBot:
         for k, v in default_state.items():
             loaded.setdefault(k, v)
         if prev_strategy and prev_strategy != cfg.STRATEGY_NAME:
-            # Strategy version upgraded (e.g. E7 1/vol -> E7-ASYM-EQ):
-            # reset VT25 return buffer & 14-day graduation counter cleanly while preserving open positions
+            # Strategy version upgraded (e.g. E7-ASYM-EQ VT25/U59 -> PLAN4+B2+G10+S90d):
+            # reset return buffer, graduation counter & peak MTM baseline cleanly while preserving open positions
             loaded["slot_base_returns"] = []
             loaded["realized_ann_vol"] = None
             loaded["current_side_lev"] = float(cfg.DEFAULT_SIDE_LEVERAGE)
@@ -290,6 +332,15 @@ class BingXLSBot:
             loaded["last_slot_funding_pnl_usdt"] = 0.0
             loaded["last_fr_sync_ms"] = 0
             loaded["seen_fr_tran_ids"] = []
+            cur_veq = float(loaded.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT)
+            cur_upnl = sum(
+                float((p or {}).get("unrealized_pnl_usdt", 0.0) or 0.0)
+                for p in (loaded.get("positions") or {}).values()
+                if isinstance(p, dict)
+            )
+            cur_mtm = round(max(10.0, cur_veq + cur_upnl), 4)
+            loaded["peak_mtm_equity_usdt"] = cur_mtm
+            loaded["last_slot_equity_usdt"] = cur_mtm
         loaded["strategy"] = cfg.STRATEGY_NAME
         return loaded
 
@@ -344,11 +395,17 @@ class BingXLSBot:
             "short_symbols": shorts,
             "active_symbols": sorted(pos.keys()),
             "last_rebalance_slot": self.state.get("last_rebalance_slot", ""),
+            "sizing_mode": self._resolve_sizing_mode(),
+            "dynamic_universe_enabled": self._is_dynamic_universe_enabled(),
+            "fresh_gate_enabled": self._is_fresh_gate_enabled(),
+            "short_min_age_enabled": self._is_short_min_age_enabled(),
             "daily_realized_pnl": round(float(self.state.get("daily_realized_pnl", 0.0) or 0.0), 4),
             "virtual_equity_usdt": round(float(self.state.get("virtual_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT), 2),
+            "peak_mtm_equity_usdt": round(float(self.state.get("peak_mtm_equity_usdt", cfg.BASE_EQUITY_USDT) or cfg.BASE_EQUITY_USDT), 2),
             "current_side_lev": round(float(self.state.get("current_side_lev", cfg.DEFAULT_SIDE_LEVERAGE) or cfg.DEFAULT_SIDE_LEVERAGE), 3),
             "realized_ann_vol": self.state.get("realized_ann_vol"),
             "fr_coverage_pct": self.state.get("fr_coverage_pct"),
+            "hv10_fr180": (self.state.get("fresh_listing_vitality") or {}).get("hv10_fr180"),
             "cum_funding_pnl_usdt": round(float(self.state.get("cum_funding_pnl_usdt", 0.0) or 0.0), 4),
             "graduation_start_slot": self.state.get("graduation_start_slot", ""),
             "graduation_slots_completed": int(self.state.get("graduation_slots_completed", 0) or 0),
@@ -824,10 +881,32 @@ class BingXLSBot:
         tradable_set: Set[str] = set()
         if hasattr(self.api, "fetch_tradable_symbols") and (not self.is_air):
             tradable_set = self.api.fetch_tradable_symbols()
-        if tradable_set:
-            universe_pool = [s for s in cfg.UNIVERSE_SYMBOLS if str(s).strip().upper() in tradable_set]
+
+        use_dyn_u = self._is_dynamic_universe_enabled()
+        use_fresh_gate = self._is_fresh_gate_enabled()
+        use_short_min_age = self._is_short_min_age_enabled()
+        dyn_info: Dict[str, Any] = {}
+        universe_source = "STATIC_U59"
+        if use_dyn_u:
+            try:
+                dyn_info = refresh_monthly_dynamic_universe(
+                    tradable_symbols=(tradable_set or None),
+                    state_path=self.dynamic_universe_state_path,
+                    now_utc=now_utc,
+                )
+                raw_pool = list(dyn_info.get("symbols") or cfg.UNIVERSE_SYMBOLS)
+                universe_source = str(dyn_info.get("source") or "MONTHLY_B2")
+            except Exception as exc:
+                print(f"[BingX LS Bot] dynamic universe refresh fallback: {exc}")
+                raw_pool = list(cfg.UNIVERSE_SYMBOLS)
+                universe_source = "FALLBACK_STATIC_U59"
         else:
-            universe_pool = list(cfg.UNIVERSE_SYMBOLS)
+            raw_pool = list(cfg.UNIVERSE_SYMBOLS)
+
+        if tradable_set:
+            universe_pool = [s for s in raw_pool if str(s).strip().upper() in tradable_set]
+        else:
+            universe_pool = list(raw_pool)
 
         # 2) Fetch strictly closed 1h OHLCV + OrderFlow + 7d Funding Rate for universe
         ohlcv_map = fetch_universe_1h_orderflow(universe_pool, limit=cfg.CANDLE_FETCH_HOURS)
@@ -849,6 +928,58 @@ class BingXLSBot:
         fr_ok_cnt = sum(1 for f in features.values() if f.get("factor_count", 2.0) >= 3.0)
         fr_cov_pct = round((fr_ok_cnt / max(1, len(features))) * 100.0, 1) if features else 0.0
         self.state["fr_coverage_pct"] = fr_cov_pct
+
+        # 2b) Fresh-Listing Vitality (HV10_Fr180 / BN_new90d) & Asymmetric Short Min-Age (S>=90d) metadata
+        vitality_info: Optional[Dict[str, Any]] = None
+        short_excluded_syms: Set[str] = set()
+        want_vitality = use_fresh_gate or use_short_min_age or (bool(getattr(cfg, "FRESH_LISTING_MONITOR_ENABLED", True)) and (not self.is_air))
+        if want_vitality:
+            try:
+                if use_dyn_u and dyn_info.get("ok"):
+                    vit_syms = list(universe_pool)
+                    vit_ob = dict(dyn_info.get("onboard_sec_by_sym") or {})
+                    vit_med = dict(dyn_info.get("med_daily_vol_usd_by_sym") or {})
+                    # Overlay freshly computed 30d median daily vol from 1h bars (zero extra API calls)
+                    vit_med.update(compute_med_daily_vol_from_1h_map(ohlcv_map))
+                    vit_all_ob = list(dyn_info.get("all_alt_onboard_secs") or [])
+                    vit_api_ok = len(vit_ob) > 0
+                else:
+                    mkt_vit = fetch_market_top80_vitality_inputs(now_ts_sec=now_utc.timestamp())
+                    vit_syms = list(mkt_vit.get("universe_symbols") or [])
+                    vit_ob = dict(mkt_vit.get("onboard_sec_by_sym") or {})
+                    vit_med = dict(mkt_vit.get("med_daily_vol_usd_by_sym") or {})
+                    vit_all_ob = list(mkt_vit.get("all_alt_onboard_secs") or [])
+                    vit_api_ok = bool(mkt_vit.get("api_ok", False))
+
+                vitality_info = compute_fresh_listing_vitality(
+                    universe_symbols=vit_syms,
+                    onboard_sec_by_sym=vit_ob,
+                    med_daily_vol_usd_by_sym=vit_med,
+                    all_alt_onboard_secs=vit_all_ob,
+                    now_ts_sec=now_utc.timestamp(),
+                    gate_enabled=use_fresh_gate,
+                    api_ok=vit_api_ok,
+                )
+                self.state["fresh_listing_vitality"] = vitality_info
+                if use_short_min_age and vit_api_ok and vit_ob:
+                    s_min_age = float(getattr(cfg, "SHORT_MIN_LISTING_AGE_DAYS", 90.0))
+                    now_s_chk = now_utc.timestamp()
+                    for sym_f in features.keys():
+                        ob_f = vit_ob.get(sym_f)
+                        if ob_f is not None and ((now_s_chk - float(ob_f)) / 86400.0) < s_min_age:
+                            short_excluded_syms.add(sym_f)
+            except Exception as exc:
+                print(f"[BingX LS Bot] fresh-listing vitality monitor fallback: {exc}")
+                vitality_info = compute_fresh_listing_vitality(
+                    universe_symbols=[],
+                    onboard_sec_by_sym={},
+                    med_daily_vol_usd_by_sym={},
+                    all_alt_onboard_secs=[],
+                    now_ts_sec=now_utc.timestamp(),
+                    gate_enabled=use_fresh_gate,
+                    api_ok=False,
+                )
+                self.state["fresh_listing_vitality"] = vitality_info
 
         # Update mark-to-market virtual equity & record causal slot base return for VT25 (once per new slot)
         upnl_now = 0.0
@@ -897,11 +1028,15 @@ class BingXLSBot:
         sizing_equity = max(10.0, live_equity) if (live_equity is not None and live_equity > 0.0) else mtm_equity
         slot_hist: List[float] = list(self.state.get("slot_base_returns") or [])
         if prev_slot_id and prev_slot_id != slot_id and (not self.dry_run):
-            prev_eq = max(10.0, float(self.state.get("last_slot_equity_usdt", mtm_equity) or mtm_equity))
-            prev_lev = max(0.25, float(self.state.get("last_slot_side_lev", cfg.DEFAULT_SIDE_LEVERAGE) or cfg.DEFAULT_SIDE_LEVERAGE))
-            slot_base_ret = ((mtm_equity - prev_eq) / prev_eq) / prev_lev
-            slot_hist.append(round(float(slot_base_ret), 6))
-            slot_hist = slot_hist[-max(int(cfg.VOL_TARGET_LOOKBACK_SLOTS) * 2, 60):]
+            raw_prev_lev = self.state.get("last_slot_side_lev", cfg.DEFAULT_SIDE_LEVERAGE)
+            prev_lev_val = float(cfg.DEFAULT_SIDE_LEVERAGE if raw_prev_lev is None else raw_prev_lev)
+            # Do not pollute VT25 / Sh28 return history with flat 0.0 returns from G10 STANDBY pause slots
+            if prev_lev_val > 1e-6:
+                prev_eq = max(10.0, float(self.state.get("last_slot_equity_usdt", mtm_equity) or mtm_equity))
+                prev_lev = max(0.25, prev_lev_val)
+                slot_base_ret = ((mtm_equity - prev_eq) / prev_eq) / prev_lev
+                slot_hist.append(round(float(slot_base_ret), 6))
+                slot_hist = slot_hist[-max(int(cfg.VOL_TARGET_LOOKBACK_SLOTS) * 2, 60):]
 
         cur_longs = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "LONG"]
         cur_shorts = [s for s, p in owned_pos.items() if str(p.get("side", "")).upper() == "SHORT"]
@@ -910,9 +1045,31 @@ class BingXLSBot:
         eff_sizing_mode = self._resolve_sizing_mode()
         realized_vol: Optional[float] = None
         plan3_meta: Optional[Dict[str, Any]] = None
+        fresh_gate_mult = float((vitality_info or {}).get("applied_gate_mult", 1.0))
+        fresh_gate_paused = bool((vitality_info or {}).get("should_pause", False))
 
-        if eff_sizing_mode == "PLAN3_EDGE":
-            # Match Colab Cell 9 SSoT order: select preliminary 6L+6S basket -> evaluate short-basket FR24 & BTC14d -> size
+        if fresh_gate_paused:
+            side_lev = 0.0
+            eff_side_notional = 0.0
+            eff_top_k = 0
+            eff_exit_k = 0
+            sizing = {"side_notional_usdt": 0.0, "top_k": 0, "hyst_exit_k": 0, "effective_side_lev": 0.0}
+            self.state["sizing_mode"] = eff_sizing_mode
+            self.state["current_side_lev"] = 0.0
+            self.state["realized_ann_vol"] = None
+            sel = {
+                "ready": True,
+                "reason": "FRESH_GATE_DRY_STANDBY",
+                "k_eff": 0,
+                "exit_k": 0,
+                "valid_symbols": len(features),
+                "long_targets": {},
+                "short_targets": {},
+                "ranked_symbols": [],
+                "ranked_short_symbols": [],
+            }
+        elif eff_sizing_mode in ("PLAN4", "PLAN3_EDGE", "PLAN3_E1"):
+            # Match Colab SSoT order: select preliminary 6L+6S basket -> evaluate short-basket FR24 & BTC(+ETH) -> size
             pre_sel = select_rebalance_targets(
                 features=features,
                 current_long_syms=cur_longs,
@@ -922,26 +1079,56 @@ class BingXLSBot:
                 side_notional=cfg.SIDE_NOTIONAL_USDT,
                 min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
                 min_valid_symbols=min_valid_req,
+                short_excluded_symbols=short_excluded_syms,
             )
             if not pre_sel.get("ready"):
                 self._write_heartbeat(f"SKIP:{pre_sel.get('reason')}")
                 self.notifier.send(f"⚠️ リバランス見送り: {pre_sel.get('reason')}", force_send=True)
                 return {"executed": False, "reason": pre_sel.get("reason")}
 
-            btc_ret_336h = fetch_btc_return_binance(
-                symbol=cfg.PLAN3_BTC_SYMBOL,
-                lookback_hours=cfg.PLAN3_BTC_LOOKBACK_HOURS,
-            )
             xs_med_ret_24h, fr_short_min_24h = compute_plan3_market_inputs(
                 features=features,
                 short_syms=list(pre_sel["short_targets"].keys()),
             )
-            side_lev, plan3_meta = compute_plan3_side_leverage(
-                slot_base_returns=slot_hist,
-                btc_ret_336h=btc_ret_336h,
-                xs_med_ret_24h=xs_med_ret_24h,
-                fr_short_min_24h=fr_short_min_24h,
-            )
+            if eff_sizing_mode == "PLAN3_E1":
+                be_inputs = fetch_btc_eth_trend_inputs_binance(
+                    btc_symbol=cfg.PLAN3_BTC_SYMBOL,
+                    eth_symbol=cfg.PLAN3_E1_ETH_SYMBOL,
+                    ret_lookback_hours=cfg.PLAN3_BTC_LOOKBACK_HOURS,
+                    ker_lookback_hours=cfg.PLAN3_E1_KER_LOOKBACK_HOURS,
+                )
+                side_lev, plan3_meta = compute_plan3_e1_side_leverage(
+                    slot_base_returns=slot_hist,
+                    btc_ret_336h=be_inputs.get("btc_ret_336h"),
+                    btc_abs_ker_168=be_inputs.get("btc_abs_ker_168"),
+                    eth_abs_ker_168=be_inputs.get("eth_abs_ker_168"),
+                    xs_med_ret_24h=xs_med_ret_24h,
+                    fr_short_min_24h=fr_short_min_24h,
+                )
+            elif eff_sizing_mode == "PLAN4":
+                btc_ret_336h = fetch_btc_return_binance(
+                    symbol=cfg.PLAN3_BTC_SYMBOL,
+                    lookback_hours=cfg.PLAN3_BTC_LOOKBACK_HOURS,
+                )
+                side_lev, plan3_meta = compute_plan4_side_leverage(
+                    slot_base_returns=slot_hist,
+                    btc_ret_336h=btc_ret_336h,
+                    xs_med_ret_24h=xs_med_ret_24h,
+                    fr_short_min_24h=fr_short_min_24h,
+                )
+            else:
+                btc_ret_336h = fetch_btc_return_binance(
+                    symbol=cfg.PLAN3_BTC_SYMBOL,
+                    lookback_hours=cfg.PLAN3_BTC_LOOKBACK_HOURS,
+                )
+                side_lev, plan3_meta = compute_plan3_side_leverage(
+                    slot_base_returns=slot_hist,
+                    btc_ret_336h=btc_ret_336h,
+                    xs_med_ret_24h=xs_med_ret_24h,
+                    fr_short_min_24h=fr_short_min_24h,
+                )
+            if fresh_gate_mult < 1.0:
+                side_lev = round(side_lev * fresh_gate_mult, 4)
             sizing = compute_effective_basket_sizing(
                 equity_usdt=sizing_equity,
                 side_leverage=side_lev,
@@ -967,6 +1154,7 @@ class BingXLSBot:
                 side_notional=eff_side_notional,
                 min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
                 min_valid_symbols=min_valid_req,
+                short_excluded_symbols=short_excluded_syms,
             )
             if not sel.get("ready"):
                 self._write_heartbeat(f"SKIP:{sel.get('reason')}")
@@ -974,6 +1162,8 @@ class BingXLSBot:
                 return {"executed": False, "reason": sel.get("reason")}
         else:
             side_lev, realized_vol = compute_vol_target_side_leverage(slot_hist)
+            if fresh_gate_mult < 1.0:
+                side_lev = round(side_lev * fresh_gate_mult, 4)
             sizing = compute_effective_basket_sizing(
                 equity_usdt=sizing_equity,
                 side_leverage=side_lev,
@@ -998,6 +1188,7 @@ class BingXLSBot:
                 side_notional=eff_side_notional,
                 min_leg_notional=cfg.MIN_LEG_NOTIONAL_USDT,
                 min_valid_symbols=min_valid_req,
+                short_excluded_symbols=short_excluded_syms,
             )
             if not sel.get("ready"):
                 self._write_heartbeat(f"SKIP:{sel.get('reason')}")
@@ -1016,27 +1207,57 @@ class BingXLSBot:
         l_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["long_targets"].items())
         s_str = ", ".join(f"{s.replace('-USDT','')}(${v['notional_usdt']:.1f})" for s, v in sel["short_targets"].items())
         lock_str = ", ".join(sorted(locked_syms)) if locked_syms else "なし"
-        if eff_sizing_mode == "PLAN3_EDGE" and plan3_meta is not None:
+        if eff_sizing_mode in ("PLAN4", "PLAN3_EDGE", "PLAN3_E1") and plan3_meta is not None:
             b_pct = f"{plan3_meta['btc_ret_336h']*100:+.1f}%" if plan3_meta.get("btc_ret_336h") is not None else "N/A"
             sh_lbl = f"{plan3_meta['sh28']:+.2f}" if plan3_meta.get("sh28") is not None else f"WU {plan3_meta['sh_slots']}/{cfg.PLAN3_SH_MIN_SLOTS}"
-            sizing_tag = "PLAN3"
-            vt_str = (
-                f"{side_lev:.2f}x ("
-                f"BTC14d {b_pct}->{plan3_meta['btc_mult']:.2f}x, "
-                f"Sqz {plan3_meta['sqz_mult']:.2f}x, "
-                f"Sh28 {sh_lbl}->{plan3_meta['sh_mult']:.2f}x)"
-            )
+            if eff_sizing_mode == "PLAN3_E1":
+                k_val = f"{plan3_meta['be_abs_ker_168']:.3f}" if plan3_meta.get("be_abs_ker_168") is not None else "N/A"
+                sizing_tag = "PLAN3_E1"
+                vt_str = (
+                    f"{side_lev:.2f}x ("
+                    f"BTC14d {b_pct}->{plan3_meta['btc_mult']:.2f}x, "
+                    f"BEaKER7 {k_val}[{plan3_meta.get('ker7_source','?')}]->{plan3_meta['ker7_mult']:.2f}x, "
+                    f"Sqz {plan3_meta['sqz_mult']:.2f}x, "
+                    f"Sh28 {sh_lbl}->{plan3_meta['sh_mult']:.2f}x)"
+                )
+            else:
+                sizing_tag = "PLAN4" if eff_sizing_mode == "PLAN4" else "PLAN3"
+                vt_str = (
+                    f"{side_lev:.2f}x ("
+                    f"BTC14d {b_pct}->{plan3_meta['btc_mult']:.2f}x, "
+                    f"Sqz {plan3_meta['sqz_mult']:.2f}x, "
+                    f"Sh28 {sh_lbl}->{plan3_meta['sh_mult']:.2f}x)"
+                )
         else:
             sizing_tag = "VT25"
             vt_str = f"{side_lev:.2f}x (年率ボラ {realized_vol*100:.1f}%)" if realized_vol is not None else f"{side_lev:.2f}x (ウォームアップ {len(slot_hist)}/{cfg.VOL_TARGET_MIN_SLOTS})"
 
+        vit_str = ""
+        if vitality_info is not None:
+            g_lbl = (
+                f"有効({vitality_info['applied_gate_mult']:.2f}x{' 待機' if fresh_gate_paused else ''})"
+                if use_fresh_gate
+                else f"監視のみ(実効1.00x / G10推奨{vitality_info['raw_gate_mult']:.2f}x)"
+            )
+            vit_str = (
+                f"HV10_Fr180={vitality_info['hv10_fr180']}[{vitality_info['regime']}] / "
+                f"BN90={vitality_info['bn_new90d']} / VSh={vitality_info['fr180_vsh_pct']:.1f}% | Gate={g_lbl}"
+            )
+
         if self.dry_run:
-            print(f"[DRY-RUN] Strategy={cfg.STRATEGY_NAME} | Sizing={sizing_tag} | Slot={slot_id} | Valid={sel['valid_symbols']}/{len(universe_pool)} | FR充足={fr_cov_pct:.0f}% | F7排他={lock_str}")
+            print(f"[DRY-RUN] Strategy={cfg.STRATEGY_NAME} | Universe={universe_source}({len(universe_pool)}) | Sizing={sizing_tag} | Slot={slot_id} | Valid={sel['valid_symbols']}/{len(universe_pool)} | FR充足={fr_cov_pct:.0f}% | F7排他={lock_str}")
             print(f"  Equity=${mtm_equity:.2f} | {sizing_tag}={vt_str} | SideNotional=${eff_side_notional:.1f} ({eff_top_k}L+{eff_top_k}S)")
-            print(f"  LONG  ({len(sel['long_targets'])}枠): {l_str}")
-            print(f"  SHORT ({len(sel['short_targets'])}枠): {s_str}")
+            if vit_str:
+                print(f"  FreshVitality: {vit_str}" + (f" | ShortAge90d除外={len(short_excluded_syms)}" if use_short_min_age else ""))
+            print(f"  LONG  ({len(sel['long_targets'])}枠): {l_str or '待機(0枠)'}")
+            print(f"  SHORT ({len(sel['short_targets'])}枠): {s_str or '待機(0枠)'}")
             print(f"  Actions: close={len(plan['closes'])}, open={len(plan['opens'])}, resize={len(plan['resizes'])}, hold={len(plan['holds'])}")
-            return {"executed": False, "dry_run": True, "selection": sel, "plan": plan, "locked": sorted(locked_syms), "sizing": sizing, "sizing_mode": eff_sizing_mode, "plan3_meta": plan3_meta}
+            return {
+                "executed": False, "dry_run": True, "selection": sel, "plan": plan,
+                "locked": sorted(locked_syms), "sizing": sizing, "sizing_mode": eff_sizing_mode,
+                "plan3_meta": plan3_meta, "universe_source": universe_source, "vitality": vitality_info,
+                "short_excluded_count": len(short_excluded_syms),
+            }
 
         # Cross-exchange FR divergence monitor (Binance signal FR vs BingX execution FR, non-blocking)
         cross_fr_max_div_bps: Optional[float] = None
@@ -1578,6 +1799,12 @@ class BingXLSBot:
                 "delta_imbalance_ratio": delta_info["imbalance_ratio"],
                 "delta_flattened": delta_flattened,
                 "cross_fr_max_div_bps": cross_fr_max_div_bps,
+                "plan3_meta": plan3_meta,
+                "universe_source": universe_source,
+                "universe_count": len(universe_pool),
+                "fresh_gate_paused": fresh_gate_paused,
+                "fresh_listing_vitality": vitality_info,
+                "short_excluded_count": len(short_excluded_syms),
             }
             _append_jsonl(self.audit_jsonl_path, audit_rec)
         except Exception as exc:
@@ -1587,12 +1814,14 @@ class BingXLSBot:
         cum_fr = float(self.state.get("cum_funding_pnl_usdt", 0.0) or 0.0)
         w_lbl = "等金額1/K" if str(getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).upper() == "EQUAL" else "逆ボラ"
         msg_lines = [
-            f"🔄 **12h リバランス{'一部未完了(再試行予定)' if has_failures else '完了'}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | 卒業進捗 `{grad_done}/{grad_tgt}` | F7排他: {lock_str})",
+            f"🔄 **12h リバランス{'待機(新規上場枯渇)' if fresh_gate_paused else ('一部未完了(再試行予定)' if has_failures else '完了')}** (`{slot_id} UTC` | 対象 `{sel['valid_symbols']}/{len(universe_pool)}` 銘柄 | FR `{fr_cov_pct:.0f}%` | 卒業進捗 `{grad_done}/{grad_tgt}` | F7排他: {lock_str})",
             f"- **資金/{sizing_tag}**: 基準残高 `${sizing_equity:.2f}`{'(実口座連動)' if live_equity is not None else ''} | 動的片側レバ `{vt_str}` | 片側 `${eff_side_notional:.1f}` (`{eff_top_k}L+{eff_top_k}S` / {w_lbl})",
-            f"- **LONG ({len(sel['long_targets'])}枠)**: {l_str}",
-            f"- **SHORT ({len(sel['short_targets'])}枠)**: {s_str}",
+            f"- **LONG ({len(sel['long_targets'])}枠)**: {l_str or '待機(0枠)'}",
+            f"- **SHORT ({len(sel['short_targets'])}枠)**: {s_str or '待機(0枠)'}",
             f"- **実行**: 決済 {len(closed_notes)} ({', '.join(closed_notes) or 'なし'}) | 新規 {len(opened_notes)} ({', '.join(opened_notes) or 'なし'}) | 調整 {len(resized_notes)}",
         ]
+        if vit_str:
+            msg_lines.append(f"- **新規上場供給**: `{vit_str}`" + (f" | `S>=90d除外:{len(short_excluded_syms)}`" if use_short_min_age else ""))
         if total_n > 0:
             if exec_mode == "MARKET" and maker_n == 0:
                 msg_lines.append(f"- **執行品質**: 全成行 {total_n}/{total_n} | 平均スリッページ `{avg_slip:+.2f} bps` | 所要 `{exec_elapsed_s:.0f}秒`")
@@ -1777,13 +2006,24 @@ class BingXLSBot:
         cap_val = float(getattr(cfg, "LIVE_EQUITY_CAP_USDT", 0.0) or 0.0)
         cap_lbl = f" / 本番上限`${cap_val:.0f}`" if cap_val > 0.0 else ""
         eff_sm = self._resolve_sizing_mode()
-        if eff_sm == "PLAN3_EDGE":
+        if eff_sm == "PLAN4":
+            sm_lbl = f"PLAN4 (`{cfg.PLAN4_MIN_SIDE_LEV:.2f}x〜{cfg.PLAN4_MAX_SIDE_LEV:.2f}x`, base `{cfg.PLAN4_BASE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`)"
+        elif eff_sm == "PLAN3_E1":
+            sm_lbl = f"PLAN3_E1 (`{cfg.PLAN3_MIN_SIDE_LEV:.2f}x〜{cfg.PLAN3_E1_MAX_SIDE_LEV:.2f}x`, base `{cfg.PLAN3_BASE_LEV:.2f}x` + BE_aKER7 boost `1.00x〜{cfg.PLAN3_E1_MULT_HIGH:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`)"
+        elif eff_sm == "PLAN3_EDGE":
             sm_lbl = f"PLAN3_EDGE (`{cfg.PLAN3_MIN_SIDE_LEV:.2f}x〜{cfg.PLAN3_MAX_SIDE_LEV:.2f}x`, base `{cfg.PLAN3_BASE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`)"
         else:
             sm_lbl = f"VT25 (`{cfg.VOL_TARGET_MIN_SIDE_LEV:.2f}x〜{cfg.VOL_TARGET_MAX_SIDE_LEV:.2f}x`, `{cfg.TOP_K}L+{cfg.TOP_K}S`)"
+        univ_lbl = (
+            f"動的B2 Top{int(getattr(cfg, 'DYNAMIC_UNIVERSE_TOP_N', 80))}(30d中央値/フォールバックU{len(cfg.UNIVERSE_SYMBOLS)})"
+            if self._is_dynamic_universe_enabled()
+            else f"固定 {len(cfg.UNIVERSE_SYMBOLS)} 銘柄"
+        )
+        g10_lbl = "ON" if self._is_fresh_gate_enabled() else "監視のみ"
+        s90_lbl = f"ON(>={int(round(float(getattr(cfg, 'SHORT_MIN_LISTING_AGE_DAYS', 90.0))))}d)" if self._is_short_min_age_enabled() else "OFF"
         self.notifier.send(
             f"🚀 起動完了 | 戦略: `{cfg.STRATEGY_NAME}` | 配分: `{w_lbl}` | 基準資金 `${cfg.BASE_EQUITY_USDT:.0f}`{cap_lbl} + {sm_lbl} | "
-            f"対象 `{len(cfg.UNIVERSE_SYMBOLS)}` 銘柄 | 執行: `{exec_lbl}` | リバランス: `{utc_lbl} UTC` (`{jst_lbl} JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
+            f"ユニバース: `{univ_lbl}` | G10ゲート: `{g10_lbl}` | ショート年齢保護: `{s90_lbl}` | 執行: `{exec_lbl}` | リバランス: `{utc_lbl} UTC` (`{jst_lbl} JST`) | 動的F7排他ロック: `ON` | マージン: `{cross_note}`",
             force_send=True,
         )
         last_emg_ts = 0.0
@@ -1822,7 +2062,19 @@ async def _async_main() -> None:
         elif arg == "--sizing-mode" and idx_a + 1 < len(sys.argv):
             sizing_mode_arg = sys.argv[idx_a + 1].strip()
 
-    bot = BingXLSBot(mode=mode, is_air=is_air, dry_run=dry_run, sizing_mode=sizing_mode_arg)
+    dyn_u_arg: Optional[bool] = True if "--dynamic-universe" in sys.argv else None
+    fresh_gate_arg: Optional[bool] = True if "--fresh-gate" in sys.argv else None
+    short_age_arg: Optional[bool] = True if "--short-min-age" in sys.argv else None
+
+    bot = BingXLSBot(
+        mode=mode,
+        is_air=is_air,
+        dry_run=dry_run,
+        sizing_mode=sizing_mode_arg,
+        dynamic_universe=dyn_u_arg,
+        fresh_gate=fresh_gate_arg,
+        short_min_age=short_age_arg,
+    )
     if hourly_only:
         await bot.maybe_send_hourly_status_report(force=True)
     elif once:
