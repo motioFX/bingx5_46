@@ -22,10 +22,10 @@ BINANCE_FAPI_EXCHANGE_INFO_URL: str = "https://fapi.binance.com/fapi/v1/exchange
 BINANCE_FAPI_TICKER_24H_URL: str = "https://fapi.binance.com/fapi/v1/ticker/24hr"
 
 # ---------------------------------------------------------------------------
-# Strategy SSoT (2021-2026 6年・180銘柄全12位相検証済み E7-ASYM-EQ + PLAN4 + B2 + G10 + S>=90d)
+# Strategy SSoT (PIT674 廃止165件含む全674アルト・全12位相検証済み: T80_H25_A20 + VT15 0.30x Hybrid + KS -30%)
 # ---------------------------------------------------------------------------
-STRATEGY_NAME: str = "E7_ASYM_EQ_PLAN4_B2_G10_S90d_12h"
-WEIGHT_SCHEME: str = "EQUAL"  # "EQUAL": 完全等金額(1/K=16.7%, 単一銘柄偏重ゼロ) / "INV_VOL": 旧逆ボラ加重(比較互換用)
+STRATEGY_NAME: str = "E7_ASYM_EQ_T80_H25_A20_VT15_Hybrid_12h"
+WEIGHT_SCHEME: str = "EQUAL"  # "EQUAL": 完全等金額(1/K, 単一銘柄偏重ゼロ) / "INV_VOL": 旧逆ボラ加重(比較互換用)
 
 # 検証済み 59 アルト（BingX 本番 59/59 上場・VST デモ 58/59 上場；稼働先非上場銘柄は実行時に自動除外）
 UNIVERSE_SYMBOLS: List[str] = [
@@ -57,9 +57,9 @@ MIN_REQUIRED_BARS: int = 721     # 720hリターン算出に 721本必須
 CANDLE_FETCH_HOURS: int = 760    # 720h + 安全マージン40本 (Binance limit=1000 内で追加APIコールゼロ)
 FR_FETCH_LIMIT: int = 60         # 4h周期銘柄でも直近168h(42件)以上を確実に網羅
 
-# ヒステリシス選定 (6L+6S, 9位圏内維持: $100基準でも1銘柄平均$15・VT25最小0.45x時もK劣化ゼロ)
+# ヒステリシス選定 (T80_H25_A20: 6L+6S, 25位圏内維持で低回転化・実コスト16-20bps耐性を大幅強化)
 TOP_K: int = 6
-HYST_EXIT_K: int = 9
+HYST_EXIT_K: int = 25
 MIN_VALID_SYMBOLS: int = 24
 DYNAMIC_F7_LOCK: bool = True
 
@@ -78,23 +78,29 @@ LIVE_SYNC_EXCHANGE_EQUITY: bool = True    # 本番(LIVE)稼働時のみ口座実
 LIVE_EQUITY_CAP_USDT: float = 100.0       # 本番初期実弾の安全上限キャップ ($100.0; 0.0で上限解除)
 SYNC_EXCHANGE_FUNDING_FEE: bool = True    # リバランス時に BingX /user/income から 4号機保有銘柄の確定 FUNDING_FEE を自動同期
 GRADUATION_TARGET_SLOTS: int = 28         # 本番卒業観察目標スロット数 (14日間 x 2回/日 = 28スロット)
-DEFAULT_SIDE_LEVERAGE: float = 0.90       # VT25 ウォームアップ中の標準片側レバ (片側 $90 = 6L均一 $15.0)
-SIDE_NOTIONAL_USDT: float = 90.0          # 後方互換デフォルト基準値
-MIN_LEG_NOTIONAL_USDT: float = 5.5        # BingX 全59銘柄最小注文額($2-$5)クリア保証
+DEFAULT_SIDE_LEVERAGE: float = 0.54       # VT15 ウォームアップ中の標準片側レバ (0.90 * 15/25 = 0.54x)
+SIDE_NOTIONAL_USDT: float = 54.0          # 後方互換デフォルト基準値 ($100 x 0.54x)
+MIN_LEG_NOTIONAL_USDT: float = 5.5        # BingX 安全最小注文額 ($5.5/leg; 下回り時のみ枠数Kを6->5->4へ自動縮小)
 RESIZE_DIFF_THRESHOLD_USDT: float = 2.5   # 継続保有銘柄の最小リサイズ絶対閾値
 RESIZE_DIFF_PCT: float = 0.20             # 継続保有銘柄の比率リサイズ閾値 (20%未満スキップで回転費抑制)
 LEVERAGE: int = 10
 
-# 動的サイジングモード切替 ("PLAN4": 次期本番仕様 0.90×BTC14d×Squeeze×Sh28 / "VT25": 旧14日ボラターゲット / "PLAN3_EDGE" / "PLAN3_E1")
-SIZING_MODE: str = "PLAN4"
+# 動的サイジングモード切替 ("VT15": PIT674最終決定 0.30x-0.72xハイブリッド / "VT25": 旧14日25% / "PLAN4" / "PLAN3_EDGE" / "PLAN3_E1")
+SIZING_MODE: str = "VT15"
 
-# 動的ボラティリティ・ターゲティング (VT25: 14日=28スロットの因果実現ボラで自動伸縮)
+# 動的ボラティリティ・ターゲティング (VT15: 14日=28スロットの因果実現ボラ15%目標・固定下限0.30x + $5.50自動K縮小ハイブリッド)
 VOL_TARGET_ENABLED: bool = True
-VOL_TARGET_ANNUAL: float = 0.25
+VOL_TARGET_ANNUAL: float = 0.15
 VOL_TARGET_LOOKBACK_SLOTS: int = 28       # 14日間 (28 x 12h)
 VOL_TARGET_MIN_SLOTS: int = 14            # 7日間蓄積後から動的制御開始
-VOL_TARGET_MIN_SIDE_LEV: float = 0.45
-VOL_TARGET_MAX_SIDE_LEV: float = 1.20
+VOL_TARGET_MIN_SIDE_LEV: float = 0.30     # 最低注文額ハイブリッド下限 (0.30x; $110以上で6L+6Sフル維持, $100時は5L+5S自動縮小)
+VOL_TARGET_MAX_SIDE_LEV: float = 0.72     # 比例上限 (1.20 * 15/25 = 0.72x)
+
+# 旧 VT25 後方互換パラメータ (sizing_mode="VT25" 明示指定時のみ使用)
+VT25_TARGET_ANNUAL: float = 0.25
+VT25_DEFAULT_SIDE_LEV: float = 0.90
+VT25_MIN_SIDE_LEV: float = 0.45
+VT25_MAX_SIDE_LEV: float = 1.20
 
 # 次期動的サイジング ★案3単体 (PLAN3_EDGE: 6年全12位相12/12全勝・CAGR 177.6%・DD 22.5%・Calmar 7.87 検証済み)
 # ※ 2週間テスト完了後に SIZING_MODE = "PLAN3_EDGE" へ1行切替で即時有効化可能
@@ -142,23 +148,26 @@ PLAN3_E1_MULT_HIGH: float = 1.35          # ブースト上限倍率
 PLAN3_E1_MAX_SIDE_LEV: float = 1.35       # トレンド発生時のみ片側レバ上限を 1.35x まで解放
 
 # ---------------------------------------------------------------------------
-# Next-Gen Dynamic Universe (★B2) + Fresh-Listing Vitality Gate (★G10) + Asymmetric Short Age Guard (S>=90d)
-# ※ 2026-12-27 02:05 JST の 28/28 卒業監査 PASS 完了に伴い、VST デモ実 API 検証として有効化 (ALLOW_LIVE_TRADING=False 維持)
+# PIT674 Final Production Spec: Monthly B2 Top80 + Short Liquidity Filter (A20 >= $20M) + Read-Only G10 Monitor
 # ---------------------------------------------------------------------------
-DYNAMIC_UNIVERSE_ENABLED: bool = True                   # True または --dynamic-universe で月次30日日次中央値Top80を有効化
-DYNAMIC_UNIVERSE_TOP_N: int = 80                        # 月次選定上位銘柄数 (★B2 実証最適値: 80)
+DYNAMIC_UNIVERSE_ENABLED: bool = True                   # 月次30日日次中央値出来高 Top 80 (上場30日以上)
+DYNAMIC_UNIVERSE_TOP_N: int = 80                        # 月次選定上位銘柄数 (PIT674 T80 実証最適値: 80)
 DYNAMIC_UNIVERSE_MIN_AGE_DAYS: float = 30.0             # ユニバース採用最小上場日数 (30日未満除外)
 DYNAMIC_UNIVERSE_MED_DAYS: int = 30                     # 日次出来高中央値の集計日数 (確定1d足30本)
 DYNAMIC_UNIVERSE_MIN_24H_PREFILTER_USD: float = 1_000_000.0  # API負荷軽減用の事前足切り ($1M/day未満除外)
 DYNAMIC_UNIVERSE_PREFILTER_LIMIT: int = 160             # 24h出来高上位160候補について30日中央値を厳密計算
 
-# 非対称ショート上場日数ガード (★F: L>=30d / S>=90d; 180銘柄12位相 MedCalmar 5.95 / MedOOS 2.03 / 2026 +463.3%)
-ASYM_SHORT_MIN_AGE_ENABLED: bool = True                 # True または --short-min-age でショートのみ上場90日未満を除外
+# ショート側 30日日次中央値出来高下限ガード (★A20: PIT674 T80_H25_A20 実証済み・薄商い踏み上げ回避)
+SHORT_MIN_MED_DAILY_VOL_ENABLED: bool = True            # True または --short-min-vol でショートのみ 30d中央値出来高 >= $20M 制限
+SHORT_MIN_MED_DAILY_VOL_USD: float = 20_000_000.0       # $20M/day 未満の薄商い銘柄をショート候補から除外 (不足時は自動フォールバック)
+
+# 非対称ショート上場日数ガード (PIT674 最終候補では実出来高ベースの A20 へ一本化するため標準 False; --short-min-age で任意有効化可)
+ASYM_SHORT_MIN_AGE_ENABLED: bool = False
 SHORT_MIN_LISTING_AGE_DAYS: float = 90.0
 
-# 新規上場アルファ供給 稼働前提ゲート (★G10: Top80内の30-180日 & 日次中央値出来高>=$10M銘柄数 HV10_Fr180)
-FRESH_LISTING_GATE_ENABLED: bool = True                 # True または --fresh-gate で 0->0.0x停止 / 1->0.5x半減 / 2+->1.0x通常 を実効化
-FRESH_LISTING_MONITOR_ENABLED: bool = True              # ゲート無効時も読み取り専用で HV10_Fr180 / BN_new90d を監視・Discord表示
+# 新規上場アルファ供給 監視 (最終候補では急なレバ跳ね防止のため実効ゲートは OFF・読み取り専用監視のみ常時 ON)
+FRESH_LISTING_GATE_ENABLED: bool = False                # --fresh-gate 指定時のみ実効化
+FRESH_LISTING_MONITOR_ENABLED: bool = True              # 読み取り専用で HV10_Fr180 / BN_new90d を常時監視・Discord表示
 FRESH_LISTING_MIN_AGE_DAYS: float = 30.0
 FRESH_LISTING_MAX_AGE_DAYS: float = 180.0
 FRESH_LISTING_MIN_MED_DAILY_VOL_USD: float = 10_000_000.0
@@ -181,10 +190,10 @@ POSTONLY_POLL_SECONDS: float = 10.0                   # POSTONLYモード時の�
 POSTONLY_MAX_SPREAD_PCT: float = 0.02                 # 板スプレッド 2% 超の異常気配ガード
 POSTONLY_PARALLEL_MAKER_CLOSE: bool = False           # MARKET統一時は False (POSTONLY切替時のみ有効)
 
-# リスク管理 (6年監査の反例に基づき通常単銘柄-15% SLは標準無効化、異常破綻ハードキャップ+ポートフォリオMTM CB/DDキルスイッチで制御)
+# リスク管理 (PIT674 全12位相 8/12/16bps KS30=0/12 実証に基づき MTM ピーク比 -30% キルスイッチを採用)
 DAILY_CB_LOSS_PCT: float = 0.10           # 当日MTM損失 <= -10% (確定+含み損) で全建玉フラット化＋停止
 DAILY_CB_LOSS_USDT: float = 10.0
-MAX_DD_KILL_SWITCH_PCT: float = 0.25      # 口座MTMピーク比 -25% 到達で全建玉フラット化＋自動停止
+MAX_DD_KILL_SWITCH_PCT: float = 0.30      # 口座MTMピーク比 -30% 到達で全建玉フラット化＋自動停止 ($100開始で -$30 上限)
 EMERGENCY_SINGLE_LEG_SL_ENABLED: bool = False
 EMERGENCY_SINGLE_LEG_SL_PCT: float = 0.35 # 旧設定互換用 (通常SLは無効)
 CATASTROPHIC_HARD_CAP_ENABLED: bool = True

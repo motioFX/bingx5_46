@@ -208,6 +208,37 @@ class TestLivePreflightAndSummaryMode(unittest.TestCase):
                 inst = api_cls(is_air=False)
                 self.assertEqual(inst.mode, "demo")
 
+    def test_bot4_only_demo_archive_and_vt15_capacity_sim(self) -> None:
+        """Bot #4 isolated cutover must archive ONLY Bot #4 demo files (preserving Bots #1-#3) and project VT15/KS-30%."""
+        cap100 = simulate_equity_capacity(100.0)
+        self.assertAlmostEqual(cap100["ks30_bot4_usdt"], 30.0, places=2)
+        self.assertEqual(cap100["scenarios"]["vt15_init_0.54x"]["top_k"], 6)
+        self.assertEqual(cap100["scenarios"]["vt15_min_0.30x"]["top_k"], 5)
+        self.assertAlmostEqual(cap100["scenarios"]["vt15_min_0.30x"]["per_leg_usdt"], 6.0, places=2)
+
+        cap110 = simulate_equity_capacity(110.0)
+        self.assertEqual(cap110["scenarios"]["vt15_min_0.30x"]["top_k"], 6)
+        self.assertAlmostEqual(cap110["scenarios"]["vt15_min_0.30x"]["per_leg_usdt"], 5.5, places=2)
+
+        locks = inspect_bot_locks(ROOT_DIR)
+        self.assertEqual(locks[3]["restart_flag"], "AUTO(config)")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("Data/bot_state.json", "gold_1h/Data/state_gold.json", "ls_basket_12h/Data/ls_state.json", "ls_basket_12h/Data/ls_rebalance_audit.jsonl"):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('{"ok": true}', encoding="utf-8")
+
+            done = archive_demo_state_files(root, confirm=True, bot4_only=True)
+            self.assertTrue(done["bot4_only"])
+            self.assertEqual(len(done["moved"]), 2)
+            # Bots #1 and #2 demo files MUST remain untouched!
+            self.assertTrue((root / "Data/bot_state.json").exists())
+            self.assertTrue((root / "gold_1h/Data/state_gold.json").exists())
+            self.assertFalse((root / "ls_basket_12h/Data/ls_state.json").exists())
+            self.assertFalse((root / "ls_basket_12h/Data/ls_rebalance_audit.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

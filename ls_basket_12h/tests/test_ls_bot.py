@@ -404,8 +404,8 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual(len(l_set), cfg.TOP_K)
             self.assertEqual(len(s_set), cfg.TOP_K)
             self.assertTrue(l_set.isdisjoint(s_set))
-            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["long_targets"].values()), 90.0, delta=0.12)
-            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["short_targets"].values()), 90.0, delta=0.12)
+            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["long_targets"].values()), cfg.SIDE_NOTIONAL_USDT, delta=0.12)
+            self.assertAlmostEqual(sum(v["notional_usdt"] for v in sel["short_targets"].values()), cfg.SIDE_NOTIONAL_USDT, delta=0.12)
             for v in list(sel["long_targets"].values()) + list(sel["short_targets"].values()):
                 self.assertGreaterEqual(v["notional_usdt"], 5.49)
 
@@ -1157,7 +1157,7 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertEqual(cfg.KER_LOOKBACK_HOURS, 168)
         self.assertEqual(cfg.FR_LOOKBACK_HOURS, 168)
         self.assertEqual(cfg.TOP_K, 6)
-        self.assertEqual(cfg.HYST_EXIT_K, 9)
+        self.assertEqual(cfg.HYST_EXIT_K, 25)
         self.assertGreaterEqual(cfg.MIN_REQUIRED_BARS, 721)
         self.assertGreaterEqual(cfg.CANDLE_FETCH_HOURS, 740)
         self.assertLessEqual(cfg.CANDLE_FETCH_HOURS, 1000)  # Single Binance klines API call invariant
@@ -1428,7 +1428,7 @@ class TestBingXLSBot(unittest.TestCase):
 
     def test_plan3_default_vt25_invariants_and_zero_extra_btc_fetch(self) -> None:
         """Explicit VT25 sizing mode MUST stay independent and NEVER call BTC fetch; live lock MUST remain False."""
-        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
+        self.assertEqual(cfg.SIZING_MODE, "VT15")
         self.assertFalse(cfg.ALLOW_LIVE_TRADING)
 
         ohlcv_map = _make_synthetic_universe(n_syms=30, n_bars=750)
@@ -2045,8 +2045,8 @@ class TestBingXLSBot(unittest.TestCase):
 
     def test_plan3_e1_bot_integration_and_default_freeze_safety_locks(self) -> None:
         """Bot #4 PLAN3_E1 end-to-end AIR rebalance, mode normalization, and strict demo safety lock invariants."""
-        # Post-graduation next-gen default & physical live lock invariants
-        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
+        # Post-graduation PIT674 final default & physical live lock invariants
+        self.assertEqual(cfg.SIZING_MODE, "VT15")
         self.assertFalse(cfg.ALLOW_LIVE_TRADING)
         self.assertFalse(cfg.BINGX_IS_LIVE)
 
@@ -2092,10 +2092,10 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual(rec["plan3_meta"]["ker7_source"], "BTC+ETH")
 
     def test_plan4_high_ret_math_bot_integration_and_zero_eth_fetch(self) -> None:
-        """Primary next-gen PLAN4 (0.90*BTC14d*Sqz*Sh28, 0.35-1.20x): exact math, zero ETH fetch, active default."""
+        """PLAN4 (0.90*BTC14d*Sqz*Sh28, 0.35-1.20x): exact math, zero ETH fetch, and PIT674 VT15 active default."""
         from ls_strategy import compute_plan4_side_leverage
 
-        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
+        self.assertEqual(cfg.SIZING_MODE, "VT15")
         self.assertAlmostEqual(cfg.PLAN4_BASE_LEV, 0.90, places=4)
         self.assertAlmostEqual(cfg.PLAN4_MIN_SIDE_LEV, 0.35, places=4)
         self.assertAlmostEqual(cfg.PLAN4_MAX_SIDE_LEV, 1.20, places=4)
@@ -2331,12 +2331,15 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual(res_fb["symbols"], res1["symbols"])
 
     def test_bot4_b2_g10_short90d_pause_scarce_and_graduation_freeze_locks(self) -> None:
-        """Verify post-graduation next-gen flags are active in demo mode (live locks False) and G10 DRY/SCARCE execute cleanly."""
-        # Post-graduation next-gen active defaults + strict physical live locks
-        self.assertEqual(cfg.SIZING_MODE, "PLAN4")
+        """Verify PIT674 final defaults (VT15+B2+A20+KS-30%, live locks False) and optional G10 DRY/SCARCE execution."""
+        # PIT674 final active defaults + strict physical live locks
+        self.assertEqual(cfg.SIZING_MODE, "VT15")
         self.assertTrue(cfg.DYNAMIC_UNIVERSE_ENABLED)
-        self.assertTrue(cfg.FRESH_LISTING_GATE_ENABLED)
-        self.assertTrue(cfg.ASYM_SHORT_MIN_AGE_ENABLED)
+        self.assertTrue(cfg.SHORT_MIN_MED_DAILY_VOL_ENABLED)
+        self.assertAlmostEqual(cfg.SHORT_MIN_MED_DAILY_VOL_USD, 20_000_000.0, places=2)
+        self.assertAlmostEqual(cfg.MAX_DD_KILL_SWITCH_PCT, 0.30, places=4)
+        self.assertFalse(cfg.FRESH_LISTING_GATE_ENABLED)
+        self.assertFalse(cfg.ASYM_SHORT_MIN_AGE_ENABLED)
         self.assertFalse(cfg.ALLOW_LIVE_TRADING)
         self.assertFalse(cfg.BINGX_IS_LIVE)
 
@@ -2476,18 +2479,75 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertNotIn("OLD_OUT_L-USDT", bot.state["positions"])
             self.assertNotIn("OLD_OUT_S-USDT", bot.state["positions"])
             self.assertEqual(len(bot.state["positions"]), cfg.TOP_K * 2)
-            self.assertEqual(bot.state["sizing_mode"], "PLAN4")
+            self.assertEqual(bot.state["sizing_mode"], "VT15")
             self.assertEqual(bot.state["graduation_slots_completed"], 1)
-            # Young coins ALT00/ALT01 (age 60d) MUST NOT be shorted under S>=90d
-            for young_s in (b2_syms[0], b2_syms[1]):
-                pos_y = bot.state["positions"].get(young_s)
-                if pos_y is not None:
-                    self.assertNotEqual(pos_y["side"], "SHORT")
             hb = json.loads(hb_path.read_text(encoding="utf-8"))
-            self.assertEqual(hb["sizing_mode"], "PLAN4")
+            self.assertEqual(hb["sizing_mode"], "VT15")
             self.assertTrue(hb["dynamic_universe_enabled"])
-            self.assertTrue(hb["fresh_gate_enabled"])
-            self.assertTrue(hb["short_min_age_enabled"])
+            self.assertTrue(hb["short_min_vol_enabled"])
+            self.assertEqual(hb["hyst_exit_k"], 25)
+            self.assertAlmostEqual(hb["kill_switch_dd_pct"], 0.30, places=4)
+
+    def test_pit674_final_t80_h25_a20_vt15_hybrid_invariants_and_ks30(self) -> None:
+        """Exhaustive regression guard for PIT674 final spec: A20($20M) short filter, VT15 0.30x+Auto-K($5.50), and KS -30%."""
+        from ls_order_guard import evaluate_portfolio_risk_guards
+
+        # 1) Property check: Auto-K hybrid guarantees >= $5.50/leg across $70..$150 equity & 0.30..0.72x leverage
+        for eq_usd in (70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 150.0):
+            for lev in (0.30, 0.324, 0.54, 0.72):
+                sz = compute_effective_basket_sizing(eq_usd, lev, max_top_k=6, hyst_exit_k=25, min_leg_notional=5.5, n_valid=80)
+                per_leg = sz["side_notional_usdt"] / sz["top_k"]
+                self.assertGreaterEqual(per_leg, 5.499, f"eq={eq_usd}, lev={lev} -> {sz}")
+                self.assertGreaterEqual(sz["top_k"], 2)
+                self.assertLessEqual(sz["top_k"], 6)
+        # Exact boundary checks matching PIT674 Colab table
+        self.assertEqual(compute_effective_basket_sizing(100.0, 0.30, n_valid=80)["top_k"], 5)
+        self.assertEqual(compute_effective_basket_sizing(110.0, 0.30, n_valid=80)["top_k"], 6)
+        self.assertEqual(compute_effective_basket_sizing(80.0, 0.30, n_valid=80)["top_k"], 4)
+        self.assertEqual(compute_effective_basket_sizing(110.0, 0.30, n_valid=80)["hyst_exit_k"], 25)
+
+        # 2) KS -30% exact boundary check (-27% must NOT halt; -30.1% MUST halt)
+        g_ok = evaluate_portfolio_risk_guards(0.0, -2.0, virtual_equity_usdt=75.0, peak_mtm_equity_usdt=100.0)
+        self.assertFalse(g_ok["max_dd_kill_triggered"])
+        g_hit = evaluate_portfolio_risk_guards(0.0, -5.1, virtual_equity_usdt=75.0, peak_mtm_equity_usdt=100.0)
+        self.assertTrue(g_hit["max_dd_kill_triggered"])
+        self.assertTrue(g_hit["should_flatten_and_halt"])
+
+        # 3) End-to-end A20 ($20M) short liquidity filter: thin coins ($10M/day) excluded from SHORT but allowed for LONG
+        syn = _make_synthetic_universe(30, 750)
+        # Make top short candidates ALT00..ALT03 thin ($10M/day = 416k/h) and top long ALT29 also thin
+        for thin_s in ("ALT00-USDT", "ALT01-USDT", "ALT02-USDT", "ALT03-USDT", "ALT29-USDT"):
+            syn[thin_s] = syn[thin_s].copy()
+            syn[thin_s]["quote_volume"] = 400_000.0  # $9.6M/day < $20M
+            syn[thin_s]["delta_quote"] = syn[thin_s]["quote_volume"] * (0.35 if thin_s == "ALT29-USDT" else -0.35)
+            syn[thin_s]["tb_quote"] = 0.5 * (syn[thin_s]["quote_volume"] + syn[thin_s]["delta_quote"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audit_p = root / "audit_vt15.jsonl"
+            bot = BingXLSBot(
+                mode="demo", is_air=True, dry_run=False,
+                state_path=root / "s.json", trades_path=root / "t.json", heartbeat_path=root / "h.json",
+                audit_jsonl_path=audit_p,
+            )
+            bot.notifier.enabled = False
+            # High trailing realized vol so VT15 hits exact 0.30x floor -> on $100 equity ($30/side) Auto-K shrinks 6 -> 5!
+            bot.state["slot_base_returns"] = [0.04 if i % 2 == 0 else -0.04 for i in range(28)]
+            with patch.object(cfg, "UNIVERSE_SYMBOLS", list(syn.keys())), \
+                 patch("bingx_ls_bot.fetch_universe_1h_orderflow", return_value=syn), \
+                 patch("bingx_ls_bot.collect_bot1_locked_symbols", return_value=set()):
+                res = asyncio.run(bot.run_rebalance_cycle(force=True))
+
+            self.assertTrue(res["executed"])
+            self.assertEqual(bot.state["sizing_mode"], "VT15")
+            self.assertAlmostEqual(bot.state["current_side_lev"], 0.30, places=4)
+            self.assertEqual(res["top_k"], 5)  # $100 * 0.30 = $30 -> 5L+5S ($6.00/leg >= $5.50)
+            self.assertEqual(len(bot.state["positions"]), 10)
+            short_syms = {s for s, p in bot.state["positions"].items() if p["side"] == "SHORT"}
+            self.assertTrue(short_syms.isdisjoint({"ALT00-USDT", "ALT01-USDT", "ALT02-USDT", "ALT03-USDT"}))
+            rec = json.loads(audit_p.read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertEqual(rec["sizing_mode"], "VT15")
+            self.assertEqual(rec["short_vol_excluded_count"], 5)
 
 
 if __name__ == "__main__":

@@ -94,13 +94,21 @@ DEMO_STATE_REL_PATHS: List[str] = [
     "ls_basket_12h/Data/ls_state.json",
     "ls_basket_12h/Data/trades_history.json",
     "ls_basket_12h/Data/bot_heartbeat.json",
+    "ls_basket_12h/Data/ls_rebalance_audit.jsonl",
+]
+
+BOT4_DEMO_STATE_REL_PATHS: List[str] = [
+    "ls_basket_12h/Data/ls_state.json",
+    "ls_basket_12h/Data/trades_history.json",
+    "ls_basket_12h/Data/bot_heartbeat.json",
+    "ls_basket_12h/Data/ls_rebalance_audit.jsonl",
 ]
 
 BOT_LOCK_FILES: List[Tuple[str, str, str, Optional[str]]] = [
     ("1号機 (F7)", "bingx5_46_1futures_limit.py", "check_and_restart.sh", "bingx5_46_2api.py"),
     ("2号機 (GOLD)", "gold_1h/gold_config.py", "gold_1h/check_and_restart.sh", None),
     ("3号機 (SP500)", "sp500_1d/sp500_config.py", "sp500_1d/check_and_restart.sh", None),
-    ("4号機 (E6)", "ls_basket_12h/ls_config.py", "ls_basket_12h/check_and_restart.sh", None),
+    ("4号機 (T80)", "ls_basket_12h/ls_config.py", "ls_basket_12h/check_and_restart.sh", None),
 ]
 
 
@@ -159,7 +167,9 @@ def inspect_bot_locks(base_dir: Path = BASE_DIR) -> List[Dict[str, Any]]:
                 extra_allow_live = (mx.group(1) == "True") if mx else None
         if sh_p.exists():
             sh_txt = sh_p.read_text(encoding="utf-8", errors="ignore")
-            if "--live" in sh_txt:
+            if "resolve_mode_flag" in sh_txt:
+                sh_flag = "AUTO(config)"
+            elif "--live" in sh_txt:
                 sh_flag = "--live"
             elif "--demo" in sh_txt:
                 sh_flag = "--demo"
@@ -195,18 +205,28 @@ def simulate_equity_capacity(equity_usdt: float) -> Dict[str, Any]:
             sys.path.remove(ls_dir)
 
     scenarios: Dict[str, Dict[str, Any]] = {}
-    for tag, lev in (("vt_min_0.45x", 0.45), ("vt_init_0.90x", 0.90), ("vt_max_1.20x", 1.20)):
+    for tag, lev in (
+        ("vt15_min_0.30x", 0.30),
+        ("vt15_init_0.54x", 0.54),
+        ("vt15_max_0.72x", 0.72),
+        ("vt_min_0.45x", 0.45),
+        ("vt_init_0.90x", 0.90),
+        ("vt_max_1.20x", 1.20),
+    ):
         sz = ls_strat.compute_effective_basket_sizing(eq, lev)
         ls_gross = round(sz["side_notional_usdt"] * 2.0, 2)
         dir_gross = 30.0  # Bots #1-#3 shared max 2 slots x $15
         total_gross = round(ls_gross + dir_gross, 2)
         req_margin_10x = round(total_gross / 10.0, 2)
+        bot4_only_margin_10x = round(ls_gross / 10.0, 2)
         margin_usage_pct = round((req_margin_10x / eq) * 100.0, 1) if eq > 0.0 else 0.0
         scenarios[tag] = {
             "side_notional_usdt": sz["side_notional_usdt"],
             "top_k": sz["top_k"],
             "hyst_exit_k": sz["hyst_exit_k"],
+            "per_leg_usdt": round(sz["side_notional_usdt"] / max(1, int(sz["top_k"])), 2),
             "ls_gross_usdt": ls_gross,
+            "bot4_only_margin_10x_usdt": bot4_only_margin_10x,
             "all4_gross_usdt": total_gross,
             "all4_margin_10x_usdt": req_margin_10x,
             "all4_margin_usage_pct": margin_usage_pct,
@@ -216,15 +236,22 @@ def simulate_equity_capacity(equity_usdt: float) -> Dict[str, Any]:
         "operational_ok": eq >= MIN_OPERATIONAL_EQUITY_USDT,
         "recommended_ok": eq >= RECOMMENDED_MIN_EQUITY_USDT,
         "daily_cb_bot4_usdt": round(max(1.0, eq * 0.10), 2),
+        "ks30_bot4_usdt": round(max(1.0, eq * 0.30), 2),
         "scenarios": scenarios,
     }
 
 
-def archive_demo_state_files(base_dir: Path = BASE_DIR, confirm: bool = False) -> Dict[str, Any]:
+def archive_demo_state_files(
+    base_dir: Path = BASE_DIR,
+    confirm: bool = False,
+    bot4_only: bool = False,
+) -> Dict[str, Any]:
     """Safely move demo state/history JSON/CSV files into Data/archive_demo_<ts>/ before live cutover."""
-    existing = [rel for rel in DEMO_STATE_REL_PATHS if (base_dir / rel).exists()]
+    targets = BOT4_DEMO_STATE_REL_PATHS if bot4_only else DEMO_STATE_REL_PATHS
+    existing = [rel for rel in targets if (base_dir / rel).exists()]
     ts_tag = datetime.now(JST).strftime("%Y%m%d_%H%M%S")
-    archive_dir = base_dir / "Data" / f"archive_demo_{ts_tag}"
+    prefix = "archive_demo_bot4_" if bot4_only else "archive_demo_"
+    archive_dir = base_dir / "Data" / f"{prefix}{ts_tag}"
     moved: List[str] = []
     if confirm and existing:
         for rel in existing:
@@ -235,6 +262,7 @@ def archive_demo_state_files(base_dir: Path = BASE_DIR, confirm: bool = False) -
             moved.append(rel)
     return {
         "dry_run": not confirm,
+        "bot4_only": bool(bot4_only),
         "archive_dir": str(archive_dir),
         "found": existing,
         "moved": moved,
@@ -364,21 +392,22 @@ def format_preflight_report(res: Dict[str, Any]) -> str:
 
     cap = res.get("capacity_sim")
     if isinstance(cap, dict):
-        s_min = cap["scenarios"]["vt_min_0.45x"]
-        s_init = cap["scenarios"]["vt_init_0.90x"]
-        s_max = cap["scenarios"]["vt_max_1.20x"]
-        lines.append(f"[7] Capacity Sim (${cap['equity_usdt']:.2f} USDT | Bot #4 Daily CB: -${cap['daily_cb_bot4_usdt']:.2f}):")
+        s_min = cap["scenarios"].get("vt15_min_0.30x") or cap["scenarios"]["vt_min_0.45x"]
+        s_init = cap["scenarios"].get("vt15_init_0.54x") or cap["scenarios"]["vt_init_0.90x"]
+        s_max = cap["scenarios"].get("vt15_max_0.72x") or cap["scenarios"]["vt_max_1.20x"]
+        ks30 = cap.get("ks30_bot4_usdt", round(cap["equity_usdt"] * 0.30, 2))
+        lines.append(f"[7] Capacity Sim (${cap['equity_usdt']:.2f} USDT | Bot #4 Daily CB: -${cap['daily_cb_bot4_usdt']:.2f} | KS -30%: -${ks30:.2f}):")
         lines.append(
-            f"    - VT25 Init 0.90x : Bot#4 Side=${s_init['side_notional_usdt']:.1f} ({s_init['top_k']}L+{s_init['top_k']}S) "
-            f"| All-4 Max Margin(10x)=${s_init['all4_margin_10x_usdt']:.2f} ({s_init['all4_margin_usage_pct']:.1f}%)"
+            f"    - VT15 Init 0.54x : Bot#4 Side=${s_init['side_notional_usdt']:.1f} ({s_init['top_k']}L+{s_init['top_k']}S, ${s_init.get('per_leg_usdt', 0):.2f}/leg) "
+            f"| Bot#4 Margin(10x)=${s_init.get('bot4_only_margin_10x_usdt', 0):.2f} | All-4=${s_init['all4_margin_10x_usdt']:.2f} ({s_init['all4_margin_usage_pct']:.1f}%)"
         )
         lines.append(
-            f"    - VT25 Max  1.20x : Bot#4 Side=${s_max['side_notional_usdt']:.1f} ({s_max['top_k']}L+{s_max['top_k']}S) "
-            f"| All-4 Max Margin(10x)=${s_max['all4_margin_10x_usdt']:.2f} ({s_max['all4_margin_usage_pct']:.1f}%)"
+            f"    - VT15 Max  0.72x : Bot#4 Side=${s_max['side_notional_usdt']:.1f} ({s_max['top_k']}L+{s_max['top_k']}S, ${s_max.get('per_leg_usdt', 0):.2f}/leg) "
+            f"| Bot#4 Margin(10x)=${s_max.get('bot4_only_margin_10x_usdt', 0):.2f} | All-4=${s_max['all4_margin_10x_usdt']:.2f} ({s_max['all4_margin_usage_pct']:.1f}%)"
         )
         lines.append(
-            f"    - VT25 Min  0.45x : Bot#4 Side=${s_min['side_notional_usdt']:.1f} ({s_min['top_k']}L+{s_min['top_k']}S) "
-            f"| All-4 Max Margin(10x)=${s_min['all4_margin_10x_usdt']:.2f} ({s_min['all4_margin_usage_pct']:.1f}%)"
+            f"    - VT15 Min  0.30x : Bot#4 Side=${s_min['side_notional_usdt']:.1f} ({s_min['top_k']}L+{s_min['top_k']}S, ${s_min.get('per_leg_usdt', 0):.2f}/leg) "
+            f"| Bot#4 Margin(10x)=${s_min.get('bot4_only_margin_10x_usdt', 0):.2f} | All-4=${s_min['all4_margin_10x_usdt']:.2f} ({s_min['all4_margin_usage_pct']:.1f}%)"
         )
     return "\n".join(lines)
 
@@ -401,13 +430,15 @@ def _parse_simulate_equity(argv: List[str]) -> Optional[float]:
 def main() -> None:
     if "--archive-demo-state" in sys.argv:
         confirm = "--confirm" in sys.argv
-        out = archive_demo_state_files(BASE_DIR, confirm=confirm)
+        bot4_only = "--bot4-only" in sys.argv
+        out = archive_demo_state_files(BASE_DIR, confirm=confirm, bot4_only=bot4_only)
+        scope_lbl = "Bot #4 only" if bot4_only else "All 4 bots"
         if out["dry_run"]:
-            print(f"[DRY-RUN] Archive target dir: {out['archive_dir']}")
+            print(f"[DRY-RUN / {scope_lbl}] Archive target dir: {out['archive_dir']}")
             print(f"  Files found ({len(out['found'])}): {', '.join(out['found']) or 'none'}")
-            print("  Re-run with '--archive-demo-state --confirm' right before live cutover to move them.")
+            print("  Re-run with '--archive-demo-state --confirm' (or add '--bot4-only') right before live cutover.")
         else:
-            print(f"[ARCHIVED] Moved {len(out['moved'])} files -> {out['archive_dir']}")
+            print(f"[ARCHIVED / {scope_lbl}] Moved {len(out['moved'])} files -> {out['archive_dir']}")
             for f in out["moved"]:
                 print(f"  - {f}")
         return

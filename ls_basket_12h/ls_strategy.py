@@ -500,17 +500,27 @@ def compute_effective_basket_sizing(
     hyst_exit_k: int = cfg.HYST_EXIT_K,
     min_leg_notional: float = cfg.MIN_LEG_NOTIONAL_USDT,
     n_valid: int = 58,
+    weight_scheme: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compute dynamic side notional and safe K/exit_k respecting exchange min_leg_notional invariant."""
+    """Compute dynamic side notional and safe K/exit_k respecting exchange min_leg_notional invariant.
+
+    - Under EQUAL weight (1/K): exact floor(side_notional / min_leg_notional) so $110 * 0.30x = $33 -> 6L+6S ($5.50/leg)
+      and $100 * 0.30x = $30 -> 5L+5S ($6.00/leg) with 1:1 parity against PIT674 Colab hybrid spec.
+    - Under legacy INV_VOL: keeps 1.12x buffer so water-filling stays smooth.
+    """
     eq = max(0.0, float(equity_usdt))
     lev = max(0.1, float(side_leverage))
     side_notional = eq * lev
-    # Maintain >= 1.12x buffer above min_leg_notional so inverse-vol water-filling stays smooth
-    k_afford = int(side_notional // max(1e-6, float(min_leg_notional) * 1.12))
+    scheme = str(weight_scheme or getattr(cfg, "WEIGHT_SCHEME", "EQUAL")).strip().upper()
+    buf_mult = 1.0 if scheme == "EQUAL" else 1.12
+    k_afford = int(math.floor((side_notional + 1e-9) / max(1e-6, float(min_leg_notional) * buf_mult)))
     k_eff = max(2, min(int(max_top_k), k_afford, max(2, int(n_valid) // 3)))
     if side_notional < k_eff * float(min_leg_notional):
         side_notional = k_eff * float(min_leg_notional)
-    exit_k = max(k_eff + 1, min(int(round(k_eff * (float(hyst_exit_k) / max(1.0, float(max_top_k))))), max(k_eff + 1, int(n_valid) // 2)))
+    if k_eff == int(max_top_k):
+        exit_k = min(int(hyst_exit_k), max(k_eff + 1, int(n_valid) // 2))
+    else:
+        exit_k = max(k_eff + 1, min(int(round(k_eff * (float(hyst_exit_k) / max(1.0, float(max_top_k))))), max(k_eff + 1, int(n_valid) // 2)))
     return {
         "side_notional_usdt": round(float(side_notional), 2),
         "top_k": int(k_eff),
