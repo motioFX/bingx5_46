@@ -128,7 +128,8 @@ flowchart TD
   - `/openApi/swap/v2/user/income` をフィルタなし一括取得して `REALIZED_PNL + TRADING_FEE + FUNDING_FEE` の真の純損益を `real_trade_tracker.py` へ同期（他ボット専有銘柄は除外、未紐付けボット決済は時刻差 900s・損益差 ±\$0.50 以内で重複排除）。
   - 毎日 `09:00 JST`（＋起動時）に 14 日間理論 BT vs 実運用比較レポート、毎月 1 日 `09:00 JST` に月次レポートを配信。
 - **ウォークスルー・レポート・`PROJECT_RULES.md` 配信規約**:
-  - 長文の検証まとめ・ウォークスルー報告は `bingx_credentials.json` の `webhooks.test4_backtest` へ **① `edge-tts`（`ja-JP-NanamiNeural`, `+5%`）日本語音声 MP3（10MB 未満・`payload_json`）＋ ② 整理テキスト（1通 `<=1,900` 文字分割）** を連続送信する（Webhook URL は一切出力しない）。
+  - 長文の検証まとめ・ウォークスルー報告は `discord_voice_briefing.py` 経由で `bingx_credentials.json` の `webhooks.test4_backtest` へ **① 日本語音声 MP3（10MB 未満・`payload_json`）＋ ② 整理テキスト（1通 `<=1,900` 文字分割）** を連続送信する（Webhook URL は一切出力しない）。
+  - **標準音声仕様**: 第1優先はローカル **AivisSpeech Engine**（CPUモード `--no-use_gpu`）の **「まい（ノーマル）」**（モデル UUID: `e9339137-2ae3-4d41-9394-fb757a7e61e6` / `speedScale=1.16` / `intonationScale=0.95` / 文間 `0.18秒`）。ローカルエンジン未稼働環境のみ **`edge-tts`（`ja-JP-NanamiNeural`, `+5%`）** へ自動フォールバックする。
   - **`PROJECT_RULES.md` 更新時**は、**① Google Drive `アンチグラビティ` フォルダ（ID: `1cEJuXaSRu5ZBxI0N4YBPAAXPZBo4kNUV`）へ `.md` をアップロード** し、**② 同時に Discord（`test4_backtest`）へ音声 MP3 ＋ 整理テキストを送信** する。Colab ノートブック・長期保管データも同フォルダへ格納する。
 
 ---
