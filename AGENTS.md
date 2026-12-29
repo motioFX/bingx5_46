@@ -36,7 +36,7 @@
 * **標準 Git デプロイワークフロー**:
   1. **ローカル検証**: Windows 環境でコード修正 ➔ `python -m py_compile` 等で構文・動作チェック。
   2. **コミット & プッシュ**: `git add .` ➔ `git commit -m "..."` ➔ `git push origin main`。
-  3. **VPS への同期**: SSH 接続の上、`cd /home/ubuntu/bingx5_46 && git pull origin main` を実行。
+  3. **VPS への同期 ＆ 実行権限保証**: SSH 接続の上、`cd /home/ubuntu/bingx5_46 && git pull origin main && chmod +x check_and_restart.sh */check_and_restart.sh` を実行する（Git インデックス上も全 `.sh` を `100755` で管理し、cron での `Permission denied` を再発防止する）。
   4. **プロセスの安全再起動・検証**: ボットプロセスを安全に再起動し、ログ（`bot_output.log`）で正常稼働を確認。
 * **自動死活監視 (Cron)**:
   - `/etc/crontab` または `crontab -l` にて `check_and_restart.sh` が 5 分間隔（`*/5 * * * *`）で自動監視。プロセス停止時は自動復旧する。
@@ -133,6 +133,7 @@
 * **ウォークスルー・検証レポート・プロジェクトルールの配信規約（Discord 音声＋テキスト ＆ Drive 使い分け）**:
   - 長文のウォークスルー・戦略検証まとめ・稼働総括をユーザーへ届ける際は、Google Drive を経由せず `discord_voice_briefing.py` を用いて **`bingx_credentials.json` の `webhooks.test4_backtest`（テスト用チャンネル）** へ **「① 音声 MP3 ファイル」＋「② 同じ内容のスマホ向け整理テキスト（1通 1,900 文字以内へ分割）」** を連続送信する（Webhook URL 本体は出力・ログへ絶対に出さない）。
   - 音声は第1優先としてローカル **AivisSpeech Engine**（CPUモード `--no-use_gpu`）の **「まい（ノーマル）」**（モデル UUID: `e9339137-2ae3-4d41-9394-fb757a7e61e6` / `speedScale=1.16` / `intonationScale=0.95` / 文間 `0.18秒`）を使用し、ローカルエンジン未稼働環境のみ `edge-tts`（`voice="ja-JP-NanamiNeural"`, `rate="+5%"`）へ自動フォールバックする。Markdown 記号・表・コミットハッシュ・英語略語は耳で聴きやすい自然な日本語表現へ整形し、10MB 未満の `.mp3`（`audio/mpeg` + `payload_json`）で送信する。
+  - **音声台本「結論ファースト・強調構成」の義務**: 解説音声は必ず **冒頭 1〜2 文で最終結論・判定（合格／不採用／不成立／赤字／要警戒など）を明確に言い切って強調** し、一拍おいてから根拠の主要数値・詳細・補足注意点へ入る構成とする（聞き心地の良い声質で悪い報告や却下判定がぼやけるのを防ぐ）。
   - **`PROJECT_RULES.md`（プロジェクトルール）を作成・更新した際**は、**① Google Drive の `アンチグラビティ` フォルダ（`--parent 1cEJuXaSRu5ZBxI0N4YBPAAXPZBo4kNUV`）へ `.md` ファイルをアップロード** し、**② 同時に Discord（`test4_backtest`）へも変更内容の音声 MP3 ＋ 整理テキストをセット送信** する。
   - Colab ノートブックや長期保管ファイルも Google Drive（`アンチグラビティ` フォルダ）へ格納する。
 

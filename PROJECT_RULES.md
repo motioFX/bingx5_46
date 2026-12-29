@@ -130,6 +130,7 @@ flowchart TD
 - **ウォークスルー・レポート・`PROJECT_RULES.md` 配信規約**:
   - 長文の検証まとめ・ウォークスルー報告は `discord_voice_briefing.py` 経由で `bingx_credentials.json` の `webhooks.test4_backtest` へ **① 日本語音声 MP3（10MB 未満・`payload_json`）＋ ② 整理テキスト（1通 `<=1,900` 文字分割）** を連続送信する（Webhook URL は一切出力しない）。
   - **標準音声仕様**: 第1優先はローカル **AivisSpeech Engine**（CPUモード `--no-use_gpu`）の **「まい（ノーマル）」**（モデル UUID: `e9339137-2ae3-4d41-9394-fb757a7e61e6` / `speedScale=1.16` / `intonationScale=0.95` / 文間 `0.18秒`）。ローカルエンジン未稼働環境のみ **`edge-tts`（`ja-JP-NanamiNeural`, `+5%`）** へ自動フォールバックする。
+  - **音声台本「結論ファースト・強調構成」規約**: 解説音声は必ず **冒頭 1〜2 文で最終結論・判定（合格／不採用／不成立／赤字／要警戒など）を明確に言い切って強調** し、一拍おいてから根拠の主要数値・詳細・注意点を述べる構成とする（穏やかな声質でも悪い報告や却下判定がぼやけないよう、冒頭で白黒をはっきり伝える）。
   - **`PROJECT_RULES.md` 更新時**は、**① Google Drive `アンチグラビティ` フォルダ（ID: `1cEJuXaSRu5ZBxI0N4YBPAAXPZBo4kNUV`）へ `.md` をアップロード** し、**② 同時に Discord（`test4_backtest`）へ音声 MP3 ＋ 整理テキストを送信** する。Colab ノートブック・長期保管データも同フォルダへ格納する。
 
 ---
@@ -141,7 +142,7 @@ flowchart TD
 - **標準 Git デプロイ規約（`.py` / `.sh` の SCP 上書き厳禁）**:
   1. ローカル検証（`python -m py_compile` ＆ `python -m unittest` 全テスト PASS）
   2. `git add` ➔ `git commit` ➔ `git push origin main`
-  3. VPS で `git pull origin main` ➔ 対象プロセスのみ安全再起動 ➔ ログ稼働確認
+  3. VPS で `git pull origin main && chmod +x check_and_restart.sh */check_and_restart.sh`（Git 上も `100755` 維持）➔ 対象プロセスのみ安全再起動 ➔ ログ稼働確認
 - **堅牢化標準**: 全ファイル I/O に `encoding="utf-8"` と `pathlib.Path`、`.gitattributes` で `*.sh` を LF 固定。外部通信・WS 送信は例外隔離し、`asyncio.create_task` は `self._bg_tasks` で強参照管理する。重い CPU 計算中は `time.sleep(0.005)` で GIL を協調解放する。
 
 ---
