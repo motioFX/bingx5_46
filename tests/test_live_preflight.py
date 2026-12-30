@@ -95,13 +95,17 @@ class TestLivePreflightAndSummaryMode(unittest.TestCase):
         self.assertEqual(parse_dual_side_flag({"code": 0, "data": {"dualSidePosition": "false"}}), (True, False, "OK"))
         self.assertEqual(parse_dual_side_flag({"code": -1, "msg": "AUTH_ERR"})[0], False)
 
-        # Verify all 4 real bot configs (including Bot #1 2api mirror) still have physical locks intact!
+        # Verify Bots #1-#3 (including Bot #1 2api mirror) remain strictly locked in DEMO, while ONLY Bot #4 is LIVE!
         locks = inspect_bot_locks(ROOT_DIR)
         self.assertEqual(len(locks), 4)
         for row in locks:
-            self.assertFalse(row["allow_live_trading"], f"{row['bot']} must stay physically locked")
-            self.assertFalse(row["bingx_is_live"], f"{row['bot']} must stay demo by default")
             self.assertFalse(row["lock_mismatch"], f"{row['bot']} dual-file lock mismatch")
+            if "4号機" in row["bot"]:
+                self.assertTrue(row["allow_live_trading"], "Bot #4 approved for LIVE")
+                self.assertTrue(row["bingx_is_live"], "Bot #4 approved for LIVE")
+            else:
+                self.assertFalse(row["allow_live_trading"], f"{row['bot']} must stay physically locked")
+                self.assertFalse(row["bingx_is_live"], f"{row['bot']} must stay demo by default")
         self.assertFalse(locks[0]["extra_allow_live_trading"], "bingx5_46_2api.py must stay physically locked")
 
     def test_preflight_covers_61_symbols_full_demo_cleanup_and_89_capacity_sim(self) -> None:

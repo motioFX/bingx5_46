@@ -181,8 +181,9 @@ class TestBingXLSBot(unittest.TestCase):
                 self.assertTrue(hb_path.exists())
 
     def test_physical_live_lock_and_qty(self) -> None:
-        self.assertFalse(cfg.ALLOW_LIVE_TRADING)
-        self.assertFalse(cfg.BINGX_IS_LIVE)
+        # Bot #4 approved for LIVE production cutover (2026-12-30); Bots #1-#3 remain locked in DEMO
+        self.assertTrue(cfg.ALLOW_LIVE_TRADING)
+        self.assertTrue(cfg.BINGX_IS_LIVE)
         q = compute_qty_for_notional(10.0, 7.5, {"qty_precision": 2, "min_qty": 0.1, "min_usdt": 5.0})
         self.assertAlmostEqual(q, 0.75, places=6)
 
@@ -1427,9 +1428,9 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertEqual(res_bad["gate3_sizing_and_isolation"]["status"], "FAIL")
 
     def test_plan3_default_vt25_invariants_and_zero_extra_btc_fetch(self) -> None:
-        """Explicit VT25 sizing mode MUST stay independent and NEVER call BTC fetch; live lock MUST remain False."""
+        """Explicit VT25 sizing mode MUST stay independent and NEVER call BTC fetch."""
         self.assertEqual(cfg.SIZING_MODE, "VT15")
-        self.assertFalse(cfg.ALLOW_LIVE_TRADING)
+        self.assertTrue(cfg.ALLOW_LIVE_TRADING)
 
         ohlcv_map = _make_synthetic_universe(n_syms=30, n_bars=750)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2045,10 +2046,10 @@ class TestBingXLSBot(unittest.TestCase):
 
     def test_plan3_e1_bot_integration_and_default_freeze_safety_locks(self) -> None:
         """Bot #4 PLAN3_E1 end-to-end AIR rebalance, mode normalization, and strict demo safety lock invariants."""
-        # Post-graduation PIT674 final default & physical live lock invariants
+        # Post-graduation PIT674 final default & Bot #4 approved LIVE lock invariants
         self.assertEqual(cfg.SIZING_MODE, "VT15")
-        self.assertFalse(cfg.ALLOW_LIVE_TRADING)
-        self.assertFalse(cfg.BINGX_IS_LIVE)
+        self.assertTrue(cfg.ALLOW_LIVE_TRADING)
+        self.assertTrue(cfg.BINGX_IS_LIVE)
 
         # Mode alias normalization
         for alias in ("plan3_e1", "E1", "PLAN3_BE_KER7", "plan3_e1_boost", "BE_KER7"):
@@ -2340,8 +2341,8 @@ class TestBingXLSBot(unittest.TestCase):
         self.assertAlmostEqual(cfg.MAX_DD_KILL_SWITCH_PCT, 0.30, places=4)
         self.assertFalse(cfg.FRESH_LISTING_GATE_ENABLED)
         self.assertFalse(cfg.ASYM_SHORT_MIN_AGE_ENABLED)
-        self.assertFalse(cfg.ALLOW_LIVE_TRADING)
-        self.assertFalse(cfg.BINGX_IS_LIVE)
+        self.assertTrue(cfg.ALLOW_LIVE_TRADING)
+        self.assertTrue(cfg.BINGX_IS_LIVE)
 
         syn = _make_synthetic_universe(30, 750)
         syms_list = list(syn.keys())

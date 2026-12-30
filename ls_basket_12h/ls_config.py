@@ -9,8 +9,8 @@ from typing import List, Tuple
 # ---------------------------------------------------------------------------
 # Execution & Physical Safety Locks (AGENTS.md 準拠)
 # ---------------------------------------------------------------------------
-ALLOW_LIVE_TRADING: bool = False  # 本番リアル口座への発注 API を物理的に遮断
-BINGX_IS_LIVE: bool = False       # True: 本番口座 / False: VST デモ口座
+ALLOW_LIVE_TRADING: bool = True   # 4号機のみ本番実弾稼働を許可 (1〜3号機は物理ロック維持)
+BINGX_IS_LIVE: bool = True        # True: 本番口座 / False: VST デモ口座
 BINGX_IS_AIR: bool = ("--air" in sys.argv) or ("--mock" in sys.argv)
 
 BINGX_PUBLIC_REST_URL: str = "https://open-api.bingx.com"
