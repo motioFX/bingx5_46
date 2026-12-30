@@ -2550,6 +2550,110 @@ class TestBingXLSBot(unittest.TestCase):
             self.assertEqual(rec["sizing_mode"], "VT15")
             self.assertEqual(rec["short_vol_excluded_count"], 5)
 
+    def test_fail_closed_crossed_margin_enforcement_cache_and_isolated_alert(self) -> None:
+        """Regression for 2026-12-30 ICNT ISOLATED liquidation:
+        1) OPEN order MUST be hard-blocked when CROSSED marginType cannot be confirmed (e.g. 100410 or mismatch).
+        2) Confirmed CROSSED symbols persist across restarts via crossed_margin cache, avoiding rate-limit bursts.
+        3) get_all_positions_by_leg evicts isolated=True symbols from cache and registers isolated=False symbols.
+        4) check_emergency_stops alerts immediately when an ISOLATED or vanished live position is detected.
+        """
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cache_p = root / "crossed_cache.json"
+                api = BingXLSAPI(mode="demo", is_air=False, crossed_cache_path=cache_p)
+                order_calls: List[str] = []
+
+                async def _fake_req(method: str, endpoint: str, params=None, base_url=None, signed=False, timeout=10):
+                    sym = str((params or {}).get("symbol", "")).upper()
+                    if "/marginType" in endpoint:
+                        if sym == "ICNT-USDT":
+                            return {"code": 100410, "msg": "Account rate limit exceeded"}
+                        if sym == "MISMATCH-USDT":
+                            return {"code": 0, "msg": "", "data": {"symbol": sym, "marginType": "ISOLATED"}}
+                        return {"code": 0, "msg": "", "data": {"symbol": sym, "marginType": "CROSSED"}}
+                    if "/leverage" in endpoint:
+                        return {"code": 0, "msg": ""}
+                    if "/openApi/swap/v2/trade/order" in endpoint:
+                        order_calls.append(sym)
+                        return {"code": 0, "data": {"order": {"orderId": "1", "status": "FILLED", "avgPrice": "1.0", "executedQty": "10"}}}
+                    return {"code": 0, "data": []}
+
+                api._request = _fake_req  # type: ignore[method-assign]
+                api._specs_cache = {
+                    "ICNT-USDT": {"qty_precision": 2, "price_precision": 4, "tick_size": 0.0001, "min_qty": 1.0, "min_usdt": 5.0},
+                    "MISMATCH-USDT": {"qty_precision": 2, "price_precision": 4, "tick_size": 0.0001, "min_qty": 1.0, "min_usdt": 5.0},
+                    "SOL-USDT": {"qty_precision": 2, "price_precision": 3, "tick_size": 0.001, "min_qty": 0.01, "min_usdt": 5.0},
+                }
+                api.cancel_all_orders = AsyncMock(return_value=True)  # type: ignore[method-assign]
+                api.fetch_book_ticker_async = AsyncMock(return_value=(1.0, 1.001))  # type: ignore[method-assign]
+
+                # 1) 100410 rate limit -> MUST block OPEN (zero order calls!)
+                res_rl = await api.place_market_order_guarded("ICNT-USDT", "LONG", "OPEN", 10.0, 1.0)
+                self.assertFalse(res_rl["ok"])
+                self.assertEqual(res_rl["msg"], "MARGIN_TYPE_CROSSED_UNCONFIRMED")
+                self.assertEqual(order_calls, [])
+
+                # 2) Exchange returns code=0 but data.marginType=ISOLATED -> MUST block OPEN
+                res_mm = await api.place_market_order_guarded("MISMATCH-USDT", "LONG", "OPEN", 10.0, 1.0)
+                self.assertFalse(res_mm["ok"])
+                self.assertEqual(res_mm["msg"], "MARGIN_TYPE_CROSSED_UNCONFIRMED")
+                self.assertEqual(order_calls, [])
+
+                # 3) Confirmed CROSSED -> allows OPEN and persists to disk cache
+                res_ok = await api.place_market_order_guarded("SOL-USDT", "LONG", "OPEN", 10.0, 1.0)
+                self.assertTrue(res_ok["ok"])
+                self.assertEqual(order_calls, ["SOL-USDT"])
+                self.assertIn("SOL-USDT", api._margin_configured)
+
+                # Restarting API reloads persistent CROSSED cache (no re-call to /marginType needed!)
+                api2 = BingXLSAPI(mode="demo", is_air=False, crossed_cache_path=cache_p)
+                self.assertIn("SOL-USDT", api2._margin_configured)
+
+                # 4) get_all_positions_by_leg evicts isolated=True and adds isolated=False
+                async def _fake_pos_req(method: str, endpoint: str, params=None, base_url=None, signed=False, timeout=10):
+                    return {
+                        "code": 0,
+                        "data": [
+                            {"symbol": "SOL-USDT", "positionSide": "LONG", "positionAmt": "0.14", "avgPrice": "60", "markPrice": "60", "unrealizedProfit": "0", "liquidationPrice": "53", "isolated": True},
+                            {"symbol": "ZEC-USDT", "positionSide": "LONG", "positionAmt": "0.01", "avgPrice": "900", "markPrice": "900", "unrealizedProfit": "0", "liquidationPrice": "0", "isolated": False},
+                        ],
+                    }
+
+                api2._request = _fake_pos_req  # type: ignore[method-assign]
+                legs = await api2.get_all_positions_by_leg()
+                self.assertIsNotNone(legs)
+                self.assertNotIn("SOL-USDT", api2._margin_configured)
+                self.assertIn("ZEC-USDT", api2._margin_configured)
+
+                # 5) check_emergency_stops alerts immediately on ISOLATED and vanished legs (and throttles duplicates)
+                bot = BingXLSBot(
+                    mode="demo", is_air=False, dry_run=False,
+                    state_path=root / "st.json", trades_path=root / "tr.json", heartbeat_path=root / "hb.json",
+                )
+                bot.state["positions"] = {
+                    "PONS-USDT": {"side": "SHORT", "qty": 67.3, "entry_price": 0.12, "last_price": 0.12},
+                    "ICNT-USDT": {"side": "LONG", "qty": 22.0, "entry_price": 0.36, "last_price": 0.36},
+                }
+                sent_msgs: List[str] = []
+                bot.notifier.send = lambda msg, force_send=False: (sent_msgs.append(msg) or True)  # type: ignore[method-assign]
+                bot.api.fetch_book_ticker_async = AsyncMock(  # type: ignore[method-assign]
+                    side_effect=lambda s: (0.36, 0.3601) if "ICNT" in str(s) else (0.12, 0.1201)
+                )
+                bot.api.get_all_positions_by_leg = AsyncMock(return_value={  # type: ignore[method-assign]
+                    ("PONS-USDT", "SHORT"): {"symbol": "PONS-USDT", "side": "SHORT", "qty": 67.3, "entry_price": 0.12, "mark_price": 0.12, "unrealized_pnl": 0.0, "liquidation_price": 0.129, "isolated": True},
+                })
+                await bot.check_emergency_stops()
+                self.assertTrue(any("ISOLATED" in m and "PONS" in m for m in sent_msgs), f"Missing ISOLATED alert: {sent_msgs}")
+                self.assertTrue(any("消滅検知" in m and "ICNT" in m for m in sent_msgs), f"Missing vanished alert: {sent_msgs}")
+                # Second call in same hour must throttle duplicate alerts
+                prev_cnt = len(sent_msgs)
+                await bot.check_emergency_stops()
+                self.assertEqual(len(sent_msgs), prev_cnt)
+                await bot.api.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

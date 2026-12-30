@@ -13,9 +13,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -101,7 +104,12 @@ def compute_qty_for_notional(
 class BingXLSAPI:
     """Multi-symbol BingX Futures REST client for Bot #4 (ls_basket_12h)."""
 
-    def __init__(self, mode: Optional[str] = None, is_air: Optional[bool] = None) -> None:
+    def __init__(
+        self,
+        mode: Optional[str] = None,
+        is_air: Optional[bool] = None,
+        crossed_cache_path: Optional[Path] = None,
+    ) -> None:
         requested = mode or ("live" if cfg.BINGX_IS_LIVE else "demo")
         self.mode = "live" if (requested == "live" and cfg.ALLOW_LIVE_TRADING) else "demo"
         self.is_air = cfg.BINGX_IS_AIR if is_air is None else bool(is_air)
@@ -118,8 +126,43 @@ class BingXLSAPI:
         self._tradable_cache_ts: float = 0.0
         self._leverage_configured: set[str] = set()
         self._margin_configured: set[str] = set()
+        self._crossed_cache_path: Optional[Path] = (
+            Path(crossed_cache_path)
+            if crossed_cache_path is not None
+            else (cfg.DATA_DIR / "crossed_margin_live.json" if (self.mode == "live" and not self.is_air) else None)
+        )
+        self._load_crossed_cache()
         self._http_session: Optional[aiohttp.ClientSession] = None
         self._http_session_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _load_crossed_cache(self) -> None:
+        if self._crossed_cache_path is None or not self._crossed_cache_path.exists():
+            return
+        try:
+            raw = json.loads(self._crossed_cache_path.read_text(encoding="utf-8"))
+            syms = raw.get("crossed_symbols") if isinstance(raw, dict) else []
+            if isinstance(syms, list):
+                for s in syms:
+                    su = str(s).strip().upper()
+                    if su:
+                        self._margin_configured.add(su)
+        except Exception:
+            pass
+
+    def _save_crossed_cache(self) -> None:
+        if self._crossed_cache_path is None:
+            return
+        try:
+            self._crossed_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "crossed_symbols": sorted(self._margin_configured),
+                "updated_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            tmp = self._crossed_cache_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._crossed_cache_path)
+        except Exception:
+            pass
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Return a reusable aiohttp.ClientSession bound to the current running event loop."""
@@ -359,29 +402,45 @@ class BingXLSAPI:
 
     # -------------------- Account & Execution (VST Demo / Live) --------------------
 
-    async def ensure_margin_type(self, symbol: str, margin_type: str = "CROSSED", pace_sec: float = 0.5) -> Tuple[bool, bool]:
-        """Set symbol margin mode to CROSSED (cross margin) so L/S legs share collateral safely.
+    async def ensure_margin_type(self, symbol: str, margin_type: str = "CROSSED", pace_sec: float = 1.0) -> Tuple[bool, bool]:
+        """Set and verify symbol margin mode to CROSSED (cross margin) so L/S legs share collateral safely.
 
+        Fail-closed: only marks symbol verified when exchange confirms target marginType.
         Returns (ok_or_already_set, rate_limited).
         """
         su = symbol.upper()
-        if self.is_air or su in self._margin_configured:
+        target_mt = str(margin_type).upper()
+        if self.is_air or (target_mt == "CROSSED" and su in self._margin_configured):
             return True, False
         res = await self._request(
             "POST",
             "/openApi/swap/v2/trade/marginType",
-            params={"symbol": su, "marginType": str(margin_type).upper()},
+            params={"symbol": su, "marginType": target_mt},
             signed=True,
         )
         if pace_sec > 0.0:
             await asyncio.sleep(pace_sec)
         code_val = res.get("code")
         msg_low = str(res.get("msg", "")).lower()
-        if code_val == 0 or any(k in msg_low for k in ("no need", "already", "same", "unchanged")):
-            self._margin_configured.add(su)
+        data_dict = res.get("data") if isinstance(res.get("data"), dict) else {}
+        data_mt = str(data_dict.get("marginType") or "").strip().upper()
+        if code_val == 0:
+            if data_mt and data_mt != target_mt:
+                print(f"[BingX LS API] marginType({su}->{target_mt}) MISMATCH: exchange returned {data_mt}")
+                self._margin_configured.discard(su)
+                self._save_crossed_cache()
+                return False, False
+            if target_mt == "CROSSED":
+                self._margin_configured.add(su)
+                self._save_crossed_cache()
+            return True, False
+        if any(k in msg_low for k in ("no need", "already", "same", "unchanged")) and ("isolated" not in msg_low):
+            if target_mt == "CROSSED":
+                self._margin_configured.add(su)
+                self._save_crossed_cache()
             return True, False
         is_rl = (code_val == 100410) or ("rate limit" in msg_low) or ("frequency limit" in msg_low)
-        print(f"[BingX LS API] marginType({su}->{margin_type}) note: code={code_val} msg={res.get('msg')}")
+        print(f"[BingX LS API] marginType({su}->{target_mt}) note: code={code_val} msg={res.get('msg')}")
         return False, is_rl
 
     async def ensure_startup_cross_margin(
@@ -411,13 +470,20 @@ class BingXLSAPI:
                     break
         return {"ok": ok_n, "skipped": skip_n, "failed": fail_n, "rate_limited": rl_n}
 
-    async def ensure_leverage(self, symbol: str, leverage: int = cfg.LEVERAGE) -> None:
+    async def ensure_leverage(self, symbol: str, leverage: int = cfg.LEVERAGE) -> bool:
+        """Enforce CROSSED margin first (fail-closed) and configure target leverage.
+
+        Returns True iff CROSSED margin is confirmed (or AIR mode); False blocks OPEN orders.
+        """
         su = symbol.upper()
         if self.is_air:
-            return
-        await self.ensure_margin_type(su, margin_type="CROSSED", pace_sec=0.5)
+            return True
+        margin_ok, _is_rl = await self.ensure_margin_type(su, margin_type="CROSSED", pace_sec=1.0)
+        if not margin_ok:
+            print(f"[BingX LS API] BLOCKING OPEN on {su}: CROSSED marginType unconfirmed!")
+            return False
         if su in self._leverage_configured:
-            return
+            return True
         all_ok = True
         for side in ("LONG", "SHORT"):
             res = await self._request(
@@ -431,6 +497,7 @@ class BingXLSAPI:
             await asyncio.sleep(0.5)
         if all_ok:
             self._leverage_configured.add(su)
+        return True
 
     async def get_account_balance(self) -> Optional[Dict[str, float]]:
         """Return {'equity': float, 'available_margin': float} from execution account (None in AIR or on error)."""
@@ -527,6 +594,12 @@ class BingXLSAPI:
             liq_px = float(p.get("liquidationPrice") or 0.0)
             iso_val = p.get("isolated")
             isolated = bool(iso_val) if iso_val is not None else None
+            if isolated is False and sym not in self._margin_configured:
+                self._margin_configured.add(sym)
+                self._save_crossed_cache()
+            elif isolated is True and sym in self._margin_configured:
+                self._margin_configured.discard(sym)
+                self._save_crossed_cache()
             out[(sym, side)] = {
                 "symbol": sym,
                 "side": side,
@@ -622,7 +695,8 @@ class BingXLSAPI:
         if self.is_air:
             return {"ok": True, "fill_price": float(ref_price), "qty": q_val, "order_type": "AIR_MAKER", "slippage_bps": 0.0}
 
-        await self.ensure_leverage(su)
+        if (await self.ensure_leverage(su)) is False:
+            return {"ok": False, "msg": "MARGIN_TYPE_CROSSED_UNCONFIRMED"}
         await self.cancel_all_orders(su)
         tick = float(spec.get("tick_size") or (10.0 ** (-p_prec)))
 
@@ -918,7 +992,8 @@ class BingXLSAPI:
             }
 
         if act == "OPEN":
-            await self.ensure_leverage(su)
+            if (await self.ensure_leverage(su)) is False:
+                return {"ok": False, "msg": "MARGIN_TYPE_CROSSED_UNCONFIRMED"}
         await self.cancel_all_orders(su)
 
         eff_thresh = max(0.0001, float(getattr(cfg, "MARKET_SPREAD_GUARD_PCT", 0.005)))
@@ -1352,7 +1427,9 @@ class BingXLSAPI:
                 continue
 
             if act == "OPEN":
-                await self.ensure_leverage(su)
+                if (await self.ensure_leverage(su)) is False:
+                    results[su] = {"ok": False, "msg": "MARGIN_TYPE_CROSSED_UNCONFIRMED"}
+                    continue
             await self.cancel_all_orders(su)
 
             best_px, mid_px = await self._safe_best_maker_price_async(su, order_side, ref_px)

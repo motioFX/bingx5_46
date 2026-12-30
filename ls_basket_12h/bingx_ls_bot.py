@@ -814,6 +814,46 @@ class BingXLSBot:
         if triggered:
             self.notifier.send(f"🚨 異常破綻ハードキャップ発動: {', '.join(triggered)}", force_send=True)
 
+        # Exchange truth check: immediately alert on any ISOLATED leg or unexpectedly vanished (liquidated) leg
+        if pos_map and (not self.is_air) and (not self.dry_run) and hasattr(self.api, "get_all_positions_by_leg"):
+            try:
+                ex_legs = await self.api.get_all_positions_by_leg()
+            except Exception:
+                ex_legs = None
+            if ex_legs is not None:
+                iso_syms: List[str] = []
+                vanished_syms: List[str] = []
+                for sym, pos in sorted(pos_map.items()):
+                    su = str(sym).upper()
+                    sd = str(pos.get("side", "LONG")).upper()
+                    ex_info = ex_legs.get((su, sd))
+                    if ex_info is None:
+                        vanished_syms.append(f"{su.replace('-USDT', '')}({sd[0]})")
+                    elif ex_info.get("isolated") is True:
+                        liq_px = float(ex_info.get("liquidation_price") or 0.0)
+                        iso_syms.append(f"{su.replace('-USDT', '')}({sd[0]}, liq=${liq_px:.4g})")
+                alert_hour_key = now_utc.strftime("%Y-%m-%d %H")
+                if iso_syms:
+                    iso_key = f"{alert_hour_key}|{','.join(iso_syms)}"
+                    if self.state.get("last_isolated_alert_key") != iso_key:
+                        self.state["last_isolated_alert_key"] = iso_key
+                        self._save_state()
+                        self.notifier.send(
+                            f"🚨 **【緊急警告】分離マージン(ISOLATED)建玉を検知**: {', '.join(iso_syms)}\n"
+                            f"クロスマージン化が必要です（放置すると約10%逆行で強制決済リスクあり）。",
+                            force_send=True,
+                        )
+                if vanished_syms:
+                    van_key = f"{alert_hour_key}|{','.join(vanished_syms)}"
+                    if self.state.get("last_vanished_alert_key") != van_key:
+                        self.state["last_vanished_alert_key"] = van_key
+                        self._save_state()
+                        self.notifier.send(
+                            f"⚠️ **【取引所建玉消滅検知】** 内部台帳にある銘柄が取引所上で不在です: {', '.join(vanished_syms)}\n"
+                            f"強制決済または手動決済の可能性があります（次回リバランスで自動同期）。",
+                            force_send=True,
+                        )
+
         # Portfolio MTM Daily CB (-10%) & Cumulative Peak MTM DD Kill Switch (-25%)
         if pos_map and (not self.dry_run):
             upnl_tot = sum(float(p.get("unrealized_pnl_usdt", 0.0) or 0.0) for p in pos_map.values())
