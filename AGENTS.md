@@ -13,6 +13,10 @@
   - 実装や改修を行う前に、必ず `PROJECT_RULES.md` の記述と完全な整合性を確認すること。
 * **生きたドキュメント運用 (Incremental Rule Refinement)**:
   - ユーザーから新しい要件、制約、または運用変更の指示があった場合は、速やかに `PROJECT_RULES.md` を更新・体系化（日本語）してからコード修正を行うこと。
+* **共有 Wiki ＆ Journal 運用規約 (`wiki/` / あいかわひびき氏スタイル)**:
+  - プロジェクト横断の共有外部記憶として `wiki/`（`INDEX.md`・`MUSE_BRIEFING.md`・`journal/`・`exchange-traps/`・`factors/`・`bots/`・`graveyard/`）を維持・育成する。
+  - **着手前の参照義務**: 新規戦略検証・取引所 API 改修・本番変更の着手前に、まず `wiki/INDEX.md`（必要に応じ `python wiki_manager.py search <keyword>`）を確認し、過去の不採用案の再探索や既知の取引所トラップ再発を防止すること。
+  - **完了後の還流・同期義務**: 新たな検証結論・本番インシデント教訓・仕様変更が生じた際は、該当トピックページを上書き更新しつつ `wiki/journal/YYYY-MM-DD.md` へ時系列記録を残し、`python wiki_manager.py rebuild`（必要に応じ `python wiki_manager.py sync-drive` で Google Drive `アンチグラビティ/wiki/` へ差分同期）を実行して `INDEX.md` と `MUSE_BRIEFING.md`（Muse 向け 1 枚最新サマリー）を常に最新に保つこと。
 * **誇張表現の厳禁 & 客観的データ記述規約 (Professional Tone)**:
   - 「黄金」「絶対」「究極」等の誇張的・情報商材的な表現は一切禁止する。
   - 常に「検証済み最適仕様」「実証最適値」「データ実証値」など、客観的・データドリブン・プロフェッショナルな実務表現を用いること。
