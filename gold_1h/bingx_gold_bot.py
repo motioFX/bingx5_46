@@ -27,6 +27,7 @@ from bingx_gold_api import BingXGoldAPI, compute_fixed_notional_qty, resolve_dat
 from bingx_gold_ws import BingXGoldWS
 from discord_notifier import GoldDiscordNotifier
 from gold_market_store import GoldMarketStore
+from gold_ml_sizer import compute_ml_sized_notional
 from gold_orderflow_store import GoldOrderflowStore
 from gold_strategy import (
     check_retest_limit_fill,
@@ -222,19 +223,31 @@ class BingXGoldBot:
             icon = "🛑"
 
         est_pnl = self._estimate_net_pnl(side, qty, entry_px, exit_px, spec, maker_entry=True)
+        risk_val = float(stored_pos.get("risk", 0.0) or 0.0)
+        risk_pct = round(risk_val / entry_px, 6) if (entry_px > 0 and risk_val > 0) else None
+        ml_info = stored_pos.get("ml_sizing") if isinstance(stored_pos.get("ml_sizing"), dict) else {}
         self._record_trade({
             "closed_at_jst": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
+            "closed_ts_ms": int(now_jst.timestamp() * 1000),
+            "placed_bar_ms": int(stored_pos.get("placed_bar_ms", stored_pos.get("entry_bar_ms", 0)) or 0),
             "side": side,
             "qty": qty,
             "entry_price": entry_px,
             "exit_price": exit_px,
+            "risk": round(risk_val, 4) if risk_val > 0 else None,
+            "risk_pct": risk_pct,
+            "target_notional_usdt": stored_pos.get("target_notional_usdt"),
+            "ml_final_mult": ml_info.get("final_mult"),
+            "ml_features": ml_info.get("features"),
+            "win": 1 if est_pnl > 0.0 else 0,
             "est_net_pnl_usdt": round(est_pnl, 4),
             "exit_type": exit_type,
             "reason": reason,
         })
+        lot_tag = f" | ロット `{ml_info.get('final_mult', 1.0):.2f}x`" if ml_info else ""
         self.notifier.send(
             f"{icon} **{reason}** `{side.upper()}`\n"
-            f"- 建値 `${entry_px:.2f}` ➔ 推定決済 `${exit_px:.2f}` | 推定Net `${est_pnl:+.2f} USDT`",
+            f"- 建値 `${entry_px:.2f}` ➔ 推定決済 `${exit_px:.2f}` | 推定Net `${est_pnl:+.2f} USDT`{lot_tag}",
             force_send=True,
         )
         self.state["position"] = None
@@ -264,6 +277,8 @@ class BingXGoldBot:
         await self.api.cancel_all_orders()
         oids = await self._attach_exchange_protection(side, actual_qty, lvls["sl_price"], lvls["tp_price"])
         cur_bar_ms = int(self.latest_context.get("latest_bar_ms", pending.get("placed_bar_ms", 0)) or 0)
+        ml_info = pending.get("ml_sizing") if isinstance(pending.get("ml_sizing"), dict) else None
+        target_notional = float(pending.get("target_notional_usdt") or cfg.FIXED_NOTIONAL_USDT)
         self.state["position"] = {
             "side": side,
             "qty": actual_qty,
@@ -275,18 +290,27 @@ class BingXGoldBot:
             "tp_order_id": oids["tp_order_id"],
             "opened_at_jst": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
             "entry_bar_ms": cur_bar_ms,
+            "placed_bar_ms": int(pending.get("placed_bar_ms", cur_bar_ms) or cur_bar_ms),
             "trading_day_id": int(pending.get("trading_day_id", 0)),
+            "target_notional_usdt": round(target_notional, 2),
+            "ml_sizing": ml_info,
         }
         self.state["pending_order"] = None
         if int(pending.get("trading_day_id", 0)) > 0:
             self.state["last_traded_day_id"] = int(pending["trading_day_id"])
         self.save_state()
 
+        ml_line = ""
+        if isinstance(ml_info, dict) and ml_info.get("applied"):
+            ml_line = (
+                f"\n- 🧠 MLロット: `p={ml_info['pred_prob']*100:.1f}%` (順位 `{ml_info['rank_pct']*100:.0f}%`) | "
+                f"ML `{ml_info['ml_mult']:.2f}x` × RP `{ml_info['rp_mult']:.2f}x` = **`{ml_info['final_mult']:.2f}x`** (`${target_notional:.2f}`)"
+            )
         self.notifier.send(
             f"🚀 **リテスト Maker {'ロング' if side == 'long' else 'ショート'}約定** `{cfg.SYMBOL}`\n"
-            f"- 約定平均価格: `${fill_px:.2f}` | 数量: `{actual_qty}` (固定枠 `${cfg.FIXED_NOTIONAL_USDT:.1f} USDT` / {cfg.LEVERAGE}x)\n"
+            f"- 約定平均価格: `${fill_px:.2f}` | 数量: `{actual_qty}` (想定枠 `${target_notional:.2f} USDT` / {cfg.LEVERAGE}x)\n"
             f"- 固定 SL (`STOP_MARKET`): `${lvls['sl_price']:.2f}` (-1.0R = `${lvls['risk']:.2f}`)\n"
-            f"- 固定 TP (`TAKE_PROFIT_MARKET`): `${lvls['tp_price']:.2f}` (+{cfg.TP_R_MULT:.1f}R)",
+            f"- 固定 TP (`TAKE_PROFIT_MARKET`): `${lvls['tp_price']:.2f}` (+{cfg.TP_R_MULT:.1f}R){ml_line}",
             force_send=True,
         )
         return {"status": "entered", "side": side, "price": fill_px, "qty": actual_qty}
@@ -532,7 +556,10 @@ class BingXGoldBot:
                         "tp_order_id": "AIR_TP",
                         "opened_at_jst": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
                         "entry_bar_ms": int(fill_ev["fill_bar_ms"]),
+                        "placed_bar_ms": int(pending.get("placed_bar_ms", fill_ev["fill_bar_ms"]) or fill_ev["fill_bar_ms"]),
                         "trading_day_id": int(pending.get("trading_day_id", 0)),
+                        "target_notional_usdt": pending.get("target_notional_usdt", cfg.FIXED_NOTIONAL_USDT),
+                        "ml_sizing": pending.get("ml_sizing"),
                     }
                     stored_pos = self.state["position"]
                     self.state["pending_order"] = None
@@ -544,12 +571,21 @@ class BingXGoldBot:
                         est_pnl = self._estimate_net_pnl(
                             stored_pos["side"], stored_pos["qty"], fill_px, float(stored_pos["sl_price"]), spec, maker_entry=True
                         )
+                        ml_info = stored_pos.get("ml_sizing") if isinstance(stored_pos.get("ml_sizing"), dict) else {}
                         self._record_trade({
                             "closed_at_jst": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
+                            "closed_ts_ms": int(now_jst.timestamp() * 1000),
+                            "placed_bar_ms": int(stored_pos.get("placed_bar_ms", 0) or 0),
                             "side": stored_pos["side"],
                             "qty": stored_pos["qty"],
                             "entry_price": fill_px,
                             "exit_price": float(stored_pos["sl_price"]),
+                            "risk": float(stored_pos.get("risk", 0.0) or 0.0),
+                            "risk_pct": round(float(stored_pos.get("risk", 0.0) or 0.0) / max(fill_px, 1e-9), 6),
+                            "target_notional_usdt": stored_pos.get("target_notional_usdt"),
+                            "ml_final_mult": ml_info.get("final_mult"),
+                            "ml_features": ml_info.get("features"),
+                            "win": 1 if est_pnl > 0.0 else 0,
                             "est_net_pnl_usdt": round(est_pnl, 4),
                             "exit_type": "SL",
                             "reason": "AIR同足SL保守決済",
@@ -625,12 +661,23 @@ class BingXGoldBot:
                     est_pnl = self._estimate_net_pnl(
                         stored_pos["side"], float(stored_pos["qty"]), float(stored_pos["entry_price"]), exit_px, spec, maker_entry=True
                     )
+                    ml_info = stored_pos.get("ml_sizing") if isinstance(stored_pos.get("ml_sizing"), dict) else {}
+                    epx_f = float(stored_pos["entry_price"])
+                    rk_f = float(stored_pos.get("risk", 0.0) or 0.0)
                     self._record_trade({
                         "closed_at_jst": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
+                        "closed_ts_ms": int(now_jst.timestamp() * 1000),
+                        "placed_bar_ms": int(stored_pos.get("placed_bar_ms", stored_pos.get("entry_bar_ms", 0)) or 0),
                         "side": stored_pos["side"],
                         "qty": float(stored_pos["qty"]),
-                        "entry_price": float(stored_pos["entry_price"]),
+                        "entry_price": epx_f,
                         "exit_price": exit_px,
+                        "risk": round(rk_f, 4) if rk_f > 0 else None,
+                        "risk_pct": round(rk_f / epx_f, 6) if (epx_f > 0 and rk_f > 0) else None,
+                        "target_notional_usdt": stored_pos.get("target_notional_usdt"),
+                        "ml_final_mult": ml_info.get("final_mult"),
+                        "ml_features": ml_info.get("features"),
+                        "win": 1 if est_pnl > 0.0 else 0,
                         "est_net_pnl_usdt": round(est_pnl, 4),
                         "exit_type": exit_type,
                         "reason": ev_exit["reason"],
@@ -695,7 +742,16 @@ class BingXGoldBot:
 
         side = str(sig["side"])
         limit_px = float(sig["limit_price"])
-        qty = compute_fixed_notional_qty(limit_px, cfg.FIXED_NOTIONAL_USDT, spec)
+        ml_sizing = compute_ml_sized_notional(
+            df_closed_15m=df_15m,
+            sig=sig,
+            base_notional_usdt=cfg.FIXED_NOTIONAL_USDT,
+            live_history=self.trades_history,
+            prior_file=cfg.ML_PRIOR_TRADES_FILE,
+            enabled=cfg.ML_SIZING_ENABLED,
+        )
+        target_notional = float(ml_sizing["target_notional_usdt"])
+        qty = compute_fixed_notional_qty(limit_px, target_notional, spec)
         if qty <= 0:
             return {"status": "qty_zero"}
 
@@ -730,16 +786,33 @@ class BingXGoldBot:
             "placed_bar_ms": int(sig["placed_bar_ms"]),
             "expire_bar_ms": int(sig["expire_bar_ms"]),
             "placed_at_jst": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
+            "target_notional_usdt": round(target_notional, 2),
+            "ml_sizing": ml_sizing,
         }
         self.save_state()
+        if ml_sizing.get("applied"):
+            sizing_txt = (
+                f"ML動的枠 `${target_notional:.2f} USDT` (`{ml_sizing['final_mult']:.2f}x` = "
+                f"ML `{ml_sizing['ml_mult']:.2f}x` × RP `{ml_sizing['rp_mult']:.2f}x` | "
+                f"p=`{ml_sizing['pred_prob']*100:.1f}%` 順位`{ml_sizing['rank_pct']*100:.0f}%` N={ml_sizing['train_n']})"
+            )
+        else:
+            sizing_txt = f"基準枠 `${target_notional:.2f} USDT` (ML fallback: {ml_sizing.get('fallback_reason')})"
         self.notifier.send(
             f"📌 **リテスト Maker {'ロング' if side == 'long' else 'ショート'}指値配置** `{cfg.SYMBOL}`\n"
-            f"- 指値価格: `${actual_limit_px:.2f}` | 数量: `{qty}` (固定枠 `${cfg.FIXED_NOTIONAL_USDT:.1f} USDT` / {cfg.LEVERAGE}x)\n"
+            f"- 指値価格: `${actual_limit_px:.2f}` | 数量: `{qty}` ({sizing_txt} / {cfg.LEVERAGE}x)\n"
             f"- 予定 SL: `${lvls['sl_price']:.2f}` (-1.0R) | 予定 TP: `${lvls['tp_price']:.2f}` (+{cfg.TP_R_MULT:.1f}R)\n"
             f"- 待機上限: 最大 {cfg.RETEST_TTL_BARS} 本 (3時間) | {sig['reason']}",
             force_send=True,
         )
-        return {"status": "limit_placed", "side": side, "limit_price": actual_limit_px, "qty": qty}
+        return {
+            "status": "limit_placed",
+            "side": side,
+            "limit_price": actual_limit_px,
+            "qty": qty,
+            "target_notional_usdt": target_notional,
+            "ml_sizing": ml_sizing,
+        }
 
     # 後方互換エイリアス
     async def process_hourly_cycle(self, now_jst: Optional[datetime] = None, force: bool = False) -> Dict[str, Any]:
@@ -831,6 +904,8 @@ class BingXGoldBot:
                 "snapshots_rows": int(stats.get("snapshots_rows", 0) or 0),
                 "orderflow_rows": of_rows,
                 "latest_bar_jst": latest_bar_jst,
+                "ml_sizing_enabled": bool(cfg.ML_SIZING_ENABLED),
+                "ml_sizing_model": cfg.ML_SIZING_MODEL_NAME if cfg.ML_SIZING_ENABLED else None,
             },
         )
 
@@ -911,11 +986,17 @@ async def main() -> None:
         except Exception as exc:
             print(f"[Gold Startup MarginType Warning] {exc}")
     mode_lbl = "AIR Simulation" if bot.api.is_air else ("LIVE" if bot.api.mode == "live" else "VST Demo Real API")
+    ml_banner = (
+        f"  Sizing : ML {cfg.ML_SIZING_MODEL_NAME} (${cfg.FIXED_NOTIONAL_USDT * cfg.ML_FINAL_MULT_MIN:.1f}..${cfg.FIXED_NOTIONAL_USDT * cfg.ML_FINAL_MULT_MAX:.1f} / base ${cfg.FIXED_NOTIONAL_USDT:.1f} x {cfg.LEVERAGE}x)\n"
+        if cfg.ML_SIZING_ENABLED
+        else f"  Sizing : Fixed ${cfg.FIXED_NOTIONAL_USDT:.1f} USDT ({cfg.LEVERAGE}x)\n"
+    )
     bot.notifier.send(
         f"=====================================\n"
         f"  bingx_gold_1h START ({mode_lbl})\n"
         f"  Strategy: {cfg.STRATEGY_NAME}\n"
-        f"  Symbol: {cfg.SYMBOL} | Frame: ${cfg.FIXED_NOTIONAL_USDT:.1f} USDT ({cfg.LEVERAGE}x)\n"
+        f"  Symbol: {cfg.SYMBOL}\n"
+        f"{ml_banner}"
         f"  Rule: 15m Tokyo ORB (09-15->15-24 JST) Retest Maker (TTL {cfg.RETEST_TTL_BARS}bars)\n"
         f"  Filter: EMA({cfg.EMA_FAST_DAYS}d vs {cfg.EMA_SLOW_DAYS}d) | SL: max(1.0*ATR1d, {cfg.MIN_RISK_PCT*100:.1f}%) | TP: +{cfg.TP_R_MULT:.1f}R\n"
         f"=====================================",

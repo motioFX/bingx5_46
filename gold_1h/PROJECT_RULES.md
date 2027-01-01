@@ -7,7 +7,7 @@
 
 ## §1. 目的とシステム構成（1号機との完全分離）
 
-- **目的**: BingX 無期限先物（`NCCOGOLD2USD-USDT` / 表示名 `GOLD(XAU)-USDT` 固定銘柄）を対象とした、**15分足 東京レンジ ORB リテスト Maker 指値 × 固定 TP 2.0R（`GOLD_ORB15M_RETEST_TP2R`）** 自動売買ボットを構築・運用する。
+- **目的**: BingX 無期限先物（`NCCOGOLD2USD-USDT` / 表示名 `GOLD(XAU)-USDT` 固定銘柄）を対象とした、**15分足 東京レンジ ORB リテスト Maker 指値 × 固定 TP 2.0R × ML 動的ロット管理（`GOLD_ORB15M_RETEST_TP2R` + `LR_COMPACT6_RP_V1`）** 自動売買ボットを構築・運用する。
 - **独立稼働の原則**:
   - 既存の1号機（`bingx5_46` 本体）とは完全に分離したサブディレクトリ（ローカル: `D:\python_bitcoin\motiobtc\bingx\bingx5_46\gold_1h` / VPS: `/home/ubuntu/bingx5_46/gold_1h`）・別プロセス・別状態ファイル（`gold_1h/Data/`）で稼働させる。
   - 1号機のコード・設定・ログ・状態ファイル（`bingx5_46` 親側）には一切変更・干渉を加えず、認証 JSON のみ親ディレクトリを共有読み取りする。
@@ -63,8 +63,20 @@
 
 ## §4. 資金管理・通知 ＆ VPS 運用規約
 
-- **2号機専用固定運用枠（1号機との完全非干渉 ＆ 口座合算最大2枠共有）**:
-  - 1トレード想定元本は **`$15.0 USDT`（レバレッジ 10 倍）** 固定。
+- **2号機専用 ML 動的ロット管理枠（1号機との完全非干渉 ＆ 口座合算最大2枠共有）**:
+  - 基準想定元本は **`$15.0 USDT`（レバレッジ 10 倍）** とし、エントリー・決済ロジックは固定 SSoT のまま維持した上で、`gold_ml_sizer.py`（`LR_COMPACT6_RP_V1`）による因果 ML ロット管理を適用する。
+  - **特徴量（全市場共通 OHLC のみ・無次元 6 特徴量 / 指値配置時点 100% 因果確定）**:
+    1. `tky_rng_atr`: 東京レンジ幅 `/ atr_1d`
+    2. `break_margin_atr`: ブレイク確定足の突き抜け幅 `|close - limit_px| / atr_1d`
+    3. `dir_ema_spread`: `side * (EMA5d - EMA20d) / atr_1d`
+    4. `ker_1d`: 直近 24h（96 本 15m 足）Kaufman 効率比
+    5. `prev_day_rng_atr`: 前営業日高安レンジ `/ atr_1d`
+    6. `dir_tokyo_pos`: 東京レンジ終値のブレイク側偏り `side * (tky_last_close - tky_mid) / (0.5 * tky_rng)`
+  - **Purged 学習 ＆ 凸型サイジング × ATR リスク均等化**:
+    - `ml_prior_trades_paxg_6y.json`（2021〜2026 年 240 トレード）＋ `Data/trades_history.json` の決済済み実トレード（`exit_ts < placed_ts` 厳密パージング）を用い、pure-numpy L2 ロジスティック回帰（`C=0.20`、P2/P98 Winsorization ＋ 中央値/IQR 標準化）で勝率確率 $\hat{p}$ と学習分布内パーセンタイル順位 $r \in [0, 1]$ を算出。
+    - 凸型 ML 倍率 `ml_mult = (0.30 + 1.60 * r^1.5) / 0.94` と ATR リスク均等化倍率 `rp_mult = clip(median_risk_pct / current_risk_pct, 0.55, 1.65)` を乗算し、最終倍率を **`[0.3334x .. 1.80x]`（`$5.00 .. $27.00 USDT`）** に厳格クリップする。
+    - **Fail-Safe 保証**: 学習データ不足（`<50` 件）・特徴量欠損・NaN・例外発生時は即座に基準枠 **`1.00x ($15.0 USDT)`** へフォールバックする（`ML_SIZING_ENABLED = False` で即固定枠運用へ戻せる）。
+    - **実証値（6年完全因果 OOS・未来平均正規化なし・平均ロット `1.00x`）**: 固定 `$15` の `+$14.62 / PF 1.60 / DD $2.57 / Ret/DD 5.68` に対し、**`+$16.71 (+14.3%) / PF 1.75 / DD $1.94 (-24.5%) / Ret/DD 8.62 (+51.8%)`**。72 通り広域プラトー 100% 全勝、ゼロショット転送（Binance `XAUUSDT` 1年 `+$3.54 → +$4.88`・BingX `GOLD` 4.3ヶ月 `+$0.62 → +$1.31`・直近未見1ヶ月 `-$0.35 → +$0.03`）確認済み。
   - 新規リテスト指値配置直前に、取引所 API 建玉数（自銘柄および **4号機 `ls_basket_12h` の保有・発注予約銘柄・方向性管理外銘柄を除外** し、1号機・3号機の方向性対象銘柄のみ集計）および親1号機ハートビート（`../Data/bot_heartbeat.json` 読み取り専用・鮮度180秒以内）・3号機状態（`../sp500_1d/Data/state_sp500.json`）の使用枠を参照し、他ボット（1・3号機）使用枠が **`MAX_SHARED_ACCOUNT_POSITIONS = 2`** 以上の場合は見送る。
   - `avgPrice`（`/openApi/swap/v2/user/positions`）を建値参照の SSoT とし、成行決済直前には必ず `cancel_all_orders()` を実行する。
 - **状態・通知管理**:

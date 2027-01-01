@@ -21,9 +21,23 @@ DATA_ONLY_INCREMENTAL_BARS: int = 64
 SYMBOL: str = "NCCOGOLD2USD-USDT"
 DISPLAY_SYMBOL: str = "GOLD(XAU)-USDT"
 
-# 2号機専用 固定運用枠 (1号機残高と干渉させないため固定想定元本を使用)
+# 2号機専用 運用枠 (基準 $15.0 USDT × ML動的ロット管理 [0.3334x..1.80x] = $5.0..$27.0 USDT)
 FIXED_NOTIONAL_USDT: float = 15.0
 LEVERAGE: int = 10
+
+# ML ロット管理 SSoT (LR_COMPACT6_RP_V1: pure-numpy L2 LogReg x 凸型サイジング x ATRリスク均等化)
+ML_SIZING_ENABLED: bool = True
+ML_SIZING_MODEL_NAME: str = "LR_COMPACT6_RP_V1"
+ML_PRIOR_TRADES_FILE = BASE_DIR / "ml_prior_trades_paxg_6y.json"
+ML_REG_C: float = 0.20
+ML_LOT_MIN_RAW: float = 0.30
+ML_LOT_MAX_RAW: float = 1.90
+ML_CONVEX_GAMMA: float = 1.50
+ML_RP_CLIP_MIN: float = 0.55
+ML_RP_CLIP_MAX: float = 1.65
+ML_FINAL_MULT_MIN: float = 0.3334   # $5.00 on $15.0 base (BingX min ~$2.16 safely cleared)
+ML_FINAL_MULT_MAX: float = 1.80     # $27.00 on $15.0 base
+ML_MIN_TRAIN_SAMPLES: int = 50
 
 # 口座合算最大同時保有枠共有 (1号機 + 2号機 + 3号機 合算で最大 2 枠厳守 / 4号機 L/S 銘柄は完全除外)
 MAX_SHARED_ACCOUNT_POSITIONS: int = 2
