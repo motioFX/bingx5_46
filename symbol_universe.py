@@ -26,6 +26,9 @@ EXCLUDED_TRADE_MEGA_CAPS: List[str] = ["SOL-USDT", "DOGE-USDT", "XRP-USDT"]
 # 1号機の口座監査・ポジション一括取得・全決済・API損益同期から完全に除外する。
 EXTERNAL_BOT_SYMBOLS: List[str] = ["NCCOGOLD2USD-USDT", "NCSISP5002USD-USDT"]
 
+# 独立枠で稼働する専有銘柄（1号機の口座監査・損益集計からは除外しつつ、1〜3号機共有2枠カウントには混入させない）
+INDEPENDENT_BOT_SYMBOLS: List[str] = ["BTC-USDT"]
+
 FIXED_TRADABLE_SYMBOLS: List[str] = [
     "HYPE-USDT",
     "SOL-USDT",
@@ -91,11 +94,11 @@ def to_base_ticker(symbol: str) -> str:
 
 
 def is_external_bot_symbol(symbol: str) -> bool:
-    """2号機・3号機など独立ボットの専有銘柄（1号機非干渉対象）か判定する。"""
+    """2号機・3号機・5号機など独立ボットの専有銘柄（1号機非干渉対象）か判定する。"""
     norm = normalize_symbol(symbol)
     if not norm:
         return False
-    return norm in EXTERNAL_BOT_SYMBOLS
+    return (norm in EXTERNAL_BOT_SYMBOLS) or (norm in INDEPENDENT_BOT_SYMBOLS)
 
 
 def get_ls_basket_active_symbols(
