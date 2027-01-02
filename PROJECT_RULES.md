@@ -13,7 +13,7 @@
 | **1号機（F7 アルト）** | `bingx5_46_1futures_limit.py` | 中堅 18 アルト / **F7 Two-Pillar C7** (`val_poc_30m` + `h3b_squeeze_1h` + 4約定フローガード) | 1〜3号機共有 **先着最大 2 枠** / 単発 `\$15.0` 固定・日次 CB `-\$1.50` | VST デモ（二重ロック `False`） |
 | **約定フロー収集** | `bingx_orderflow_collector.py` | 全 22 銘柄 WS `@trade` ➔ `Data/lake/orderflow_lake.db`（5m バケット集約・pandas 不使用・RAM ~35MiB） | 読み取り専用データ供給 | 常駐稼働 |
 | **2号機（Gold 1h）** | `gold_1h/` | `NCCOGOLD2USD-USDT` 専有（1〜3号機共有枠参照・相互非干渉） | 共有 2 枠内 | VST デモ（`False`） |
-| **3号機（SP500 1d）** | `sp500_1d/` | `NCSISP5002USD-USDT` 専有（`SP500_DIP_EMA100_RSI2` 平日 1d 押し目買い） | 共有 2 枠内 | VST デモ（`False`） |
+| **3号機（SP500 1d・アーカイブ）** | `sp500_1d/` | `NCSISP5002USD-USDT`（`SP500_DIP_EMA100_RSI2` / 9年間 `METH-011/012` 監査で損益分岐 `13bp`・DSR `24%` と判明したため日足枠を 5号機 BTC CTA へ一本化・コード無破壊温存） | 稼働停止（Cron 解除済み） | **無破壊アーカイブ（二重ロック `False`）** |
 | **4号機（L/S 12h）** | `ls_basket_12h/bingx_ls_bot.py` | アルトクロスセクション L/S **`T80_H25_A20` + `VT15` ハイブリッド**（月次Top80・Hyst25・S出来高`>=\$20M`・`0.30x〜0.72x`・`\$5.5`自動K縮小・KS `-30%`） | 独立枠（1〜3号機と完全非干渉）/ `\$100` 基準＋`VT15` 動的レバ | **Stage 1 実弾稼働中（4号機単独）** |
 | **5号機（BTC 日足 CTA）** | `btc_cta_1d/bingx_btc_bot.py` | `BTC-USDT` 単一 **`BTC_1D_CONVEXITY_V1`**（UTC 01:00 確定日足 EMA50＋20日ドンチャン両建て・初期 SL `1.5 ATR`・RP `3.0%`・連続 DD ブレーキ・`3.0 ATR` 日足トレール・MaxHold 30日） | 完全独立枠（1〜4号機と銘柄重複 0%・Fail-Closed CROSSED） | **VST デモ稼働（二重ロック `False`）** |
 | **6号機（S4_V2 週次 L/S・アーカイブ）** | `s4_ls_weekly/bingx_s4_bot.py` | 固定 21 アルト週次 L/S **`S4_V2` (`A9` 4v4 / `A7` 5v5)**（コード・テストのみ無破壊温存、BingX の L/S は 4号機 LIVE へ一本化） | 稼働停止（Cron 解除済み） | **無破壊アーカイブ（二重ロック `False`）** |
